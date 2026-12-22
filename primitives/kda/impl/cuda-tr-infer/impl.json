@@ -1,0 +1,13 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "One kernel, state columns in registers from the first token to the last; four tokens for each exchange between threads",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; dependent launch is used from compute capability 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, kernel delta128 of crates/tr-model/src/cuda/kda_recurrence.cuh at 0f862c7f6 (MIT). Kept from it: a block for 32 value columns of one head, with the columns in registers from the first token to the last, and the dependent launch. New here: four tokens for each exchange between the warps, one exchange for all sums, sums over the raw q and k that are scaled afterwards, loading the next tokens ahead, a plain [heads][dk][dv] state, 1 to 256 key channels and any number of value channels instead of 128 and 128, and expm1 for the decay. The forget gate and the state snapshots are left out. The arithmetic was checked against the published implementation in Hugging Face Transformers (recurrent_kimi_delta_attention and chunk_kimi_delta_attention, Apache-2.0); no code was taken from it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "scan": {"dk": {"min": 1, "max": 256}, "heads": {"max": 65535}}
+  }
+}

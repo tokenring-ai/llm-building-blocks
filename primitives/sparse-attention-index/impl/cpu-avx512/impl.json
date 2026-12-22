@@ -1,0 +1,15 @@
+{
+  "name": "cpu-avx512",
+  "summary": "Exact float32 on one thread: matrix tiles for the scores, vectorised quickselect for the choice",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F and BMI2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "written for this repository",
+  "ops": {
+    "score": {},
+    "select": {},
+    "index": {}
+  }
+}

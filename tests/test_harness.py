@@ -19,7 +19,7 @@ class Reference(unittest.TestCase):
             impl = manifest.Implementation(file.parent / "impl" / "-", None)
             ref = impl.module("reference")
             for v in json.loads(file.read_text()):
-                load = lambda d: {k: np.array(t["values"]).reshape(t["shape"]) for k, t in d.items()}
+                load = lambda d: {k: np.array(t["values"], t.get("dtype")).reshape(t["shape"]) for k, t in d.items()}
                 got, want = ref.OPS[v["op"]](v["params"], load(v["inputs"])), load(v["outputs"])
                 self.assertEqual(got.keys(), want.keys())
                 for k in want:
@@ -35,6 +35,14 @@ class Errors(unittest.TestCase):
 
     def test_an_unwritten_output_fails(self):
         self.assertEqual(runner.error(np.full((2, 2), np.nan), np.ones((2, 2))), float("inf"))
+
+
+    def test_integers_are_compared_exactly(self):
+        want = np.arange(8, dtype=np.int32).reshape(2, 4)
+        got = want.copy()
+        got[1, 0] = 9
+        self.assertEqual(runner.error(want, want), 0.0)
+        self.assertEqual(runner.error(got, want), 0.25)
 
 
 class Limits(unittest.TestCase):

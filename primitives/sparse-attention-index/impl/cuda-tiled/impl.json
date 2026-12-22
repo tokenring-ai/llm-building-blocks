@@ -1,0 +1,15 @@
+{
+  "name": "cuda-tiled",
+  "summary": "Exact float32: one token's queries against tiles of keys, then a histogram select in one block a token",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; dependent launch is used from compute capability 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository, after tr-infer (MIT), crates/tr-model/src/cuda/indexer_topk.cuh and ml5_block.cuh at 42eb01bba. From there: one block a token that selects by radix histograms in shared memory. Changed: keys are scored in 8 by 8 tiles, bins of equal width come before the radix digits, digits have 11 bits, several loads are under way at once, and NaN and -infinity are never chosen. The dependent-launch helper is from sinkhorn/cuda-tr-infer in this repository. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "score": {"heads": {"max": 64}, "dim": {"multiple_of": 4, "max": 256}, "m": {"max": 65535}},
+    "select": {"m": {"max": 65535}},
+    "index": {"heads": {"max": 64}, "dim": {"multiple_of": 4, "max": 256}, "m": {"max": 65535}}
+  }
+}

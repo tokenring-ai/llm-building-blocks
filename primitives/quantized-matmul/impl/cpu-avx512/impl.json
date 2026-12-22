@@ -1,0 +1,14 @@
+{
+  "name": "cpu-avx512",
+  "summary": "One thread, straight from the GGUF bytes: row by row for a few tokens, decoded panels of 32 rows for more",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, DQ and VL; mul_q8 also needs VNNI",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository, because tr-infer's kernels depend on its executor. The rounding of activations for Q8_0 is from tr-infer (crates/tr-kernels/src/q8_0.rs at 0f862c7f6, MIT), rewritten in C++. The block layouts, Q4_K's scale unpacking, both roundings and the dot product of one Q4_K row with 8-bit activations (vpmaddubsw, then vpdpwssd by the scales) follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c, ggml/src/ggml-cpu/arch/x86/quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [8, 12]}, "k": {"multiple_of": 32}},
+    "mul_q8": {"type": {"values": [8, 12]}, "k": {"multiple_of": 32}}
+  }
+}

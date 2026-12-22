@@ -1,0 +1,13 @@
+{
+  "name": "cuda-chunked",
+  "summary": "16 tokens at a time on the tensor cores with float16 pairs, token by token in float32 below 8 tokens",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-model/src/cuda/ at cec719b1c (MIT): gdn_chunk128 of gdn_chunk.cuh and gdn_delta128 of decoder_block.cuh. The chunked kernel follows the design of llama.cpp's ggml/src/ggml-cuda/gated-delta-net-mma.cu (MIT, the ggml authors; https://github.com/ggml-org/llama.cpp/blob/1e7cca681d74feb5306a33ad7a13779bc7e3fcbb/ggml/src/ggml-cuda/gated-delta-net-mma.cu), which llama.cpp ported from https://github.com/tetherto/qvac-fabric-llm.cpp at 53f0027d8070 (MIT, the same copyright line), so their notice is kept. Changed for this repository: operands are pairs of float16 numbers near 1 instead of bfloat16 pairs, which brings the error down to float32's; decays are multiplied up instead of taken from running sums; vector stores to shared memory; separate q, k and v with the norm optional, and the state as [key][value]. Batches of several sequences and saved per-token states are not included. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "delta": {"dk": {"values": [128]}, "dv": {"values": [128]}}
+  }
+}

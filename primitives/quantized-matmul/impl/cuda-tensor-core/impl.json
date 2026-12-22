@@ -1,0 +1,14 @@
+{
+  "name": "cuda-tensor-core",
+  "summary": "Straight from the GGUF bytes: float32 for one token, integer tensor cores for more, where mul's activations are 24-bit integers by 32 columns",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; tensor cores are used from compute capability 8.0, dependent launch from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. tr-infer's tensor-core kernels (crates/tr-model/src/cuda/projection_q8.cuh at 0f862c7f6, MIT) round weights and activations to float16 and so are another operation; the shape of a tile, decoding a step ahead, and reading unaligned blocks through aligned loads are from there. The 8-bit rounding is from tr-infer's ggml_rows.cuh, and the launch code from this repository's sinkhorn/cuda-tr-infer. The block layouts, Q4_K's scale unpacking and both roundings follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [8, 12]}, "k": {"multiple_of": 32}, "m": {"max": 65528}},
+    "mul_q8": {"type": {"values": [8, 12]}, "k": {"multiple_of": 32}, "m": {"max": 65528}}
+  }
+}

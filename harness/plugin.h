@@ -10,11 +10,14 @@
 #include <stdexcept>
 #include <string>
 
-#define LBB_ABI 1
+#define LBB_ABI 2
 #define LBB_OK 0
 #define LBB_UNSUPPORTED 1  // outside what the implementation handles: refused, nothing was run
 #define LBB_ERROR 2
 #define LBB_UNAVAILABLE 3  // this machine lacks the hardware; the case itself may be fine
+
+// Element types of a tensor. LBB_U16 also carries float16 and bfloat16 bits.
+enum { LBB_F32, LBB_I32, LBB_U8, LBB_I8, LBB_U16, LBB_I64 };
 
 extern "C" {
 typedef struct {
@@ -25,7 +28,8 @@ typedef struct {
 typedef struct {
     const char* name;
     int64_t count;  // elements
-    float* data;    // host memory, owned by the harness
+    int dtype;      // LBB_F32, ...
+    void* data;     // host memory, owned by the harness
 } lbb_tensor;
 
 typedef struct {
@@ -63,21 +67,41 @@ inline double param(const lbb_case& c, const char* name) {
     throw std::runtime_error(std::string("missing parameter ") + name);
 }
 
-inline const lbb_tensor& find(const lbb_tensor* t, int n, const char* name, int64_t count) {
+inline const char* dtype_name(int d) {
+    static const char* names[] = {"float32", "int32", "uint8", "int8", "uint16", "int64"};
+    return d >= 0 && d < 6 ? names[d] : "?";
+}
+template <class T>
+struct dtype_of;
+template <> struct dtype_of<float> { static constexpr int value = LBB_F32; };
+template <> struct dtype_of<int32_t> { static constexpr int value = LBB_I32; };
+template <> struct dtype_of<uint8_t> { static constexpr int value = LBB_U8; };
+template <> struct dtype_of<int8_t> { static constexpr int value = LBB_I8; };
+template <> struct dtype_of<uint16_t> { static constexpr int value = LBB_U16; };
+template <> struct dtype_of<int64_t> { static constexpr int value = LBB_I64; };
+
+template <class T>
+T* find(const lbb_tensor* t, int n, const char* name, int64_t count) {
     for (int i = 0; i < n; ++i)
         if (!std::strcmp(t[i].name, name)) {
             if (t[i].count != count)
                 throw std::runtime_error(std::string(name) + ": " + std::to_string(t[i].count) + " elements, expected " +
                                          std::to_string(count));
-            return t[i];
+            if (t[i].dtype != dtype_of<T>::value)
+                throw std::runtime_error(std::string(name) + " is " + dtype_name(t[i].dtype) + ", expected " +
+                                         dtype_name(dtype_of<T>::value));
+            return static_cast<T*>(t[i].data);
         }
     throw std::runtime_error(std::string("missing tensor ") + name);
 }
-inline const float* input(const lbb_case& c, const char* name, int64_t count) {
-    return find(c.inputs, c.n_inputs, name, count).data;
+// The named tensor, checked for its element count and type: input<int32_t>(c, "ids", n).
+template <class T = float>
+const T* input(const lbb_case& c, const char* name, int64_t count) {
+    return find<T>(c.inputs, c.n_inputs, name, count);
 }
-inline float* output(const lbb_case& c, const char* name, int64_t count) {
-    return find(c.outputs, c.n_outputs, name, count).data;
+template <class T = float>
+T* output(const lbb_case& c, const char* name, int64_t count) {
+    return find<T>(c.outputs, c.n_outputs, name, count);
 }
 
 // Runs f, turning an exception into a status and a message.

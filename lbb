@@ -16,7 +16,6 @@ import argparse
 import datetime
 import json
 import pathlib
-import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -100,13 +99,11 @@ def cmd_bench(args):
             case = " ".join(f"{k}={v}" for k, v in b["params"].items())
             print(f"    {b['op']:6} {case:24} {b['median_us']:10.2f} us/call  (fastest {b['min_us']:.2f}, slowest {b['max_us']:.2f})")
         if args.save:
-            commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, capture_output=True, text=True)
             out = i.dir.parents[1] / "results" / f"{args.save}--{i.name}.json"
             out.parent.mkdir(exist_ok=True)
             record = {
                 "implementation": i.name,
                 "source_sha256": i.digest(),
-                "commit": commit.stdout.strip(),
                 "date": datetime.date.today().isoformat(),
                 "hardware": runner.hardware(i.manifest["backend"], args.device),
                 "largest_error": r["worst"],

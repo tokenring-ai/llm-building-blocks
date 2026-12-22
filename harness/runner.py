@@ -11,7 +11,8 @@ import numpy as np
 
 from . import manifest
 
-ABI, OK, UNSUPPORTED, UNAVAILABLE = 1, 0, 1, 3
+DTYPES = [np.dtype(t) for t in ("float32", "int32", "uint8", "int8", "uint16", "int64")]  # as in plugin.h
+ABI, OK, UNSUPPORTED, UNAVAILABLE = 2, 0, 1, 3
 
 
 class Param(C.Structure):
@@ -19,7 +20,7 @@ class Param(C.Structure):
 
 
 class Tensor(C.Structure):
-    _fields_ = [("name", C.c_char_p), ("count", C.c_int64), ("data", C.POINTER(C.c_float))]
+    _fields_ = [("name", C.c_char_p), ("count", C.c_int64), ("dtype", C.c_int), ("data", C.c_void_p)]
 
 
 class Case(C.Structure):
@@ -42,22 +43,30 @@ class Unavailable(Exception):
     """The machine lacks what the implementation needs."""
 
 
+def blank(like):
+    """An output array no correct result looks like. Reference floats of any width come back as float32."""
+    if like.dtype.kind == "f":
+        return np.full(like.shape, np.nan, np.float32)
+    return np.full(like.shape, np.iinfo(like.dtype).max, like.dtype)
+
+
 class Session:
     """One case opened in one implementation."""
 
-    def __init__(self, library, op, params, inputs, output_shapes, device=0):
+    def __init__(self, library, op, params, inputs, outputs, device=0):
+        """`outputs`: name -> array of the shape and type wanted, such as the reference's result."""
         self.lib = C.CDLL(str(library))
         if self.lib.lbb_abi() != ABI:
             raise RuntimeError(f"{library.name} was built for another harness: build again")
         self.lib.lbb_close.argtypes = [C.c_void_p]
-        self.outputs = {k: np.full(s, np.nan, np.float32) for k, s in output_shapes.items()}
+        self.outputs = {k: blank(v) for k, v in outputs.items()}
 
         def tensors(ts):
             return (Tensor * len(ts))(
-                *[Tensor(k.encode(), v.size, v.ctypes.data_as(C.POINTER(C.c_float))) for k, v in ts.items()]
+                *[Tensor(k.encode(), v.size, DTYPES.index(v.dtype), v.ctypes.data) for k, v in ts.items()]
             )
 
-        self.inputs = {k: np.ascontiguousarray(v, np.float32) for k, v in inputs.items()}
+        self.inputs = {k: np.ascontiguousarray(v) for k, v in inputs.items()}
         ps = (Param * len(params))(*[Param(k.encode(), v) for k, v in params.items()])
         self.case = Case(op.encode(), len(ps), len(inputs), len(self.outputs), ps, tensors(self.inputs), tensors(self.outputs))
         self.state = C.c_void_p()
@@ -85,7 +94,10 @@ class Session:
 
 
 def error(got, want):
-    """Relative L2 error of the worst token. NaN and infinity count as infinite error."""
+    """Floats: relative L2 error of the worst token (first axis); NaN and infinity count as infinite.
+    Integers: the fraction of elements that differ, in the worst token."""
+    if np.asarray(want).dtype.kind != "f":
+        return float((np.asarray(got) != want).reshape(len(want), -1).mean(axis=1).max())
     got = np.asarray(got, np.float64).reshape(len(want), -1)
     want = np.asarray(want, np.float64).reshape(len(want), -1)
     if not np.isfinite(got).all():
@@ -101,7 +113,7 @@ def make(cases, op, params):
 
 
 def reference(ref, op, params, inputs):
-    return ref.OPS[op](params, {k: v.astype(np.float64) for k, v in inputs.items()})
+    return ref.OPS[op](params, {k: v.astype(np.float64) if v.dtype.kind == "f" else v for k, v in inputs.items()})
 
 
 def test(impl, device=0):
@@ -122,7 +134,7 @@ def test(impl, device=0):
         inputs = make(cases, op, params)
         want = reference(ref, op, params, inputs)
         try:
-            with Session(impl.library, op, params, inputs, {k: v.shape for k, v in want.items()}, device) as s:
+            with Session(impl.library, op, params, inputs, want, device) as s:
                 if why:
                     note(f"{label}: accepted, although its manifest rules out {why}", failed=True)
                     continue
@@ -139,7 +151,9 @@ def test(impl, device=0):
             note(f"{label}: {e}", failed=True)
             continue
         r["ran"] += 1
-        errors = {k: error(got[k], want[k]) for k in want}
+        # A primitive with more than one right answer (top-k with ties) defines errors() in cases.py.
+        measure = getattr(cases, "errors", lambda op, params, inputs, got, want: {k: error(got[k], want[k]) for k in want})
+        errors = measure(op, params, inputs, got, want)
         over = [f"{k} {e:.1e} > {cases.BOUNDS[op][k]:.0e}" for k, e in errors.items() if not e <= cases.BOUNDS[op][k]]
         note(f"{label}: " + (", ".join(over) or "ok"), failed=bool(over))
         worst = r["worst"].setdefault(op, {})
@@ -154,12 +168,13 @@ def bench(impl, device=0, batches=21, batch_seconds=0.02):
     """Time per call of a run of back-to-back calls, inputs already in place: median over batches."""
     cases, ref, ops = impl.module("cases"), impl.module("reference"), impl.manifest["ops"]
     rows = []
+    shown = getattr(cases, "BENCH_PARAMS", ("m", "hc", "h"))  # the parameters that tell benchmark cases apart
     for op, params in cases.BENCH:
         if op not in ops or manifest.outside(ops[op], params):
             continue
         inputs = make(cases, op, params)
-        shapes = {k: v.shape for k, v in reference(ref, op, params, inputs).items()}
-        with Session(impl.library, op, params, inputs, shapes, device) as s:
+        want = reference(ref, op, params, inputs)
+        with Session(impl.library, op, params, inputs, want, device) as s:
 
             def timed(reps):
                 t = time.perf_counter()
@@ -173,7 +188,7 @@ def bench(impl, device=0, batches=21, batch_seconds=0.02):
         rows.append(
             {
                 "op": op,
-                "params": {k: params[k] for k in ("m", "hc", "h") if k in params},
+                "params": {k: params[k] for k in shown if k in params},
                 "calls_per_batch": reps,
                 "median_us": round(us[len(us) // 2], 3),
                 "min_us": round(us[0], 3),

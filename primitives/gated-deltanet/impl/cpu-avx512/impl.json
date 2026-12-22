@@ -1,0 +1,13 @@
+{
+  "name": "cpu-avx512",
+  "summary": "Blocks of up to 16 tokens on one thread, AVX-512F intrinsics; any sizes",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "written for this repository after the 16-token block kernel of tr-infer (gdn_block16_wy_avx512 in crates/tr-kernels/src/gdn.rs at cec719b1c, MIT). Changed: C++; the state is [key][value] and not split into 16-column tiles; one kernel for every block of 1 to 16 tokens in place of separate one-token kernels; decays multiplied up instead of taken from running sums. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "delta": {}
+  }
+}

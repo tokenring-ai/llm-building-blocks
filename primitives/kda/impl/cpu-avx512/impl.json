@@ -1,0 +1,13 @@
+{
+  "name": "cpu-avx512",
+  "summary": "One head at a time on one thread, AVX-512F intrinsics; up to four tokens share one pass over the state",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-kernels/src/kda.rs at 0f862c7f6 (MIT). Kept from it: the recurrence for one head on a [dk][dv] state walked by key rows. New here: the loops, in C++, where up to four tokens share one reading and one writing pass over the state (the original stores the state twice a token), the sums between those tokens, value channels that are not a multiple of 16, the exponential, and flushing subnormals. The arithmetic was checked against the published implementation in Hugging Face Transformers (recurrent_kimi_delta_attention and chunk_kimi_delta_attention, Apache-2.0); no code was taken from it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "scan": {"dk": {"min": 1, "max": 256}}
+  }
+}

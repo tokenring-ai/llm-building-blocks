@@ -15,17 +15,15 @@ This is not an inference engine: no model loaders, no full layers, no scheduler.
 
 | Primitive | Operations | Implementations |
 |---|---|---|
+| [Block-quantized matrix product](primitives/quantized-matmul/SPEC.md) (GGUF Q8_0, Q4_K) | `mul`, `mul_q8` | [`cpu-avx512`](primitives/quantized-matmul/impl/cpu-avx512), [`cuda-tensor-core`](primitives/quantized-matmul/impl/cuda-tensor-core) |
+| [Gated DeltaNet recurrence](primitives/gated-deltanet/SPEC.md) (Qwen3-Next, Qwen3.5) | `delta` | [`cpu-avx512`](primitives/gated-deltanet/impl/cpu-avx512), [`cuda-chunked`](primitives/gated-deltanet/impl/cuda-chunked) |
+| [Kimi Delta Attention](primitives/kda/SPEC.md) (KDA) | `scan` | [`cpu-avx512`](primitives/kda/impl/cpu-avx512), [`cuda-tr-infer`](primitives/kda/impl/cuda-tr-infer) |
+| [Quantized key/value cache](primitives/kv-cache-quant/SPEC.md) (8 and 4 bits, Hadamard rotation) | `hadamard`, `encode`, `decode` | [`cpu-avx512`](primitives/kv-cache-quant/impl/cpu-avx512), [`cuda-tr-infer`](primitives/kv-cache-quant/impl/cuda-tr-infer) |
 | [Sinkhorn residual](primitives/sinkhorn/SPEC.md) (mHC) | `split`, `pre`, `post` | [`cpu-avx512`](primitives/sinkhorn/impl/cpu-avx512), [`cuda-tr-infer`](primitives/sinkhorn/impl/cuda-tr-infer) |
+| [Sparse attention index](primitives/sparse-attention-index/SPEC.md) (DSA) | `score`, `select`, `index` | [`cpu-avx512`](primitives/sparse-attention-index/impl/cpu-avx512), [`cuda-tiled`](primitives/sparse-attention-index/impl/cuda-tiled) |
 
-For example, one `pre` call (four streams of 4,096 values, mixed into a layer's input):
-
-| Tokens | `cuda-tr-infer`, RTX PRO 6000 | `cpu-avx512`, one thread of a Xeon Max 9470 |
-|---|---|---|
-| 1 | 13.4 µs | 37.2 µs |
-| 16 | 17.9 µs | 625 µs |
-| 256 | 116 µs | 8,279 µs |
-
-`./lbb results` prints everything recorded.
+`./lbb results` prints the recorded times of all of them, on an RTX PRO 6000 and one thread of a Xeon
+Max 9470 so far.
 
 Each primitive is a directory:
 

@@ -46,7 +46,7 @@ It is written so that an agent can follow it for its user; people follow the sam
    `lbb::Unavailable` when the machine lacks the hardware. Never run an approximation instead.
 5. Fill in `impl.json` and add the licence text.
 6. Run `./lbb check`, `./lbb test <primitive>/<name>` and `python3 -m unittest discover tests`.
-7. Record a benchmark: commit, then `./lbb bench <primitive>/<name> --save <hardware>`. Name the
+7. Record a benchmark of the final code: `./lbb bench <primitive>/<name> --save <hardware>`. Name the
    hardware (`rtx-pro-6000`), not your machine.
 8. Add it to the table in `README.md`.
 
@@ -84,6 +84,10 @@ Copy the layout of [`primitives/sinkhorn`](primitives/sinkhorn).
   written independently, such as the model's published code, and say in the pull request what.
 - **`cases.py`** covers the smallest sizes, sizes that are not a multiple of a vector, and the
   sizes real models use. The inputs should include the numerically hard case.
+- **Element types:** float32, int32, uint8, int8, uint16 (also for float16 and bfloat16 bits) and
+  int64. Floats are compared by relative L2 error of the worst token, integers exactly. If an
+  operation has more than one right answer, define `errors(op, params, inputs, got, want)` in
+  `cases.py`. `BENCH_PARAMS` there names the parameters that tell benchmark cases apart.
 - **Bounds** come from measurement, with a small margin. They belong to the primitive: an
   implementation cannot loosen them.
 - Bring at least one implementation. Two are better: they show whether the interface is general.
@@ -105,7 +109,7 @@ cmake -B build -G Ninja && cmake --build build
 - **Show that the test can fail.** Break your kernel (drop an iteration, skip the last token), see
   `./lbb test` report it, and put it back.
 - **Build the kernel files alone,** copied to an empty directory, to prove they need nothing else.
-- Commit the code, then record a benchmark on idle hardware and commit that:
+- Record a benchmark of the final code on idle hardware and commit it:
   `./lbb bench <primitive>/<name> --save <hardware>`.
 
 ## Open the pull request

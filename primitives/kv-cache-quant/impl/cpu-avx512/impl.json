@@ -1,0 +1,15 @@
+{
+  "name": "cpu-avx512",
+  "summary": "One row at a time on one thread, AVX-512F intrinsics; transforms of up to 128 values stay in registers",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-kernels/src/hadamard.rs, q8_0.rs and kv_cache.rs at 0f862c7f6 (MIT), rewritten in C++. Codes and scales are in separate arrays instead of 34- and 18-byte blocks, 4-bit coding is vectorised, and rounding to 8 bits takes one addition and a truncation. The format's arithmetic is ggml's (Q8_0 and Q4_0, ggml/src/ggml-quants.c, MIT, Copyright (c) 2023-2026 The ggml authors). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "hadamard": {"n": {"min": 2}},
+    "encode": {"n": {"min": 32, "multiple_of": 32}, "bits": {"values": [4, 8]}},
+    "decode": {"n": {"min": 32, "multiple_of": 32}, "bits": {"values": [4, 8]}}
+  }
+}
