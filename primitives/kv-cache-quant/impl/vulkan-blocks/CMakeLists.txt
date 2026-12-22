@@ -1,0 +1,6 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  lbb_vulkan_shader(kv_hadamard kv_cache_quant.comp -DHADAMARD)
+  lbb_vulkan_shader(kv_encode kv_cache_quant.comp -DENCODE)
+  lbb_vulkan_shader(kv_decode kv_cache_quant.comp -DDECODE)
+endif()

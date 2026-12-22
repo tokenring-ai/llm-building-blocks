@@ -84,11 +84,12 @@ function(lbb_vulkan_shader name source)
 endfunction()
 
 # lbb_metal_library(SOURCE [metal options...]): compiles SOURCE to a library that the binding loads from
-# the path LBB_METALLIB.
+# the path LBB_METALLIB. It is compiled again when a header beside it changes.
 function(lbb_metal_library source)
+  file(GLOB headers CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.h)
   set(out ${CMAKE_CURRENT_BINARY_DIR}/kernels.metallib)
   add_custom_command(OUTPUT ${out} COMMAND xcrun metal -O3 ${ARGN} -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${source}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${source} VERBATIM)
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${source} ${headers} VERBATIM)
   add_custom_target(${LBB_TARGET}-metallib DEPENDS ${out})
   add_dependencies(${LBB_TARGET} ${LBB_TARGET}-metallib)
   target_compile_definitions(${LBB_TARGET} PRIVATE LBB_METALLIB="${out}")

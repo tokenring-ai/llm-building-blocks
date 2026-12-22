@@ -1,0 +1,74 @@
+#version 460
+// First pass of the Sinkhorn residual's `pre` (../../SPEC.md): the products of the mix projection.
+// Vulkan 1.1 and subgroups of exactly 32.
+//
+// A subgroup takes COLUMNS neighbouring columns, so that one token already fills a GPU, and writes its
+// part of each row's product, and of the sum of squares, for sinkhorn_split.comp to add up. A workgroup
+// does this for T tokens at once: the weights are read once for all of them.
+//
+// Dispatch (ceil(chunks / 4), ceil(m / T), 1), chunks = ceil(hc * h / (32 * STEPS)).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint hc = 4;  // 1 to 8
+#ifndef TOKENS
+#define TOKENS 1  // of a workgroup: 1 to 4
+#endif
+const uint T = TOKENS;
+layout(constant_id = 1) const uint STEPS = 8;  // columns of a lane: fewer when there is little to do, since loads take longest
+layout(push_constant) uniform Push { uint m, h; } p;
+layout(set = 0, binding = 0) readonly buffer Streams { float streams[]; };  // [m][hc * h]
+layout(set = 0, binding = 1) readonly buffer W_ { float W[]; };             // [2 hc + hc^2][hc * h]
+layout(set = 0, binding = 2) writeonly buffer Part { float part[]; };       // [m][chunks][32 * GROUPS]
+
+const uint COLUMNS = 32 * STEPS;
+const uint ROWS = 2 * hc + hc * hc;
+const uint GROUPS = ROWS / 32 + 1;  // of 32 sums: one for each row, then the sum of squares, then zeros
+
+// 32 sums over the lanes at once: each round halves the number a lane still works on, and lane n ends with sum
+// n in V[0]. That is 31 exchanges, not 5 for each sum. The rounds are written out so that every loop has a
+// constant bound of at most 32: drivers do not unroll others, and then keep the array in slow memory.
+#define ROUND(V, COUNT, STRIDE)                                                                  \
+    [[unroll]] for (uint n = 0; n < COUNT; ++n) {                                                \
+        const bool odd = (gl_SubgroupInvocationID & STRIDE) != 0;                                \
+        const float v0 = V[2 * n], v1 = V[2 * n + 1];                                            \
+        V[n] = (odd ? v1 : v0) + subgroupShuffleXor(odd ? v0 : v1, STRIDE);                      \
+    }
+#define SUMS32(V) ROUND(V, 16, 1u) ROUND(V, 8, 2u) ROUND(V, 4, 4u) ROUND(V, 2, 8u) ROUND(V, 1, 16u)
+
+// Indices are clamped, and what is not there replaced after the load: a load behind a condition is a branch,
+// and the loads of a loop then wait for each other.
+void main() {
+    const uint k = hc * p.h, chunks = (k + COLUMNS - 1) / COLUMNS;
+    const uint chunk = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint t0 = gl_WorkGroupID.y * T;
+    if (chunk >= chunks) return;
+    const uint at = chunk * COLUMNS + lane;
+    float x[T][STEPS];
+    [[unroll]] for (uint t = 0; t < T; ++t)
+        [[unroll]] for (uint s = 0; s < STEPS; ++s) {
+            const uint i = at + 32 * s;
+            const float v = streams[min(t0 + t, p.m - 1) * k + min(i, k - 1)];
+            x[t][s] = i < k && t0 + t < p.m ? v : 0.0;
+        }
+    [[unroll]] for (uint g = 0; g < GROUPS; ++g) {
+        float sum[T][32];
+        [[unroll]] for (uint n = 0; n < 32; ++n) {
+            const uint r = g * 32 + n;
+            float w[STEPS];
+            if (r < ROWS)
+                [[unroll]] for (uint s = 0; s < STEPS; ++s) w[s] = W[r * k + min(at + 32 * s, k - 1)];
+            [[unroll]] for (uint t = 0; t < T; ++t) {
+                float acc = 0.0;
+                if (r <= ROWS)
+                    [[unroll]] for (uint s = 0; s < STEPS; ++s) acc = fma(r < ROWS ? w[s] : x[t][s], x[t][s], acc);
+                sum[t][n] = acc;
+            }
+        }
+        [[unroll]] for (uint t = 0; t < T; ++t) {
+            SUMS32(sum[t])
+            if (t0 + t < p.m) part[((t0 + t) * chunks + chunk) * 32 * GROUPS + 32 * g + lane] = sum[t][0];
+        }
+    }
+}

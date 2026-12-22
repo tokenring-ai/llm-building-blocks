@@ -1,0 +1,32 @@
+{
+  "name": "vulkan-subgroup",
+  "summary": "The mix projection by subgroups of 128 or 256 columns; Sinkhorn iterations on two vectors of factors, not on the matrix",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3; `pre` needs subgroups of 32 with shuffles and workgroups of 512 (NVIDIA, AMD from RDNA)",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "sinkhorn_post.comp is after tr-infer, crates/tr-model/src/vulkan/sinkhorn.comp at d78f2569c (MIT); the interface was made self-contained. tr-infer is not public; its copyright holder contributed this. The other shaders were written for this repository; the two passes of `pre` follow this repository's cuda-tr-infer.",
+  "ops": {
+    "split": {
+      "hc": {
+        "min": 1,
+        "max": 8
+      }
+    },
+    "pre": {
+      "hc": {
+        "min": 1,
+        "max": 8
+      }
+    },
+    "post": {
+      "hc": {
+        "min": 1,
+        "max": 8
+      }
+    }
+  }
+}

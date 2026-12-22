@@ -1,0 +1,29 @@
+#version 460
+// The Sinkhorn residual's `post` (../../SPEC.md), Vulkan 1.0 core. Workgroup (g, t) takes the values
+// 64 g .. 64 g + 63 of token t: dispatch (ceil(h / 64), m, 1).
+// The number of streams is specialization constant 0, so that the loops have constant bounds and the
+// old values stay in registers.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint hc = 4;  // 1 to 8
+layout(push_constant) uniform Push {
+    uint h;
+    uint dst_stride, src_stride;  // comb[dst * dst_stride + src * src_stride]: (1, hc), or (hc, 1) for the transpose
+} p;
+layout(set = 0, binding = 0) buffer Streams { float streams[]; };  // [m][hc][h], in place
+layout(set = 0, binding = 1) readonly buffer Y { float y[]; };     // [m][h]
+layout(set = 0, binding = 2) readonly buffer Post { float post[]; };  // [m][hc]
+layout(set = 0, binding = 3) readonly buffer Comb { float comb[]; };  // [m][hc * hc]
+
+void main() {
+    const uint d = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (d >= p.h) return;
+    const uint st = t * hc * p.h + d, c = t * hc * hc;
+    const float add = y[t * p.h + d];
+    float prev[hc];
+    for (uint s = 0; s < hc; ++s) prev[s] = streams[st + s * p.h];
+    for (uint dst = 0; dst < hc; ++dst) {
+        float acc = add * post[t * hc + dst];
+        for (uint src = 0; src < hc; ++src) acc = fma(prev[src], comb[c + dst * p.dst_stride + src * p.src_stride], acc);
+        streams[st + dst * p.h] = acc;
+    }
+}

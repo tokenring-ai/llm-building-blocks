@@ -1,0 +1,11 @@
+{
+  "name": "metal-tiled",
+  "summary": "Scores tiles of 32 keys against several tokens in 8 x 8 matrices; selects by bins of equal width, then by the bits of the scores where they tie",
+  "backend": "metal",
+  "requires": "an Apple M1 or later (GPU family Apple7) and macOS 14",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "written for this repository; the choice follows the design of cuda-tiled in this repository (MIT, the same author)",
+  "ops": {"score": {}, "select": {"k": {"min": 1}}, "index": {"k": {"min": 1}}}
+}

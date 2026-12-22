@@ -1,0 +1,65 @@
+{
+ "implementation": "vulkan-blocked",
+ "source_sha256": "145c5f0da16eb4ea863fd6c1a857aa85e11b70bb0d124e5571c6c1c1421cf5f9",
+ "date": "2026-12-22",
+ "hardware": {
+  "gpu": "AMD Radeon Graphics (RADV GFX1151)",
+  "driver": "radv Mesa 25.0.7-2+deb13u1"
+ },
+ "largest_error": {
+  "delta": {
+   "y": 5.626041229856193e-07,
+   "state": 5.998823023056058e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "delta",
+   "params": {
+    "m": 1,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 2048,
+   "median_us": 13.232,
+   "min_us": 13.195,
+   "max_us": 13.303
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 16,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 1024,
+   "median_us": 23.513,
+   "min_us": 23.47,
+   "max_us": 23.682
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 64,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 512,
+   "median_us": 65.872,
+   "min_us": 64.977,
+   "max_us": 66.511
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 512,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 64,
+   "median_us": 467.836,
+   "min_us": 462.351,
+   "max_us": 473.057
+  }
+ ]
+}

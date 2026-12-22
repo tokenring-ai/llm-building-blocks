@@ -1,0 +1,15 @@
+{
+  "name": "rocm-fused",
+  "summary": "One dispatch for a few tokens (the last group to finish a token's mixes completes it); a wave of 32 tokens per slice of the matrix for more",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "after tr-infer, crates/tr-model/src/hip/sinkhorn_residual.hip at d78f2569c (MIT): its split with a lane per matrix entry and its last-group-finishes form; the kernels were rewritten for this repository. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "split": {"hc": {"min": 1, "max": 8}},
+    "pre": {"hc": {"min": 1, "max": 8}},
+    "post": {"hc": {"min": 1, "max": 8}}
+  }
+}

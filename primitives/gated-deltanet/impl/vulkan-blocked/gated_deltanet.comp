@@ -1,0 +1,221 @@
+#version 460
+// The Gated DeltaNet recurrence (../../SPEC.md). Vulkan 1.1 and subgroups of exactly 32.
+//
+// Tokens depend on each other, so the parallelism is over heads and columns. A workgroup takes 32 value
+// columns of one head; an invocation holds ROWS keys of COLS of them in registers from the first token to
+// the last. A value of q or k then serves COLS columns each time it is read from shared memory.
+//
+// B tokens are computed at once from the state S before them. With D(i, j) = exp(g[j + 1] + .. + g[i]),
+// D(i) = exp(g[0] + .. + g[i]) and k already scaled to its norm:
+//
+//   U_i = beta_i (V_i - D(i) k_i^T S - sum over j < i of D(i, j) (k_i . k_j) U_j)
+//   Y_i = D(i) q_i^T S + sum over j <= i of D(i, j) (q_i . k_j) U_j
+//   S   = D(B - 1) S + sum over i of k_i D(B - 1, i) U_i^T
+//
+// The decays are multiplied up: as differences of running sums of g they would lose the small ones that
+// follow a large one. The norms are only factors, applied after the sums. Tokens past the end of the last
+// block count as zeros, which change nothing.
+//
+// Dispatch (ceil(dv / 32), nv, 1).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint ROWS = 8;  // ceil(dk / 16), at most 16
+#ifndef TOKENS
+#define TOKENS 8  // computed together: 1 or a multiple of 4. 4 is about as fast; 16 needs more registers than there are
+#endif
+const uint B = TOKENS;
+layout(push_constant) uniform Push {
+    uint m, nk, nv, dk, dv;
+    uint first;  // the token to start with
+    uint periodic, l2norm;
+    float eps;
+} p;
+layout(set = 0, binding = 0) buffer State { float state[]; };         // [nv][dk][dv], in place
+layout(set = 0, binding = 1) readonly buffer Q { float q[]; };        // [m][nk][dk]
+layout(set = 0, binding = 2) readonly buffer K { float k[]; };        // [m][nk][dk]
+layout(set = 0, binding = 3) readonly buffer V { float v[]; };        // [m][nv][dv]
+layout(set = 0, binding = 4) readonly buffer G { float g[]; };        // [m][nv]
+layout(set = 0, binding = 5) readonly buffer Beta { float beta[]; };  // [m][nv]
+layout(set = 0, binding = 6) writeonly buffer Y { float y[]; };       // [m][nv][dv]
+
+const uint FOURS = (B + 3) / 4;
+const uint COLS = 4;                    // value columns of an invocation
+const uint KEYS = 16 * ROWS;            // keys, padded
+const uint ALL = (KEYS + 127) / 128 * 128;  // what the 128 invocations prepare
+const uint SHARE = ALL / 128;  // keys whose inputs an invocation prepares
+const uint PAIRS = B * (B + 1) / 2;     // of tokens j <= i
+const uint KK = B, KQ = B + PAIRS, SUMS = B + 2 * PAIRS;  // q.q, then k_j.k_i, then k_j.q_i
+const uint GROUPS = (SUMS + 31) / 32;
+uint pair(uint j, uint i) { return i * (i + 1) / 2 + j; }
+
+// The state on its way: a subgroup reads and writes whole rows of 32 columns, STAGE rows at a time in the
+// workgroup. More would be a little faster for one token, but workgroups with less shared memory run side by side.
+const uint STAGE = B == 1 ? 128 : 32;
+shared float stage[STAGE][32];
+shared float key[B][ALL], query[B][ALL];
+shared float parts[4][GROUPS * 32], sums[GROUPS * 32];
+shared float dots[2 * B][32];   // S^T k and S^T q by column
+shared float delta[B][32];      // D(B - 1, i) U_i / |k_i| by column
+shared float decay;             // D(B - 1)
+
+// exp(x) = 2^n exp(r), |r| <= ln(2) / 2, by a Taylor polynomial. The built-in one may be several units in
+// the last place off, and near exp(0) = 1 such errors add up over the tokens.
+float exp1(float x) {
+    x = clamp(x, -87.0, 88.0);
+    const float n = roundEven(x * 1.44269504);
+    float r = fma(n, -0.693145752, x);
+    r = fma(n, -1.42860677e-6, r);
+    float e = 1.0 / 5040.0;
+    e = fma(e, r, 1.0 / 720.0);
+    e = fma(e, r, 1.0 / 120.0);
+    e = fma(e, r, 1.0 / 24.0);
+    e = fma(e, r, 1.0 / 6.0);
+    e = fma(e, r, 0.5);
+    e = fma(e, r, 1.0);
+    e = fma(e, r, 1.0);
+    return e * uintBitsToFloat(uint(int(n) + 127) << 23);
+}
+
+// 32 sums over the lanes at once: each round halves the number a lane still works on, and lane n ends with sum
+// n in V[0]. That is 31 exchanges, not 5 for each sum. The rounds are written out so that every loop has a
+// constant bound of at most 32: drivers do not unroll others, and then keep the array in slow memory.
+#define ROUND(V, COUNT, STRIDE)                                                                  \
+    [[unroll]] for (uint n = 0; n < COUNT; ++n) {                                                \
+        const bool odd = (gl_SubgroupInvocationID & STRIDE) != 0;                                \
+        const float v0 = V[2 * n], v1 = V[2 * n + 1];                                            \
+        V[n] = (odd ? v1 : v0) + subgroupShuffleXor(odd ? v0 : v1, STRIDE);                      \
+    }
+#define SUMS32(V) ROUND(V, 16, 1u) ROUND(V, 8, 2u) ROUND(V, 4, 4u) ROUND(V, 2, 8u) ROUND(V, 1, 16u)
+
+// The same over the 16 lanes that share their columns, for 32 sums: V[n] becomes sum number 8 n + (lane & 7), n < 4.
+#define SUMS16(V)                                                                                \
+    ROUND(V, 16, 1u) ROUND(V, 8, 2u) ROUND(V, 4, 4u)                                             \
+    [[unroll]] for (uint n = 0; n < 4; ++n) V[n] += subgroupShuffleXor(V[n], 8);
+
+// Indices are clamped, and what is not there replaced after the load: a load behind a condition is a branch,
+// and the loads of a loop then wait for each other.
+void main() {
+    const uint lane = gl_SubgroupInvocationID, group = gl_SubgroupID, id = group * 32 + lane;
+    const uint head = gl_WorkGroupID.y, col0 = gl_WorkGroupID.x * 32, end = p.first + p.m;
+    const uint from = p.periodic != 0 ? head % p.nk : head / (p.nv / p.nk);  // its key head
+    const uint row0 = (lane & 15) * ROWS, col = 8 * group + 4 * (lane >> 4);  // this invocation's part of the state
+    const uint at = head * p.dk;
+    float s[ROWS * COLS];
+    for (uint a = 0; a < ALL / STAGE; ++a) {
+        [[unroll]] for (uint n = 0; n < STAGE / 4; ++n) {
+            const uint row = STAGE * a + 4 * n + group;
+            const float x = state[(at + min(row, p.dk - 1)) * p.dv + min(col0 + lane, p.dv - 1)];
+            stage[4 * n + group][lane] = row < p.dk && col0 + lane < p.dv ? x : 0.0;
+        }
+        barrier();
+        [[unroll]] for (uint r = 0; r < ROWS; ++r)
+            if ((row0 + r) / STAGE == a)
+                [[unroll]] for (uint c = 0; c < COLS; ++c) s[r * COLS + c] = stage[(row0 + r) % STAGE][col + c];
+        barrier();
+    }
+
+    for (uint t = p.first; t < end; t += B) {
+        // The sums over all keys that do not involve the state.
+        float part[GROUPS][32];
+        [[unroll]] for (uint a = 0; a < GROUPS; ++a)
+            [[unroll]] for (uint n = 0; n < 32; ++n) part[a][n] = 0.0;
+        [[unroll]] for (uint a = 0; a < SHARE; ++a) {
+            const uint row = id + 128 * a;
+            float w[B];
+            [[unroll]] for (uint i = 0; i < B; ++i) {
+                const bool there = t + i < end && row < p.dk;
+                const uint o = (min(t + i, end - 1) * p.nk + from) * p.dk + min(row, p.dk - 1);
+                const float ql = q[o], kl = k[o];
+                const float qi = there ? ql : 0.0;
+                w[i] = there ? kl : 0.0;
+                [[unroll]] for (uint j = 0; j < B; ++j) if (j <= i) {
+                    part[(KK + pair(j, i)) / 32][(KK + pair(j, i)) % 32] = fma(w[j], w[i], part[(KK + pair(j, i)) / 32][(KK + pair(j, i)) % 32]);
+                    part[(KQ + pair(j, i)) / 32][(KQ + pair(j, i)) % 32] = fma(w[j], qi, part[(KQ + pair(j, i)) / 32][(KQ + pair(j, i)) % 32]);
+                }
+                part[i / 32][i % 32] = fma(qi, qi, part[i / 32][i % 32]);
+                key[i][row] = w[i];
+                query[i][row] = qi;
+            }
+        }
+        [[unroll]] for (uint a = 0; a < GROUPS; ++a) {
+            SUMS32(part[a])
+            parts[group][32 * a + lane] = part[a][0];
+        }
+        barrier();
+
+        [[unroll]] for (uint n = id; n < GROUPS * 32; n += 128) sums[n] = parts[0][n] + parts[1][n] + parts[2][n] + parts[3][n];
+        float keys[B * ROWS], dot_[FOURS][32];
+        [[unroll]] for (uint a = 0; a < FOURS; ++a)
+            [[unroll]] for (uint n = 0; n < 32; ++n) dot_[a][n] = 0.0;
+        [[unroll]] for (uint i = 0; i < B; ++i)
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                const float ki = key[i][row0 + r], qi = query[i][row0 + r];
+                keys[i * ROWS + r] = ki;
+                [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                    dot_[i / 4][8 * (i % 4) + c] = fma(s[r * COLS + c], ki, dot_[i / 4][8 * (i % 4) + c]);
+                    dot_[i / 4][8 * (i % 4) + COLS + c] = fma(s[r * COLS + c], qi, dot_[i / 4][8 * (i % 4) + COLS + c]);
+                }
+            }
+        [[unroll]] for (uint a = 0; a < FOURS; ++a) {
+            SUMS16(dot_[a])
+            if ((lane & 8) == 0)
+                [[unroll]] for (uint n = 0; n < min(B, 4); ++n) {
+                    const uint e = 8 * n + (lane & 7);
+                    dots[8 * a + e / COLS][col + e % COLS] = dot_[a][n];
+                }
+        }
+        barrier();
+
+        if (group == 0) {  // a lane a column
+            const float scale = inversesqrt(float(p.dk));
+            const uint c = col0 + lane;
+            float u[B];  // U_j / |k_j|, decayed up to the token at hand
+            float all = 1.0;
+            [[unroll]] for (uint i = 0; i < B; ++i) {
+                const bool there = t + i < end && c < p.dv;
+                const uint token = min(t + i, end - 1) * p.nv + head;
+                const float vi = v[token * p.dv + min(c, p.dv - 1)], bi = beta[token], gi = g[token];
+                const float d = t + i < end ? exp1(gi) : 1.0;
+                const float ki = p.l2norm != 0 ? inversesqrt(sums[KK + pair(i, i)] + p.eps) : 1.0;
+                const float qi = p.l2norm != 0 ? scale * inversesqrt(sums[i] + p.eps) : scale;
+                all *= d;
+                float seen = all * dots[2 * i][lane], result = all * dots[2 * i + 1][lane];
+                [[unroll]] for (uint j = 0; j < B; ++j) if (j < i) {
+                    u[j] *= d;
+                    seen = fma(u[j], sums[KK + pair(j, i)], seen);
+                    result = fma(u[j], sums[KQ + pair(j, i)], result);
+                }
+                u[i] = there ? ki * (bi * (vi - ki * seen)) : 0.0;
+                result = fma(u[i], sums[KQ + pair(i, i)], result);
+                if (there) y[token * p.dv + c] = qi * result;
+            }
+            [[unroll]] for (uint i = 0; i < B; ++i) delta[i][lane] = u[i];
+            if (lane == 0) decay = all;
+        }
+        barrier();
+
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            float d[B];
+            [[unroll]] for (uint i = 0; i < B; ++i) d[i] = delta[i][col + c];
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                float x = s[r * COLS + c] * decay;
+                [[unroll]] for (uint i = 0; i < B; ++i) x = fma(keys[i * ROWS + r], d[i], x);
+                s[r * COLS + c] = x;
+            }
+        }
+        barrier();
+    }
+    for (uint a = 0; a < ALL / STAGE; ++a) {
+        [[unroll]] for (uint r = 0; r < ROWS; ++r)
+            if ((row0 + r) / STAGE == a)
+                [[unroll]] for (uint c = 0; c < COLS; ++c) stage[(row0 + r) % STAGE][col + c] = s[r * COLS + c];
+        barrier();
+        [[unroll]] for (uint n = 0; n < STAGE / 4; ++n) {
+            const uint row = STAGE * a + 4 * n + group;
+            if (row < p.dk && col0 + lane < p.dv) state[(at + row) * p.dv + col0 + lane] = stage[4 * n + group][lane];
+        }
+        barrier();
+    }
+}

@@ -1,0 +1,5 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  lbb_vulkan_shader(delta1 gated_deltanet.comp -DTOKENS=1)
+  lbb_vulkan_shader(delta8 gated_deltanet.comp -DTOKENS=8)
+endif()

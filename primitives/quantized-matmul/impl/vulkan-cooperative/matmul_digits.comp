@@ -1,0 +1,111 @@
+#version 460
+// The activations of a matrix product as integers (../../SPEC.md), for matmul_tile.comp. Vulkan 1.1 and
+// subgroups of exactly 32.
+//
+//   -DDIGITS=3              each 32 columns become 24-bit integers X with x = X * scale. The scale is a power
+//                           of two, so the largest |X| is above 2^21. X = 65536 a + 256 b + c, digits in -128 .. 127
+//   -DDIGITS=1 -DFORMAT=f   mul_q8's rounding for W in format 8 or 12, which is ggml's (MIT, see LICENSE)
+//   ... -DROUNDED           the same as float32, code * scale, for matmul_row.comp
+//
+// A workgroup takes 256 columns of one token. Dispatch (ceil(k / 256), m rounded up to a multiple of 16, 1).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint k, m; } p;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };  // [m][k]
+#ifdef ROUNDED
+layout(set = 0, binding = 1) writeonly buffer Rounded { float rounded[]; };  // [m][k]
+#else
+layout(set = 0, binding = 1) writeonly buffer Digits { uint digits[]; };  // [m / 16][k / 32][DIGITS][16 tokens][32 columns], bytes
+layout(set = 0, binding = 2) writeonly buffer Scales { float scales[]; };  // [m / 16][k / 32][2][16 tokens]: scale, and scale * sum of X
+#endif
+
+#if DIGITS == 1
+shared vec2 tops[8];  // magnitude; value
+
+// Correctly rounded a / b, which Vulkan's division need not be.
+precise float divide(float a, float b) {
+    precise const float r0 = 1.0 / b;
+    precise const float r = fma(fma(-b, r0, 1.0), r0, r0);
+    precise const float q = a * r;
+    precise const float rest = fma(-b, q, a);
+    return fma(rest, r, q);
+}
+uint half_bits(float v) {  // v >= 0, halves to even
+    const uint a = floatBitsToUint(v);
+    if (a < 0x38800000u) return uint(roundEven(v * 16777216.0));
+    const uint b = a - 0x38000000u;
+    return (b + 0xfffu + (b >> 13 & 1u)) >> 13;
+}
+float from_half(uint a) { return a < 0x400u ? float(a) / 16777216.0 : uintBitsToFloat((a << 13) + 0x38000000u); }
+#endif
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, s = gl_SubgroupID, t = gl_WorkGroupID.y;
+    const uint j = gl_WorkGroupID.x * 256 + s * 32 + lane;
+    const bool there = j < p.k && t < p.m;
+    float v = x[min(t, p.m - 1) * p.k + min(j, p.k - 1)];
+    v = there ? v : 0.0;
+    float peak = abs(v);
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) peak = max(peak, subgroupShuffleXor(peak, o));
+    int X;
+    float scale;
+#if DIGITS == 3
+    int e = min(126, 22 - (int(floatBitsToUint(peak) >> 23) - 127));
+    if (roundEven(peak * uintBitsToFloat(uint(e + 127) << 23)) > 8355711.0) --e;  // 0x7f7f7f, the most three digits hold
+    X = int(roundEven(v * uintBitsToFloat(uint(e + 127) << 23)));
+    scale = uintBitsToFloat(uint(127 - e) << 23);
+    // max() may drop a NaN, so ask every value
+    uint wrong = (floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u ? 1 : 0;
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) wrong |= subgroupShuffleXor(wrong, o);
+    if (wrong != 0) {
+        X = 0;
+        scale = uintBitsToFloat(0x7fc00000u);
+    }
+#elif FORMAT == 8
+    const float a = divide(peak, 127.0);
+    precise const float y = a > 0.0 ? v * divide(1.0, a) : 0.0;
+    float q = trunc(y);
+    q += abs(y - q) >= 0.5 ? sign(y) : 0.0;
+    X = int(q);
+    scale = from_half(half_bits(a));
+#else
+    uint first = abs(v) == peak ? lane : 32;
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) first = min(first, subgroupShuffleXor(first, o));
+    const float value = subgroupShuffle(v, first & 31);
+    if (lane == 0) tops[s] = vec2(peak, value);
+    barrier();
+    vec2 top = tops[0];
+    [[unroll]] for (uint i = 1; i < 8; ++i) top = tops[i].x > top.x ? tops[i] : top;
+    if (top.x > 0.0) {
+        const float u = divide(-127.0, top.y);
+        precise const float y = u * v;
+        X = min(127, int(roundEven(y)));
+        scale = divide(1.0, u);
+    } else {
+        X = 0;
+        scale = 0.0;
+    }
+#endif
+    if (j >= p.k) return;  // whole subgroups
+#ifdef ROUNDED
+    if (t < p.m) rounded[t * p.k + j] = scale * float(X);
+#else
+    int sum = X;
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) sum += subgroupShuffleXor(sum, o);
+    const uint at = t / 16 * (p.k / 32) + j / 32;
+    [[unroll]] for (uint d = DIGITS; d-- > 0;) {
+        const int digit = bitfieldExtract(X, 0, 8);
+        X = (X - digit) >> 8;
+        uint word = (uint(digit) & 255u) << (lane % 4 * 8);
+        word |= subgroupShuffleXor(word, 1);
+        word |= subgroupShuffleXor(word, 2);
+        if (lane % 4 == 0) digits[(at * DIGITS + d) * 128 + t % 16 * 8 + lane / 4] = word;
+    }
+    if (lane == 0) {
+        scales[at * 32 + t % 16] = scale;
+        scales[at * 32 + 16 + t % 16] = scale * float(sum);
+    }
+#endif
+}

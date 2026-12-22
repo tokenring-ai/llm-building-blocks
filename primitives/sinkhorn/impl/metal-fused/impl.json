@@ -1,0 +1,15 @@
+{
+  "name": "metal-fused",
+  "summary": "The matrix stays in the registers of one quadgroup a token; the mix in slices, in 8 x 8 blocks from 8 tokens on, then everything else of `pre` in one threadgroup a token",
+  "backend": "metal",
+  "requires": "an Apple M1 or later (GPU family Apple7) and macOS 14",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "after tr-infer, crates/tr-model/src/metal/sinkhorn.metal at 789ff2fb4 (MIT): the slices and the fused second pass are its design. Rewritten for this repository: the split for any number of streams on quadgroups, float4 columns throughout, h of any size, the mix of many tokens read in place. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "split": {"hc": {"min": 1, "max": 8}},
+    "pre": {"hc": {"min": 1, "max": 8}, "h": {"max": 32768}},
+    "post": {"hc": {"min": 1, "max": 8}, "h": {"max": 32768}}
+  }
+}

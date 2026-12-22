@@ -1,0 +1,170 @@
+#version 460
+// The Sinkhorn residual's `split` (../../SPEC.md), or with -DPRE the second and last pass of `pre`: the
+// mixes from the parts sinkhorn_mix.comp left, their split, and the mixed and normalised input.
+//
+// The Sinkhorn iterations only scale rows and columns of one fixed matrix K = softmax + eps, so the two
+// vectors of factors are iterated and K is left alone: comb[src][dst] = u[src] K[src][dst] v[dst]. That
+// is the same arithmetic with fewer operations, and rounding errors do not pile up in the matrix.
+//
+// split: dispatch (ceil(m / 32), 1, 1), an invocation a token. PRE: dispatch (m, 1, 1), a workgroup a token.
+#extension GL_EXT_control_flow_attributes : require
+#ifdef PRE
+layout(local_size_x = 512) in;
+#else
+layout(local_size_x = 32) in;
+#endif
+layout(constant_id = 0) const uint hc = 4;  // 1 to 8
+#ifdef PRE
+layout(constant_id = 1) const uint SPAN = 8;   // ceil(h / 512): values of an invocation, in registers
+layout(constant_id = 2) const uint RUNS = 4;   // ceil(chunks / 16), chunks as in sinkhorn_mix.comp
+#endif
+layout(push_constant) uniform Push {
+    uint m, h;
+    uint iters;
+    float split_eps, mix_eps, rms_eps;
+    uint chunks;  // of sinkhorn_mix.comp
+} p;
+const uint ROWS = 2 * hc + hc * hc;
+layout(set = 0, binding = 0) readonly buffer Scale { float scale[3]; };
+layout(set = 0, binding = 1) readonly buffer Base { float base[]; };   // [ROWS]
+layout(set = 0, binding = 2) writeonly buffer Pre { float pre[]; };    // [m][hc]
+layout(set = 0, binding = 3) writeonly buffer Post { float post[]; };  // [m][hc]
+layout(set = 0, binding = 4) writeonly buffer Comb { float comb[]; };  // [m][hc * hc]
+#ifdef PRE
+layout(set = 0, binding = 5) readonly buffer Part { float part[]; };        // see sinkhorn_mix.comp
+layout(set = 0, binding = 6) readonly buffer Streams { float streams[]; };  // [m][hc][h]
+layout(set = 0, binding = 7) readonly buffer Norm { float norm[]; };        // [h]
+layout(set = 0, binding = 8) writeonly buffer X { float x[]; };             // [m][h]
+const uint PITCH = (ROWS / 32 + 1) * 32;  // sums a chunk: the rows, then the sum of squares
+shared float mixes[PITCH];
+shared float some[16][PITCH];
+shared float gate[hc];
+shared float squares[512];
+shared float sums[32];
+#else
+layout(set = 0, binding = 5) readonly buffer Mixes { float mixes[]; };  // [m][ROWS]
+#endif
+
+// The built-in exp may be off by 3 + 2 |x| units in the last place, too much for the bounds here. This
+// one is within about one: exp(x) = 2^n exp(r), |r| <= ln(2) / 2, and a Taylor polynomial.
+float exp1(float x) {
+    x = clamp(x, -87.0, 88.0);
+    const float n = roundEven(x * 1.44269504);
+    float r = fma(n, -0.693145752, x);
+    r = fma(n, -1.42860677e-6, r);
+    float e = 1.0 / 5040.0;
+    e = fma(e, r, 1.0 / 720.0);
+    e = fma(e, r, 1.0 / 120.0);
+    e = fma(e, r, 1.0 / 24.0);
+    e = fma(e, r, 1.0 / 6.0);
+    e = fma(e, r, 0.5);
+    e = fma(e, r, 1.0);
+    e = fma(e, r, 1.0);
+    return e * uintBitsToFloat(uint(int(n) + 127) << 23);
+}
+float sigmoid(float z) { return 1.0 / (1.0 + exp1(-z)); }
+
+// The gates and the matrix of token t from mixes[at ..].
+void split(uint t, uint at) {
+    [[unroll]] for (uint i = 0; i < hc; ++i) {
+        const float g = sigmoid(fma(mixes[at + i], scale[0], base[i])) + p.split_eps;
+        pre[t * hc + i] = g;
+#ifdef PRE
+        gate[i] = g;
+#endif
+        post[t * hc + i] = 2.0 * sigmoid(fma(mixes[at + hc + i], scale[1], base[hc + i]));
+    }
+    float K[hc * hc], u[hc], v[hc];  // K[dst + src * hc]
+    [[unroll]] for (uint src = 0; src < hc; ++src) {
+        float top = -1.0 / 0.0, sum = 0.0;
+        [[unroll]] for (uint dst = 0; dst < hc; ++dst) {
+            const uint i = dst + src * hc;
+            K[i] = fma(mixes[at + 2 * hc + i], scale[2], base[2 * hc + i]);
+            top = max(top, K[i]);
+        }
+        [[unroll]] for (uint dst = 0; dst < hc; ++dst) {
+            K[dst + src * hc] = exp1(K[dst + src * hc] - top);
+            sum += K[dst + src * hc];
+        }
+        const float inv = 1.0 / sum;
+        [[unroll]] for (uint dst = 0; dst < hc; ++dst) K[dst + src * hc] = fma(K[dst + src * hc], inv, p.split_eps);
+        u[src] = 1.0;
+        v[src] = 1.0;
+    }
+    for (uint it = 0; it < p.iters; ++it) {
+        if (it > 0)
+            [[unroll]] for (uint src = 0; src < hc; ++src) {
+                float sum = 0.0;
+                [[unroll]] for (uint dst = 0; dst < hc; ++dst) sum = fma(K[dst + src * hc], v[dst], sum);
+                u[src] *= 1.0 / fma(u[src], sum, p.split_eps);
+            }
+        [[unroll]] for (uint dst = 0; dst < hc; ++dst) {
+            float sum = 0.0;
+            [[unroll]] for (uint src = 0; src < hc; ++src) sum = fma(K[dst + src * hc], u[src], sum);
+            v[dst] *= 1.0 / fma(v[dst], sum, p.split_eps);
+        }
+    }
+    [[unroll]] for (uint src = 0; src < hc; ++src)
+        [[unroll]] for (uint dst = 0; dst < hc; ++dst) comb[t * hc * hc + dst + src * hc] = K[dst + src * hc] * u[src] * v[dst];
+}
+
+#ifndef PRE
+void main() {
+    const uint t = gl_GlobalInvocationID.x;
+    if (t < p.m) split(t, t * ROWS);
+}
+#else
+void main() {
+    const uint t = gl_WorkGroupID.x, id = gl_LocalInvocationIndex, k = hc * p.h;
+    // Loads are not behind conditions, and loops are unrolled: otherwise each load waits for the one before it.
+    const uint lane = id & 31, share = id >> 5;
+    [[unroll]] for (uint n = lane; n < PITCH; n += 32) {
+        float sum = 0.0;
+        [[unroll]] for (uint i = 0; i < RUNS; ++i) {
+            const uint c = share + 16 * i;
+            const float v = part[(t * p.chunks + min(c, p.chunks - 1)) * PITCH + n];
+            sum += c < p.chunks ? v : 0.0;
+        }
+        some[share][n] = sum;
+    }
+    barrier();
+    if (id < PITCH) {
+        float sum = 0.0;
+        [[unroll]] for (uint i = 0; i < 16; ++i) sum += some[i][id];
+        mixes[id] = sum;
+    }
+    barrier();
+    const float f = inversesqrt(mixes[ROWS] / float(k) + p.mix_eps);
+    barrier();
+    if (id < ROWS) mixes[id] *= f;
+    barrier();
+    if (id == 0) split(t, 0);
+    barrier();
+    float g[hc], z[SPAN];
+    [[unroll]] for (uint s = 0; s < hc; ++s) g[s] = gate[s];
+    float sum = 0.0;
+    [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+        const uint d = id + 512 * i;
+        z[i] = 0.0;
+        [[unroll]] for (uint s = 0; s < hc; ++s) z[i] = fma(g[s], streams[(t * hc + s) * p.h + min(d, p.h - 1)], z[i]);
+        z[i] = d < p.h ? z[i] : 0.0;
+        sum = fma(z[i], z[i], sum);
+    }
+    squares[id] = sum;
+    barrier();
+    if (id < 32) {
+        float s = 0.0;
+        [[unroll]] for (uint i = 0; i < 16; ++i) s += squares[id + 32 * i];
+        sums[id] = s;
+    }
+    barrier();
+    sum = 0.0;
+    [[unroll]] for (uint i = 0; i < 32; ++i) sum += sums[i];
+    const float inv = inversesqrt(sum / float(p.h) + p.rms_eps);
+    [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+        const uint d = id + 512 * i;
+        const float w = norm[min(d, p.h - 1)];
+        if (d < p.h) x[t * p.h + d] = z[i] * (inv * w);
+    }
+}
+#endif

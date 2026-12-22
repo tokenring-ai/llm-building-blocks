@@ -1,0 +1,56 @@
+{
+ "implementation": "vulkan-blocked",
+ "source_sha256": "cb02f3946f7f09445114217bf9516f3fea383744bced47c6af428b5b052c0660",
+ "date": "2026-12-22",
+ "hardware": {
+  "gpu": "AMD Radeon Graphics (RADV GFX1151)",
+  "driver": "radv Mesa 25.0.7-2+deb13u1"
+ },
+ "largest_error": {
+  "scan": {
+   "y": 1.0200396826915864e-06,
+   "state": 1.265622765317209e-06
+  }
+ },
+ "timings": [
+  {
+   "op": "scan",
+   "params": {
+    "m": 1,
+    "heads": 32,
+    "dk": 128,
+    "dv": 128
+   },
+   "calls_per_batch": 2048,
+   "median_us": 13.208,
+   "min_us": 13.178,
+   "max_us": 13.277
+  },
+  {
+   "op": "scan",
+   "params": {
+    "m": 16,
+    "heads": 32,
+    "dk": 128,
+    "dv": 128
+   },
+   "calls_per_batch": 1024,
+   "median_us": 23.644,
+   "min_us": 23.613,
+   "max_us": 23.771
+  },
+  {
+   "op": "scan",
+   "params": {
+    "m": 256,
+    "heads": 32,
+    "dk": 128,
+    "dv": 128
+   },
+   "calls_per_batch": 128,
+   "median_us": 240.782,
+   "min_us": 238.403,
+   "max_us": 241.894
+  }
+ ]
+}

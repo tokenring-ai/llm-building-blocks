@@ -1,0 +1,13 @@
+{
+  "name": "rocm-columns",
+  "summary": "One kernel without shared memory: a wave holds all keys of 16 value columns from the first token to the last, with the decays kept aside in a factor",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository after the measurements of cuda-tr-infer's scheme on this GPU. That a wave's lanes are the keys of a few columns is also how tr-infer's ROCm kernel for Gated DeltaNet works (gdn_delta_tiled, crates/tr-model/src/hip/kernels.hip at 0d3deaa35, MIT). New here: the decays in a factor, sums over lanes packed by columns, no shared memory. Only the idea: a comment there credits it to pwilkin's Strix Halo work on llama.cpp's kernels, of which nothing was read or copied. The sums over lanes began in this repository's kda/cuda-tr-infer (MIT). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "scan": {"dk": {"min": 1, "max": 256}}
+  }
+}

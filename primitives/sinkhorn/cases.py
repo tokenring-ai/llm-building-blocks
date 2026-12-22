@@ -58,6 +58,8 @@ TESTS = (
     + [case("split", m=33, hc=hc, iters=i, spread=s) for hc in (2, 4) for i in (1, 2, 20) for s in (0.1, 8.0)]
     + [case("pre", m=m, hc=hc, h=h) for hc in range(1, 9) for m, h in ((1, 4), (3, 132), (5, 1024))]
     + [case("pre", m=m, hc=4, h=h) for m, h in ((1, 4096), (17, 4096), (2, 5120), (3, 7))]
+    # Many tokens with a width hc * h that is no multiple of a tile's
+    + [case("pre", m=m, hc=hc, h=h) for hc in range(1, 9) for m, h in ((16, 132), (39, 1024))]
     + [case("post", m=m, hc=hc, h=h) for hc in range(1, 9) for m, h in ((1, 1), (3, 130), (5, 1024))]
     + [case("post", m=3, hc=hc, h=4096, src_minor=s) for hc in (2, 3, 4) for s in (0, 1)]
 )

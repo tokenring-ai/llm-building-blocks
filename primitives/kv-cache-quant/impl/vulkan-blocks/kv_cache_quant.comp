@@ -1,0 +1,168 @@
+#version 460
+// The rotated, block-quantized key/value cache (../../SPEC.md): -DHADAMARD, -DENCODE or -DDECODE. Vulkan
+// 1.1 with 16-bit storage buffers, and subgroups of exactly 32.
+//
+// An invocation holds one block of 32 consecutive values, so that its largest value, its codes and the
+// Hadamard butterflies up to distance 16 are register arithmetic. Longer distances pair whole blocks:
+// neighbours in the subgroup, or from 1,024 on in another subgroup, by way of shared memory.
+//
+// The rows do not matter: x is one run of `count` values, transformed ROT at a time. Dispatch any grid
+// (x, y, 1) of at least ceil(count / 4096) workgroups.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint ROT = 0;   // values transformed together: 0, or a power of two from 2 to 4096
+layout(constant_id = 1) const uint BITS = 8;  // 8 or 4
+layout(push_constant) uniform Push {
+    uint count;    // values in all: a multiple of 32, except with HADAMARD
+    float factor;  // 1 / sqrt(ROT)
+} p;
+#ifdef HADAMARD
+layout(set = 0, binding = 0) buffer X { float x[]; };  // in place
+#endif
+#ifdef ENCODE
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer Codes { uint codes[]; };  // BITS words a block, little-endian
+layout(set = 0, binding = 2) writeonly buffer Scales { uint16_t scales[]; };
+#endif
+#ifdef DECODE
+layout(set = 0, binding = 0) writeonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Codes { uint codes[]; };
+layout(set = 0, binding = 2) readonly buffer Scales { uint16_t scales[]; };
+#endif
+
+// The values of the workgroup, to pair subgroups, and on their way out: a subgroup then writes whole runs of
+// 32 values. Each lane writing its own block took several times as long.
+#ifdef ENCODE
+shared float far[ROT > 1024 ? 4096 : 1];
+#else
+shared float far[4096];
+#endif
+
+void transform(inout float v[32]) {
+    const uint lane = gl_SubgroupInvocationID, id = gl_SubgroupID * 32 + lane;
+    [[unroll]] for (uint h = 1; h < 32; h *= 2)
+        if (h < ROT)
+            [[unroll]] for (uint i = 0; i < 32; ++i)
+                if ((i & h) == 0) {
+                    const float a = v[i], b = v[i + h];
+                    v[i] = a + b;
+                    v[i + h] = a - b;
+                }
+    [[unroll]] for (uint h = 1; h < 32; h *= 2)
+        if (32 * h < ROT) {
+            const float sign = (lane & h) != 0 ? -1.0 : 1.0;
+            [[unroll]] for (uint i = 0; i < 32; ++i) v[i] = fma(sign, v[i], subgroupShuffleXor(v[i], h));
+        }
+    [[unroll]] for (uint h = 32; h < 128; h *= 2)
+        if (32 * h < ROT) {
+            const float sign = (id & h) != 0 ? -1.0 : 1.0;
+            [[unroll]] for (uint i = 0; i < 32; ++i) far[id * 32 + i] = v[i];
+            barrier();
+            [[unroll]] for (uint i = 0; i < 32; ++i) v[i] = fma(sign, v[i], far[(id ^ h) * 32 + i]);
+            barrier();
+        }
+    [[unroll]] for (uint i = 0; i < 32; ++i) v[i] *= p.factor;
+}
+
+// float32 to float16, halves to even, subnormals included; |v| < 65520. The built-in packHalf2x16 leaves the
+// rounding to the driver.
+uint half_bits(float v) {
+    const uint sign = floatBitsToUint(v) >> 16 & 0x8000u, a = floatBitsToUint(v) & 0x7fffffffu;
+    if (a < 0x38800000u) return sign | uint(roundEven(uintBitsToFloat(a) * 16777216.0));
+    const uint b = a - 0x38000000u;
+    return sign | (b + 0xfffu + (b >> 13 & 1u)) >> 13;
+}
+float from_half(uint h) {
+    const uint a = h & 0x7fffu;
+    const float v = a < 0x400u ? float(a) / 16777216.0 : uintBitsToFloat((a << 13) + 0x38000000u);
+    return (h & 0x8000u) != 0 ? -v : v;
+}
+
+#ifdef ENCODE
+void encode_block(const float v[32], uint block) {
+    float peak = 0.0, top = 0.0;  // the first of the largest, with its sign
+    [[unroll]] for (uint i = 0; i < 32; ++i) {
+        const bool more = abs(v[i]) > top;
+        peak = more ? v[i] : peak;
+        top = more ? abs(v[i]) : top;
+    }
+    precise float d;
+    if (BITS == 8) {  // top / 127, correctly rounded: Vulkan's own division need not be
+        const float r = 1.0 / 127.0;
+        precise const float q = top * r;
+        precise const float rest = fma(-127.0, q, top);
+        d = fma(rest, r, q);
+    } else {
+        d = top > 0.0 ? peak * -0.125 : -0.0;
+    }
+    scales[block] = uint16_t(half_bits(d));
+    precise float inv = 0.0;
+    if (abs(d) >= 1.17549435e-38) {
+        precise const float r = 1.0 / d;
+        precise const float rest = fma(-d, r, 1.0);
+        inv = fma(rest, r, r);
+    }
+    uint code[32];
+    [[unroll]] for (uint i = 0; i < 32; ++i) {
+        precise const float y = v[i] * inv;
+        if (BITS == 8) {
+            float q = trunc(y);
+            q += abs(y - q) >= 0.5 ? sign(y) : 0.0;
+            code[i] = uint(int(q)) & 255u;
+        } else {
+            code[i] = uint(min(int(y + 8.5), 15));
+        }
+    }
+    if (BITS == 8)
+        [[unroll]] for (uint i = 0; i < 8; ++i)
+            codes[block * 8 + i] = code[4 * i] | code[4 * i + 1] << 8 | code[4 * i + 2] << 16 | code[4 * i + 3] << 24;
+    else
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            uint w = 0;
+            [[unroll]] for (uint b = 0; b < 4; ++b) w |= (code[4 * i + b] | code[16 + 4 * i + b] << 4) << (8 * b);
+            codes[block * 4 + i] = w;
+        }
+}
+#endif
+
+// Indices are clamped, and what is not there replaced after the load: a load behind a condition is a branch,
+// and the loads of a loop then wait for each other.
+void main() {
+    const uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint block = group * 128 + gl_SubgroupID * 32 + gl_SubgroupInvocationID, at = block * 32;
+    float v[32];
+#ifdef DECODE
+    const uint last = min(block, p.count / 32 - 1);
+    const float d = from_half(uint(scales[last]));
+    [[unroll]] for (uint i = 0; i < BITS; ++i) {
+        const uint w = codes[last * BITS + i];
+        [[unroll]] for (uint b = 0; b < 4; ++b) {
+            if (BITS == 8) {
+                v[4 * i + b] = float(bitfieldExtract(int(w), int(8 * b), 8)) * d;
+            } else {
+                v[(4 * i + b) & 31] = float(int(w >> (8 * b) & 15) - 8) * d;
+                v[(4 * i + b + 16) & 31] = float(int(w >> (8 * b + 4) & 15) - 8) * d;
+            }
+        }
+    }
+#else
+    [[unroll]] for (uint i = 0; i < 32; ++i) {
+        const float a = x[min(at + i, p.count - 1)];
+        v[i] = at + i < p.count ? a : 0.0;
+    }
+#endif
+    if (ROT > 1) transform(v);
+#ifdef ENCODE
+    if (at < p.count) encode_block(v, block);
+#else
+    const uint lane = gl_SubgroupInvocationID, first = gl_SubgroupID * 1024;
+    [[unroll]] for (uint i = 0; i < 32; ++i) far[first + 32 * lane + i] = v[i];
+    barrier();
+    const uint to = group * 4096 + first + lane;
+    [[unroll]] for (uint i = 0; i < 32; ++i)
+        if (to + 32 * i < p.count) x[to + 32 * i] = far[first + 32 * i + lane];
+#endif
+}

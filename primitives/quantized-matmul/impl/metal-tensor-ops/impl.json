@@ -1,0 +1,14 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "Straight from the GGUF bytes: float32 for one or two tokens, the M5's tensor operations for more, with float32 (mul) or 8-bit activations (mul_q8), 32 columns a product",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. The block layouts, the unpacking of Q4_K's scales and both roundings of mul_q8 follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE), as in cuda-tensor-core of this repository.",
+  "ops": {
+    "mul": {"type": {"values": [8, 12]}, "k": {"multiple_of": 32}},
+    "mul_q8": {"type": {"values": [8, 12]}, "k": {"multiple_of": 32}}
+  }
+}

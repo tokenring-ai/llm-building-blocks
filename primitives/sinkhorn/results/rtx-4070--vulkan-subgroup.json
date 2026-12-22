@@ -1,0 +1,132 @@
+{
+ "implementation": "vulkan-subgroup",
+ "source_sha256": "19a22652adc5b2c72ea45d49fe1f6289e8e0f22067fcd30839ec8152824fe9bd",
+ "date": "2026-12-22",
+ "hardware": {
+  "gpu": "NVIDIA GeForce RTX 4070",
+  "driver": "NVIDIA 615.71.10"
+ },
+ "largest_error": {
+  "split": {
+   "pre": 1.3657128551514076e-07,
+   "post": 1.3404497099208628e-07,
+   "comb": 3.517650038299645e-07
+  },
+  "pre": {
+   "pre": 1.6334432390964762e-07,
+   "post": 1.3039706359658372e-07,
+   "comb": 1.506571613829324e-07,
+   "x": 1.6747960343436477e-07
+  },
+  "post": {
+   "streams": 7.899987101259825e-08
+  }
+ },
+ "timings": [
+  {
+   "op": "pre",
+   "params": {
+    "m": 1,
+    "hc": 4,
+    "h": 4096
+   },
+   "calls_per_batch": 2048,
+   "median_us": 11.861,
+   "min_us": 11.821,
+   "max_us": 11.892
+  },
+  {
+   "op": "pre",
+   "params": {
+    "m": 16,
+    "hc": 4,
+    "h": 4096
+   },
+   "calls_per_batch": 2048,
+   "median_us": 15.923,
+   "min_us": 15.9,
+   "max_us": 15.959
+  },
+  {
+   "op": "pre",
+   "params": {
+    "m": 256,
+    "hc": 4,
+    "h": 4096
+   },
+   "calls_per_batch": 256,
+   "median_us": 100.045,
+   "min_us": 99.707,
+   "max_us": 100.234
+  },
+  {
+   "op": "post",
+   "params": {
+    "m": 1,
+    "hc": 4,
+    "h": 4096
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.905,
+   "min_us": 3.892,
+   "max_us": 3.931
+  },
+  {
+   "op": "post",
+   "params": {
+    "m": 16,
+    "hc": 4,
+    "h": 4096
+   },
+   "calls_per_batch": 4096,
+   "median_us": 4.958,
+   "min_us": 4.883,
+   "max_us": 5.011
+  },
+  {
+   "op": "post",
+   "params": {
+    "m": 256,
+    "hc": 4,
+    "h": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 22.65,
+   "min_us": 22.547,
+   "max_us": 22.827
+  },
+  {
+   "op": "split",
+   "params": {
+    "m": 1,
+    "hc": 4
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.409,
+   "min_us": 5.345,
+   "max_us": 5.491
+  },
+  {
+   "op": "split",
+   "params": {
+    "m": 16,
+    "hc": 4
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.525,
+   "min_us": 5.441,
+   "max_us": 5.615
+  },
+  {
+   "op": "split",
+   "params": {
+    "m": 256,
+    "hc": 4
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.768,
+   "min_us": 5.685,
+   "max_us": 5.876
+  }
+ ]
+}

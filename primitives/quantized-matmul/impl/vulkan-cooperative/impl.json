@@ -1,0 +1,42 @@
+{
+  "name": "vulkan-cooperative",
+  "summary": "Straight from the GGUF bytes: float32 for one token or two, 8-bit cooperative matrices for more, where mul's activations are 24-bit integers by 32 columns",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3 and subgroups of 32 with shuffles (NVIDIA, AMD from RDNA). From three tokens on, signed 8-bit cooperative matrices (VK_KHR_cooperative_matrix) are used if there are any",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "written for this repository. The way of computing is that of this repository's cuda-tensor-core (MIT, the same copyright holder), with signed digits. The block layouts, Q4_K's scale unpacking and both roundings follow ggml (llama.cpp: ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
+  "ops": {
+    "mul": {
+      "type": {
+        "values": [
+          8,
+          12
+        ]
+      },
+      "k": {
+        "multiple_of": 32
+      },
+      "m": {
+        "max": 65520
+      }
+    },
+    "mul_q8": {
+      "type": {
+        "values": [
+          8,
+          12
+        ]
+      },
+      "k": {
+        "multiple_of": 32
+      },
+      "m": {
+        "max": 65520
+      }
+    }
+  }
+}

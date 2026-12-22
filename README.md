@@ -15,15 +15,15 @@ This is not an inference engine: no model loaders, no full layers, no scheduler.
 
 | Primitive | Operations | Implementations |
 |---|---|---|
-| [Block-quantized matrix product](primitives/quantized-matmul/SPEC.md) (GGUF Q8_0, Q4_K) | `mul`, `mul_q8` | [`cpu-avx512`](primitives/quantized-matmul/impl/cpu-avx512), [`cuda-tensor-core`](primitives/quantized-matmul/impl/cuda-tensor-core) |
-| [Gated DeltaNet recurrence](primitives/gated-deltanet/SPEC.md) (Qwen3-Next, Qwen3.5) | `delta` | [`cpu-avx512`](primitives/gated-deltanet/impl/cpu-avx512), [`cuda-chunked`](primitives/gated-deltanet/impl/cuda-chunked) |
-| [Kimi Delta Attention](primitives/kda/SPEC.md) (KDA) | `scan` | [`cpu-avx512`](primitives/kda/impl/cpu-avx512), [`cuda-tr-infer`](primitives/kda/impl/cuda-tr-infer) |
-| [Quantized key/value cache](primitives/kv-cache-quant/SPEC.md) (8 and 4 bits, Hadamard rotation) | `hadamard`, `encode`, `decode` | [`cpu-avx512`](primitives/kv-cache-quant/impl/cpu-avx512), [`cuda-tr-infer`](primitives/kv-cache-quant/impl/cuda-tr-infer) |
-| [Sinkhorn residual](primitives/sinkhorn/SPEC.md) (mHC) | `split`, `pre`, `post` | [`cpu-avx512`](primitives/sinkhorn/impl/cpu-avx512), [`cuda-tr-infer`](primitives/sinkhorn/impl/cuda-tr-infer); `post` only so far: [`rocm-tr-infer`](primitives/sinkhorn/impl/rocm-tr-infer), [`vulkan-tr-infer`](primitives/sinkhorn/impl/vulkan-tr-infer), [`metal-tr-infer`](primitives/sinkhorn/impl/metal-tr-infer) |
-| [Sparse attention index](primitives/sparse-attention-index/SPEC.md) (DSA) | `score`, `select`, `index` | [`cpu-avx512`](primitives/sparse-attention-index/impl/cpu-avx512), [`cuda-tiled`](primitives/sparse-attention-index/impl/cuda-tiled) |
+| [Block-quantized matrix product](primitives/quantized-matmul/SPEC.md) (GGUF Q8_0, Q4_K) | `mul`, `mul_q8` | [`cpu-avx512`](primitives/quantized-matmul/impl/cpu-avx512), [`cuda-tensor-core`](primitives/quantized-matmul/impl/cuda-tensor-core), [`rocm-wmma`](primitives/quantized-matmul/impl/rocm-wmma), [`vulkan-cooperative`](primitives/quantized-matmul/impl/vulkan-cooperative), [`metal-tensor-ops`](primitives/quantized-matmul/impl/metal-tensor-ops) |
+| [Gated DeltaNet recurrence](primitives/gated-deltanet/SPEC.md) (Qwen3-Next, Qwen3.5) | `delta` | [`cpu-avx512`](primitives/gated-deltanet/impl/cpu-avx512), [`cuda-chunked`](primitives/gated-deltanet/impl/cuda-chunked), [`rocm-columns`](primitives/gated-deltanet/impl/rocm-columns), [`vulkan-blocked`](primitives/gated-deltanet/impl/vulkan-blocked), [`metal-simdgroup`](primitives/gated-deltanet/impl/metal-simdgroup) |
+| [Kimi Delta Attention](primitives/kda/SPEC.md) (KDA) | `scan` | [`cpu-avx512`](primitives/kda/impl/cpu-avx512), [`cuda-tr-infer`](primitives/kda/impl/cuda-tr-infer), [`rocm-columns`](primitives/kda/impl/rocm-columns), [`vulkan-blocked`](primitives/kda/impl/vulkan-blocked), [`metal-simdgroup`](primitives/kda/impl/metal-simdgroup) |
+| [Quantized key/value cache](primitives/kv-cache-quant/SPEC.md) (8 and 4 bits, Hadamard rotation) | `hadamard`, `encode`, `decode` | [`cpu-avx512`](primitives/kv-cache-quant/impl/cpu-avx512), [`cuda-tr-infer`](primitives/kv-cache-quant/impl/cuda-tr-infer), [`rocm-waves`](primitives/kv-cache-quant/impl/rocm-waves), [`vulkan-blocks`](primitives/kv-cache-quant/impl/vulkan-blocks), [`metal-simdgroup`](primitives/kv-cache-quant/impl/metal-simdgroup) |
+| [Sinkhorn residual](primitives/sinkhorn/SPEC.md) (mHC) | `split`, `pre`, `post` | [`cpu-avx512`](primitives/sinkhorn/impl/cpu-avx512), [`cuda-tr-infer`](primitives/sinkhorn/impl/cuda-tr-infer), [`rocm-fused`](primitives/sinkhorn/impl/rocm-fused), [`vulkan-subgroup`](primitives/sinkhorn/impl/vulkan-subgroup), [`metal-fused`](primitives/sinkhorn/impl/metal-fused) |
+| [Sparse attention index](primitives/sparse-attention-index/SPEC.md) (DSA) | `score`, `select`, `index` | [`cpu-avx512`](primitives/sparse-attention-index/impl/cpu-avx512), [`cuda-tiled`](primitives/sparse-attention-index/impl/cuda-tiled), [`rocm-tiled`](primitives/sparse-attention-index/impl/rocm-tiled), [`vulkan-radix`](primitives/sparse-attention-index/impl/vulkan-radix), [`metal-tiled`](primitives/sparse-attention-index/impl/metal-tiled) |
 
-`./lbb results` prints the recorded times of all of them, on an RTX PRO 6000 and one thread of a Xeon
-Max 9470 so far.
+`./lbb results` prints the recorded times of all of them, on an RTX PRO 6000, an RTX 4070, a
+Radeon 8060S, an M5 Ultra and one thread of a Xeon Max 9470 so far.
 
 Each primitive is a directory:
 

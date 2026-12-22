@@ -1,0 +1,8 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  lbb_vulkan_shader(index_score index_score.comp)
+  lbb_vulkan_shader(select_histogram index_select.comp -DHISTOGRAM)
+  lbb_vulkan_shader(select_digit index_select.comp -DDIGIT)
+  lbb_vulkan_shader(select_mark index_select.comp -DMARK)
+  lbb_vulkan_shader(select_write index_select.comp -DWRITE)
+endif()

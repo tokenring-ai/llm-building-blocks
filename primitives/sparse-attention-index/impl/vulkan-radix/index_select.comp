@@ -1,0 +1,177 @@
+#version 460
+// The sparse attention index's `select` (../../SPEC.md): the k best positions of each token, in order. Vulkan
+// 1.1; MARK needs subgroups of exactly 32.
+//
+// A radix select. Scores become integers of the same order, 0 for those that may not be chosen. Three times,
+// from the top digit down, HISTOGRAM counts the digits of the keys that agree with what is known of the k-th
+// best key, and DIGIT finds its next digit. MARK sets a bit for every larger key and every equal one, and
+// WRITE turns the bits into positions. It is exact for any scores: ties, infinities and subnormals included.
+//
+// A token's positions are shared out in parts of PART, so that one token with a long history is parallel too.
+// Dispatches, each after the one before has finished:
+//   shift = 21, 10, 0:  HISTOGRAM (parts, m, 1), DIGIT (m, 1, 1);  then MARK (parts, m, 1), WRITE (parts, m, 1)
+// with parts = ceil(n / 8192). `histogram` must be zero before the first call; it is again after each.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push {
+    uint n, k;
+    uint all_if_few;  // 1: the scores of a token that sees at most k positions do not exist, and it takes them all
+    uint shift;       // of the digit
+} p;
+struct Found {
+    uint key;   // the k-th best key as far as it is known; 0 with want = 0: every available position is chosen
+    uint want;  // how many of the keys that agree with it are chosen
+};
+layout(set = 0, binding = 0) readonly buffer Scores { uint scores[]; };    // [m][n], float32 bits
+layout(set = 0, binding = 1) readonly buffer Visible { int visible[]; };   // [m]
+layout(set = 0, binding = 2) writeonly buffer Idx { int idx[]; };          // [m][k]
+layout(set = 0, binding = 3) buffer Histogram { uint histogram[]; };       // [m][BINS]
+layout(set = 0, binding = 4) buffer State { Found found[]; };              // [m]
+layout(set = 0, binding = 5) buffer Marks { uvec2 marks[]; };              // [m][parts][ROWS]: a bit a position, larger and equal keys
+layout(set = 0, binding = 6) buffer Counts { uvec2 counts[]; };            // [m][parts]
+
+const uint PART = 8192, ROWS = PART / 32, BINS = 2048;
+
+// Integers, because a float comparison may take subnormal numbers for zero.
+uint order(uint u) {
+    if (u == 0x80000000u) u = 0;  // -0 equals 0
+    const bool never = (u & 0x7fffffffu) > 0x7f800000u || u == 0xff800000u;  // NaN, -infinity
+    return never ? 0u : (u & 0x80000000u) != 0 ? ~u : u | 0x80000000u;
+}
+bool takes_all(uint seen) { return p.all_if_few != 0 && seen <= p.k; }
+
+#ifdef HISTOGRAM
+shared uint bins[BINS];
+void main() {
+    const uint t = gl_WorkGroupID.y, id = gl_LocalInvocationIndex, first = gl_WorkGroupID.x * PART;
+    const uint seen = uint(visible[t]);
+    if (first >= seen || takes_all(seen)) return;
+    [[unroll]] for (uint i = 0; i < BINS / 256; ++i) bins[256 * i + id] = 0;
+    barrier();
+    const Found f = found[t];
+    const bool top = p.shift == 21;
+    if (top || f.want != 0) {
+        const uint above = p.shift == 10 ? 21 : 10;  // the bits from here up are known
+        for (uint i = 0; i < PART / 256; i += 8) {
+            uint v[8];
+            [[unroll]] for (uint j = 0; j < 8; ++j) v[j] = scores[t * p.n + min(first + (i + j) * 256 + id, p.n - 1)];
+            [[unroll]] for (uint j = 0; j < 8; ++j) {
+                const uint key = first + (i + j) * 256 + id < seen ? order(v[j]) : 0;
+                if (key != 0 && (top || key >> above == f.key >> above)) atomicAdd(bins[key >> p.shift & (p.shift == 0 ? 1023 : 2047)], 1);
+            }
+        }
+    }
+    barrier();
+    [[unroll]] for (uint i = 0; i < BINS / 256; ++i) {
+        const uint c = bins[256 * i + id];
+        if (c != 0) atomicAdd(histogram[t * BINS + 256 * i + id], c);
+    }
+}
+#endif
+
+#if defined(DIGIT) || defined(WRITE)
+shared uvec2 ones[256], sixteens[16];
+// Sum of the v of all invocations before this one; `total` of all.
+uvec2 before(uvec2 v, out uvec2 total) {
+    const uint id = gl_LocalInvocationIndex;
+    ones[id] = v;
+    barrier();
+    if (id < 16) {
+        uvec2 s = uvec2(0);
+        [[unroll]] for (uint i = 0; i < 16; ++i) s += ones[16 * id + i];
+        sixteens[id] = s;
+    }
+    barrier();
+    uvec2 s = uvec2(0);
+    total = uvec2(0);
+    [[unroll]] for (uint i = 0; i < 16; ++i) {
+        const uvec2 a = sixteens[i], b = ones[(id & ~15u) + i];
+        total += a;
+        s += (i < id >> 4 ? a : uvec2(0)) + (i < (id & 15) ? b : uvec2(0));
+    }
+    return s;
+}
+#endif
+
+#ifdef DIGIT
+void main() {
+    const uint t = gl_WorkGroupID.x, id = gl_LocalInvocationIndex;
+    // an invocation takes 8 bins, the highest first
+    uint c[8], mine = 0;
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        const uint at = t * BINS + BINS - 1 - (8 * id + i);
+        c[i] = histogram[at];
+        histogram[at] = 0;
+        mine += c[i];
+    }
+    uvec2 total;
+    uint upto = before(uvec2(mine, 0), total).x;
+    const bool top = p.shift == 21;
+    const uint want = top ? p.k : found[t].want, known = top ? 0 : found[t].key;
+    barrier();
+    if (want == 0) return;
+    if (total.x < want) {  // fewer than k positions; only the top digit can find that
+        if (id == 0) found[t] = Found(0, 0);
+        return;
+    }
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        if (upto < want && want <= upto + c[i]) found[t] = Found(known | (BINS - 1 - (8 * id + i)) << p.shift, want - upto);
+        upto += c[i];
+    }
+}
+#endif
+
+#ifdef MARK
+shared uvec2 sums[8];
+void main() {
+    const uint t = gl_WorkGroupID.y, part = gl_WorkGroupID.x, first = part * PART, seen = uint(visible[t]);
+    const uint parts = gl_NumWorkGroups.x, lane = gl_SubgroupInvocationID;
+    const Found f = takes_all(seen) ? Found(0, 0) : found[t];
+    uvec2 count = uvec2(0);
+    for (uint i = 0; i < PART / 256; i += 8) {
+        uint v[8];
+        [[unroll]] for (uint j = 0; j < 8; ++j) v[j] = scores[t * p.n + min(first + ((i + j) * 8 + gl_SubgroupID) * 32 + lane, p.n - 1)];
+        [[unroll]] for (uint j = 0; j < 8; ++j) {
+            const uint row = (i + j) * 8 + gl_SubgroupID;
+            const bool there = first + row * 32 + lane < seen;
+            const uint key = !there ? 0 : takes_all(seen) ? 1 : order(v[j]);
+            const uvec2 bits = uvec2(subgroupBallot(key > f.key).x, subgroupBallot(key == f.key && key != 0).x);
+            if (lane == 0) marks[(t * parts + part) * ROWS + row] = bits;
+            count += uvec2(bitCount(bits.x), bitCount(bits.y));
+        }
+    }
+    if (lane == 0) sums[gl_SubgroupID] = count;
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        uvec2 all = uvec2(0);
+        [[unroll]] for (uint i = 0; i < 8; ++i) all += sums[i];
+        counts[t * parts + part] = all;
+    }
+}
+#endif
+
+#ifdef WRITE
+void main() {
+    const uint t = gl_WorkGroupID.y, part = gl_WorkGroupID.x, parts = gl_NumWorkGroups.x, id = gl_LocalInvocationIndex;
+    const uint want = takes_all(uint(visible[t])) ? 0 : found[t].want;
+    const uvec2 bits = marks[(t * parts + part) * ROWS + id];
+    uvec2 total, at = before(uvec2(bitCount(bits.x), bitCount(bits.y)), total);
+    uvec2 all = uvec2(0);
+    for (uint i = 0; i < parts; ++i) {
+        const uvec2 c = counts[t * parts + i];
+        if (i < part) at += c;
+        all += c;
+    }
+    // of the equal keys, the first `want` positions
+    uint equal = bits.y;
+    const uint allowed = want - min(at.y, want);
+    uint drop = bitCount(equal) - min(uint(bitCount(equal)), allowed);
+    for (; drop > 0; --drop) equal &= ~(1u << findMSB(equal));
+    uint chosen = bits.x | equal, to = t * p.k + at.x + min(at.y, want);
+    for (; chosen != 0; chosen &= chosen - 1) idx[to++] = int(part * PART + id * 32 + findLSB(chosen));
+    if (part == 0)
+        for (uint i = all.x + min(all.y, want) + id; i < p.k; i += 256) idx[t * p.k + i] = -1;
+}
+#endif

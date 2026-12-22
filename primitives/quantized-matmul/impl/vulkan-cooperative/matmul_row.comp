@@ -1,0 +1,75 @@
+#version 460
+// One token times a GGUF matrix (../../SPEC.md) in float32; -DFORMAT=8 (Q8_0) or 12 (Q4_K). Vulkan 1.1 and
+// subgroups of exactly 32.
+//
+// A workgroup takes 8 rows, a subgroup one of them, so that it reads whole cache lines. In a step of 1,024
+// columns an invocation multiplies 32: a Q8_0 block, or 16 bytes of a Q4_K block, which are 16 columns of each
+// of two sub-blocks. The activations pass through shared memory, because all 8 rows use them.
+//
+// Dispatch (x, m, z) with x * z at least ceil(n / 8).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "blocks.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint n, k; } p;
+layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };    // [m][k / 4]
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };  // [m][n]
+
+shared vec4 xs[256];  // [4 columns of an invocation's 32][invocation]: a load then uses every bank of the memory
+shared float part[8][32];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, s = gl_SubgroupID, id = s * 32 + lane, t = gl_WorkGroupID.y;
+    const uint r0 = (gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 8;
+    if (r0 >= p.n) return;
+    const uint row = min(r0 + s, p.n - 1) * row_bytes(p.k), piece = lane & 7;
+    // Q8_0: columns 32 lane + 4 i. Q4_K: the 16 bytes are the first or second half of sub-blocks piece & 6, piece | 1.
+    const uint slot = FORMAT == Q8_0 ? id % 8 * 32 + id / 8
+                                     : ((id >> 3 & 1) * 4 + (id & 3)) * 32 + (id >> 6) * 8 + (id >> 3 & 6) + (id >> 2 & 1);
+    float sum = 0.0;
+    for (uint j0 = 0; j0 < p.k; j0 += 1024) {
+        const vec4 xv = x[(t * p.k + min(j0 + 4 * id, p.k - 4)) / 4];
+        float w[32];
+        const uint c = min(j0 + 32 * lane, p.k - 32);
+        const bool there = c == j0 + 32 * lane;
+        if (FORMAT == Q8_0) {
+            const uint at = row + c / 32 * 34;
+            // Nine words, not three pieces of 16 bytes: those would be 48 bytes for every 34.
+            uint v[9], q[8];
+            [[unroll]] for (uint i = 0; i < 9; ++i) v[i] = words[at / 4 + i];
+            const bool odd = (at & 2) != 0;
+            [[unroll]] for (uint i = 0; i < 8; ++i) q[i] = odd ? v[i + 1] : v[i] >> 16 | v[i + 1] << 16;
+            const float d = there ? from_half(odd ? v[0] >> 16 : v[0] & 0xffffu) : 0.0;
+            [[unroll]] for (uint i = 0; i < 32; ++i) w[i] = d * float(bitfieldExtract(int(q[i / 4]), int(i % 4 * 8), 8));
+        } else {
+            const uint at = (row + c / 256 * 144) / 16;
+            const uvec4 head = W[at], q = W[at + 1 + piece];
+            const vec2 a = q4k_scale(head, piece & 6), b = q4k_scale(head, piece | 1);
+            [[unroll]] for (uint i = 0; i < 16; ++i) {
+                const uint v = q[i / 4] >> (i % 4 * 8);
+                w[i] = fma(a.x, float(v & 15), -a.y);
+                w[16 + i] = fma(b.x, float(v >> 4 & 15), -b.y);
+            }
+        }
+        barrier();
+        xs[slot] = xv;
+        barrier();
+        float add = 0.0;
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            const vec4 v = xs[32 * i + lane];
+            add = fma(w[4 * i], v.x, add);
+            add = fma(w[4 * i + 1], v.y, add);
+            add = fma(w[4 * i + 2], v.z, add);
+            add = fma(w[4 * i + 3], v.w, add);
+        }
+        sum += there ? add : 0.0;
+    }
+    part[s][lane] = sum;
+    barrier();
+    if (id < 8 && r0 + id < p.n) {
+        float all = 0.0;
+        [[unroll]] for (uint i = 0; i < 32; ++i) all += part[id][i];
+        y[t * p.n + r0 + id] = all;
+    }
+}

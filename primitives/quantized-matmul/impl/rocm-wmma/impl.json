@@ -1,0 +1,14 @@
+{
+  "name": "rocm-wmma",
+  "summary": "Straight from the GGUF bytes: float32 for one token, matrix instructions for more, on integers small enough that no sum rounds",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. From this repository's cuda-tensor-core (MIT): activations as 24-bit integers by 32 columns, the 8-bit rounding, splitting the columns. From tr-infer's ROCm kernel ggml_mmq (crates/tr-model/src/hip/ggml_rows.hip at 0d3deaa35, MIT): a wave decodes 16 rows straight into the matrix operand, and which lane holds what of a WMMA operand. New here: for mul, two 12-bit digits in float16 in place of three of 8 bits. The block layouts, Q4_K's scale unpacking and both roundings follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [8, 12]}, "k": {"multiple_of": 32}},
+    "mul_q8": {"type": {"values": [8, 12]}, "k": {"multiple_of": 32}}
+  }
+}

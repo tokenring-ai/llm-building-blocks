@@ -1,0 +1,18 @@
+{
+  "name": "metal-simdgroup",
+  "summary": "A simdgroup carries 8 columns of a head's state in registers through all tokens; four of them share the normalised inputs, 8 tokens at a time",
+  "backend": "metal",
+  "requires": "an Apple M1 or later (GPU family Apple7) and macOS 14",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "written for this repository",
+  "ops": {
+    "scan": {
+      "dk": {
+        "min": 1,
+        "max": 256
+      }
+    }
+  }
+}

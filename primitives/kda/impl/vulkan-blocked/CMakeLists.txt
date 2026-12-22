@@ -1,0 +1,5 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  lbb_vulkan_shader(kda1 kda.comp -DTOKENS=1)
+  lbb_vulkan_shader(kda4 kda.comp -DTOKENS=4)
+endif()

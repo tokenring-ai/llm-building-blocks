@@ -1,0 +1,23 @@
+{
+  "name": "vulkan-blocked",
+  "summary": "One dispatch, the state in registers from the first token to the last; four tokens for each exchange between invocations",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3 and subgroups of 32 with shuffles (NVIDIA, AMD from RDNA)",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "written for this repository. The recurrence over four tokens at once is that of this repository's cuda-tr-infer (MIT, the same copyright holder); how the state is spread over invocations and the sums are exchanged is new.",
+  "ops": {
+    "scan": {
+      "dk": {
+        "min": 1,
+        "max": 256
+      },
+      "heads": {
+        "max": 65535
+      }
+    }
+  }
+}
