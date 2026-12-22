@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""List, test and benchmark the implementations in this repository.
+
+  ./lbb list                         every implementation, its licence and what it supports
+  ./lbb check                        every manifest is complete (no build needed)
+  ./lbb test  [PRIMITIVE[/IMPL]]     compare with the reference; exit 1 on any failure
+  ./lbb bench [PRIMITIVE[/IMPL]]     test, then time; --save NAME records the result
+  ./lbb results [PRIMITIVE[/IMPL]]   recorded times side by side (no build needed)
+
+Exit status of test and bench: 0 all passed, 1 a failure, 2 nothing could be run here.
+
+Build first: cmake -B build -G Ninja && cmake --build build
+"""
+import argparse
+import datetime
+import json
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+from harness import manifest, runner  # noqa: E402
+
+
+def selected(what):
+    found = [i for i in manifest.implementations(ROOT) if what in (None, i.primitive, f"{i.primitive}/{i.name}")]
+    if not found:
+        sys.exit(f"nothing here is called {what}")
+    return found
+
+
+def built(impls):
+    ready = [i for i in impls if i.library.exists()]
+    for i in impls:
+        if i not in ready:
+            print(f"{i.primitive}/{i.name}: not built, skipped")
+    if not ready:
+        sys.exit("nothing to run: build first (see ./lbb --help)")
+    return ready
+
+
+def cmd_list(args):
+    for i in selected(args.what):
+        m = i.manifest
+        print(f"{i.primitive}/{i.name}  [{m['backend']}, {m['license']}]  {m['summary']}")
+        for op, limits in m["ops"].items():
+            print(f"    {op}: {manifest.describe(limits)}")
+
+
+def cmd_check(_):
+    bad = 0
+    for i in manifest.implementations(ROOT):
+        problems = manifest.problems(i)
+        bad += bool(problems)
+        print(f"{i.primitive}/{i.name}: {'; '.join(problems) or 'ok'}")
+    sys.exit(bool(bad))
+
+
+def test(impl, device, verbose):
+    """The test's results, printed; None if this machine cannot run the implementation."""
+    try:
+        r = runner.test(impl, device)
+    except runner.Unavailable as e:
+        print(f"{impl.primitive}/{impl.name}: SKIPPED, not tested: {e}")
+        return None
+    for line in r["failures"] if not verbose else r["lines"]:
+        print("   ", line)
+    verdict = "FAILED" if r["failures"] else "passed"
+    print(f"{impl.primitive}/{impl.name}: {verdict}, {r['ran']} cases run, {r['refused']} outside its limits refused")
+    for op, outs in r["worst"].items():
+        print(f"    {op}: largest error " + ", ".join(f"{k} {v:.1e}" for k, v in outs.items()))
+    return r
+
+
+def status(results):
+    ran = [r for r in results if r]
+    return 2 if not ran else int(any(r["failures"] for r in ran))
+
+
+def cmd_test(args):
+    results = [test(i, args.device, args.verbose) for i in built(selected(args.what))]
+    sys.exit(status(results))
+
+
+def cmd_bench(args):
+    results = []
+    for i in built(selected(args.what)):
+        r = test(i, args.device, False)
+        results.append(r)
+        if not r:
+            continue
+        if r["failures"]:
+            print("    not timed: wrong results have no speed")
+            continue
+        rows = runner.bench(i, args.device)
+        for b in rows:
+            case = " ".join(f"{k}={v}" for k, v in b["params"].items())
+            print(f"    {b['op']:6} {case:24} {b['median_us']:10.2f} us/call  (fastest {b['min_us']:.2f}, slowest {b['max_us']:.2f})")
+        if args.save:
+            commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, capture_output=True, text=True)
+            out = i.dir.parents[1] / "results" / f"{args.save}--{i.name}.json"
+            out.parent.mkdir(exist_ok=True)
+            record = {
+                "implementation": i.name,
+                "source_sha256": i.digest(),
+                "commit": commit.stdout.strip(),
+                "date": datetime.date.today().isoformat(),
+                "hardware": runner.hardware(i.manifest["backend"], args.device),
+                "largest_error": r["worst"],
+                "timings": rows,
+            }
+            out.write_text(json.dumps(record, indent=1) + "\n")
+            print(f"    saved {out.relative_to(ROOT)}")
+    sys.exit(status(results))
+
+
+def cmd_results(args):
+    rows = []
+    for i in selected(args.what):
+        for f in sorted((i.dir.parents[1] / "results").glob(f"*--{i.name}.json")):
+            r = json.loads(f.read_text())
+            old = "" if r["source_sha256"] == i.digest() else "  (code changed since)"
+            for b in r["timings"]:
+                case = " ".join(f"{k}={v}" for k, v in b["params"].items())
+                rows.append((i.primitive, b["op"], b["params"].get("m", 0), case, b["median_us"], i.name, f.name.split("--")[0] + old))
+    group = None
+    for primitive, op, _, case, us, name, where in sorted(rows):
+        if group != (primitive, op, case):
+            group = (primitive, op, case)
+            print(f"{primitive} {op} {case}")
+        print(f"    {us:10.2f} us/call  {name:20} {where}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name, fn in (("list", cmd_list), ("check", cmd_check), ("test", cmd_test), ("bench", cmd_bench), ("results", cmd_results)):
+        s = sub.add_parser(name)
+        s.set_defaults(fn=fn)
+        if name != "check":
+            s.add_argument("what", nargs="?", metavar="PRIMITIVE[/IMPL]")
+        if name in ("test", "bench"):
+            s.add_argument("--device", type=int, default=0, help="GPU number")
+        if name == "test":
+            s.add_argument("-v", "--verbose", action="store_true", help="print every case")
+        if name == "bench":
+            s.add_argument("--save", metavar="NAME", help="write results/NAME--IMPL.json; name the hardware, not the host")
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

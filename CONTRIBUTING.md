@@ -1,0 +1,132 @@
+# Contributing
+
+How to get an implementation or a primitive into this repository, from the idea to the pull request.
+It is written so that an agent can follow it for its user; people follow the same steps.
+
+## Before you write anything
+
+1. **Have your user's word** that they want this published. This repository is public. Pushing a
+   branch or opening a pull request puts the code, and their name, in public for good.
+2. **Establish who may license the code.** Do this first; nothing else matters if it fails.
+   - Your user wrote it, or you wrote it for them: they choose the licence. Ask; do not pick one.
+     If it was made at work, ask whether their employer allows it.
+   - It comes from another project: that project's licence decides. Find it at the exact commit, and
+     check that it lets the code be redistributed. Keep its notices.
+   - You ported or translated it, or wrote it with another project's kernel open: treat it as coming
+     from that project.
+   - You cannot tell: do not contribute it.
+   - Changes outside `impl/` are published under the repository's MIT licence. Your user must agree to
+     that too.
+3. **Look for overlap:** `./lbb list`, and the open pull requests. A second implementation is
+   welcome if it is faster somewhere, runs on other hardware or is much simpler. Know which.
+4. **Look for private material:** host names, paths, user names, keys, internal model names, and
+   comments about unpublished work. Search the files *and* the commits you are about to push.
+
+## Make the change
+
+1. Fork, and branch from an up-to-date `main`. One implementation or one primitive a branch.
+2. Follow "Add an implementation" or "Add a primitive" below.
+3. Leave the shared files alone unless the pull request is about them: `SPEC.md`, `reference.py`,
+   `cases.py`, `vectors.json`, `harness/`. **Never loosen a bound, drop a case or change the
+   reference to make an implementation pass.** If you think one of them is wrong, open an issue or a
+   separate pull request with the evidence.
+4. Do not change someone else's implementation to suit your hardware. Add your own beside it, or
+   offer them a fix in its own pull request.
+
+## Add an implementation
+
+1. Make `primitives/<primitive>/impl/<backend>-<something>/`. The easiest start is a copy of an
+   existing one for the same back end.
+2. Put your kernels in, in the shape that suits them. They must build without anything from outside
+   the directory, take plain pointers and sizes, and read no environment variables. Prefer to let
+   the caller bring scratch memory.
+3. Write `binding.cpp`, which connects them to the harness through `harness/plugin.h`, and a
+   `CMakeLists.txt` that calls `lbb_implementation(...)`.
+4. Refuse what you do not support: throw `lbb::Unsupported` from `lbb_open`, or
+   `lbb::Unavailable` when the machine lacks the hardware. Never run an approximation instead.
+5. Fill in `impl.json` and add the licence text.
+6. Run `./lbb check`, `./lbb test <primitive>/<name>` and `python3 -m unittest discover tests`.
+7. Record a benchmark: commit, then `./lbb bench <primitive>/<name> --save <hardware>`. Name the
+   hardware (`rtx-pro-6000`), not your machine.
+8. Add it to the table in `README.md`.
+
+### `impl.json`
+
+| Field | |
+|---|---|
+| `name` | the directory's name |
+| `summary` | one line: how it works and what it is good at |
+| `backend` | `cpu`, `cuda`, `rocm`, `vulkan` or `metal` |
+| `requires` | hardware and software it needs |
+| `authors` | list of names |
+| `license` | [SPDX](https://spdx.org/licenses/) identifier |
+| `license_file` | the full text, in the same directory |
+| `origin` | where the code comes from: "written for this repository", or project, file, commit and licence, and what you changed |
+| `ops` | the operations it has, each with its limits (`min`, `max`, `multiple_of`, `values`) by parameter |
+
+The harness holds you to the limits both ways: a case inside them must run and be right, and a
+case outside them must be refused.
+
+### Code from elsewhere
+
+Say so in `origin`, keep its copyright notices, and only bring code whose licence allows it. If you
+ported or adapted something, that counts. An implementation without a licence is not accepted.
+
+Everything outside `impl/` is under the [MIT licence](LICENSES/MIT.txt), and so is what you add there.
+
+## Add a primitive
+
+Copy the layout of [`primitives/sinkhorn`](primitives/sinkhorn).
+
+- **`SPEC.md`** leaves nothing to guess: shapes, layouts, where each epsilon goes, what is changed
+  in place, and where published models differ (as a parameter, not a second primitive).
+- **`reference.py`** is float64 numpy that reads like the formulas. Check it against something
+  written independently, such as the model's published code, and say in the pull request what.
+- **`cases.py`** covers the smallest sizes, sizes that are not a multiple of a vector, and the
+  sizes real models use. The inputs should include the numerically hard case.
+- **Bounds** come from measurement, with a small margin. They belong to the primitive: an
+  implementation cannot loosen them.
+- Bring at least one implementation. Two are better: they show whether the interface is general.
+
+Keep to a single operation, or a few that are only fast when fused.
+
+## Check it
+
+```
+./lbb check
+python3 -m unittest discover tests
+cmake -B build -G Ninja && cmake --build build
+./lbb test                              # everything your machine can run
+```
+
+- **Your implementation must have run and passed.** Exit status 2, "SKIPPED" and "not built" mean it
+  was not tested. If you do not have the hardware, say so in the pull request; do not open it as
+  ready.
+- **Show that the test can fail.** Break your kernel (drop an iteration, skip the last token), see
+  `./lbb test` report it, and put it back.
+- **Build the kernel files alone,** copied to an empty directory, to prove they need nothing else.
+- Commit the code, then record a benchmark on idle hardware and commit that:
+  `./lbb bench <primitive>/<name> --save <hardware>`.
+
+## Open the pull request
+
+Show your user the final diff and the description, and push only once they agree. The template asks
+for:
+
+- **What it is,** and where it is better than what is here, with numbers.
+- **Licence and origin:** the licence, who holds the copyright, where the code came from with a link
+  to the exact commit, and what you did to check. If a reviewer cannot open the origin, say so.
+- **Results:** the output of `./lbb test` and `./lbb bench`, with the hardware.
+- **What you did not test.**
+- **That an agent wrote it,** if one did, and which person answers for it.
+
+Paste output as it was printed. Never write a number you did not measure.
+
+## After it is open
+
+- Every automatic check has to pass. They run on a CPU-only machine, so GPU results rest on yours
+  and a reviewer's.
+- Answer review comments with a change or a reason. Check that a suggestion is right before you
+  apply it, and run the tests again afterwards.
+- If the kernels change, record the benchmark again: `./lbb results` marks the old one as stale.
+- Do not merge it yourself, and do not close other people's work.

@@ -1,0 +1,15 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "Fused kernels for 2 and 4 streams, programmatic dependent launch, built for short batches",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; dependent launch is used from compute capability 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-model/src/cuda/sinkhorn_residual.cu at 42eb01bba (MIT). The kernels are unchanged; helpers and launch code were made self-contained. Its pipelined, two-GPU and output-head forms are not included. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "split": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "pre": {"hc": {"min": 1, "max": 8}, "h": {"multiple_of": 4}, "m": {"max": 65535}},
+    "post": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}}
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "cpu-avx512",
+  "summary": "One token at a time on one thread, AVX-512F intrinsics",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "split and post are from tr-infer (crates/tr-kernels/src/sinkhorn.rs, MIT), rewritten in C++. post reads each column before writing it instead of copying the streams, and uses fused multiply-add. pre's projection and norm were written for this repository. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "split": {"hc": {"min": 1, "max": 8}},
+    "pre": {"hc": {"min": 1, "max": 8}},
+    "post": {"hc": {"min": 1, "max": 8}, "src_minor": {"values": [0]}}
+  }
+}

@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: MIT
+"""Runs an implementation's shared library on a primitive's cases."""
+import ctypes as C
+import pathlib
+import platform
+import subprocess
+import time
+import zlib
+
+import numpy as np
+
+from . import manifest
+
+ABI, OK, UNSUPPORTED, UNAVAILABLE = 1, 0, 1, 3
+
+
+class Param(C.Structure):
+    _fields_ = [("name", C.c_char_p), ("value", C.c_double)]
+
+
+class Tensor(C.Structure):
+    _fields_ = [("name", C.c_char_p), ("count", C.c_int64), ("data", C.POINTER(C.c_float))]
+
+
+class Case(C.Structure):
+    _fields_ = [
+        ("op", C.c_char_p),
+        ("n_params", C.c_int),
+        ("n_inputs", C.c_int),
+        ("n_outputs", C.c_int),
+        ("params", C.POINTER(Param)),
+        ("inputs", C.POINTER(Tensor)),
+        ("outputs", C.POINTER(Tensor)),
+    ]
+
+
+class Unsupported(Exception):
+    pass
+
+
+class Unavailable(Exception):
+    """The machine lacks what the implementation needs."""
+
+
+class Session:
+    """One case opened in one implementation."""
+
+    def __init__(self, library, op, params, inputs, output_shapes, device=0):
+        self.lib = C.CDLL(str(library))
+        if self.lib.lbb_abi() != ABI:
+            raise RuntimeError(f"{library.name} was built for another harness: build again")
+        self.lib.lbb_close.argtypes = [C.c_void_p]
+        self.outputs = {k: np.full(s, np.nan, np.float32) for k, s in output_shapes.items()}
+
+        def tensors(ts):
+            return (Tensor * len(ts))(
+                *[Tensor(k.encode(), v.size, v.ctypes.data_as(C.POINTER(C.c_float))) for k, v in ts.items()]
+            )
+
+        self.inputs = {k: np.ascontiguousarray(v, np.float32) for k, v in inputs.items()}
+        ps = (Param * len(params))(*[Param(k.encode(), v) for k, v in params.items()])
+        self.case = Case(op.encode(), len(ps), len(inputs), len(self.outputs), ps, tensors(self.inputs), tensors(self.outputs))
+        self.state = C.c_void_p()
+        self._call("lbb_open", C.byref(self.case), device, C.byref(self.state))
+
+    def _call(self, name, *args):
+        err = C.create_string_buffer(1024)
+        rc = getattr(self.lib, name)(*args, err, C.c_size_t(len(err)))
+        if rc != OK:
+            kind = {UNSUPPORTED: Unsupported, UNAVAILABLE: Unavailable}.get(rc, RuntimeError)
+            raise kind(err.value.decode(errors="replace"))
+
+    def run(self, reps=1):
+        self._call("lbb_run", self.state, reps)
+
+    def read(self):
+        self._call("lbb_read", self.state, C.byref(self.case))
+        return self.outputs
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.lib.lbb_close(self.state)
+
+
+def error(got, want):
+    """Relative L2 error of the worst token. NaN and infinity count as infinite error."""
+    got = np.asarray(got, np.float64).reshape(len(want), -1)
+    want = np.asarray(want, np.float64).reshape(len(want), -1)
+    if not np.isfinite(got).all():
+        return float("inf")
+    size = np.linalg.norm(want, axis=1)
+    return float((np.linalg.norm(got - want, axis=1) / np.maximum(size, np.finfo(np.float32).tiny)).max())
+
+
+def make(cases, op, params):
+    """The inputs of a case: the same on every machine and in every order of cases."""
+    seed = zlib.crc32(repr((op, sorted(params.items()))).encode())
+    return cases.tensors(op, params, np.random.default_rng(seed))
+
+
+def reference(ref, op, params, inputs):
+    return ref.OPS[op](params, {k: v.astype(np.float64) for k, v in inputs.items()})
+
+
+def test(impl, device=0):
+    """Raises Unavailable if this machine cannot run the implementation."""
+    cases, ref, ops = impl.module("cases"), impl.module("reference"), impl.manifest["ops"]
+    r = {"ran": 0, "refused": 0, "failures": [], "lines": [], "worst": {}}
+
+    def note(line, failed=False):
+        r["lines"].append(line)
+        if failed:
+            r["failures"].append(line)
+
+    for op, params in cases.TESTS:
+        if op not in ops:
+            continue
+        label = f"{op} " + " ".join(f"{k}={v}" for k, v in params.items())
+        why = manifest.outside(ops[op], params)
+        inputs = make(cases, op, params)
+        want = reference(ref, op, params, inputs)
+        try:
+            with Session(impl.library, op, params, inputs, {k: v.shape for k, v in want.items()}, device) as s:
+                if why:
+                    note(f"{label}: accepted, although its manifest rules out {why}", failed=True)
+                    continue
+                s.run()
+                got = s.read()
+        except Unsupported as e:
+            if why:
+                r["refused"] += 1
+                note(f"{label}: refused ({e})")
+            else:
+                note(f"{label}: refused ({e}), although its manifest allows it", failed=True)
+            continue
+        except RuntimeError as e:
+            note(f"{label}: {e}", failed=True)
+            continue
+        r["ran"] += 1
+        errors = {k: error(got[k], want[k]) for k in want}
+        over = [f"{k} {e:.1e} > {cases.BOUNDS[op][k]:.0e}" for k, e in errors.items() if not e <= cases.BOUNDS[op][k]]
+        note(f"{label}: " + (", ".join(over) or "ok"), failed=bool(over))
+        worst = r["worst"].setdefault(op, {})
+        for k, e in errors.items():
+            worst[k] = max(worst.get(k, 0.0), e)
+    if not r["ran"]:
+        note("no case was run", failed=True)
+    return r
+
+
+def bench(impl, device=0, batches=21, batch_seconds=0.02):
+    """Time per call of a run of back-to-back calls, inputs already in place: median over batches."""
+    cases, ref, ops = impl.module("cases"), impl.module("reference"), impl.manifest["ops"]
+    rows = []
+    for op, params in cases.BENCH:
+        if op not in ops or manifest.outside(ops[op], params):
+            continue
+        inputs = make(cases, op, params)
+        shapes = {k: v.shape for k, v in reference(ref, op, params, inputs).items()}
+        with Session(impl.library, op, params, inputs, shapes, device) as s:
+
+            def timed(reps):
+                t = time.perf_counter()
+                s.run(reps)
+                return time.perf_counter() - t
+
+            reps = 1
+            while timed(reps) < batch_seconds:
+                reps *= 2
+            us = sorted(timed(reps) / reps * 1e6 for _ in range(batches))
+        rows.append(
+            {
+                "op": op,
+                "params": {k: params[k] for k in ("m", "hc", "h") if k in params},
+                "calls_per_batch": reps,
+                "median_us": round(us[len(us) // 2], 3),
+                "min_us": round(us[0], 3),
+                "max_us": round(us[-1], 3),
+            }
+        )
+    return rows
+
+
+def hardware(backend, device=0):
+    """What was measured. No host name: results are published."""
+    if backend == "cuda":
+        q = ["nvidia-smi", f"--id={device}", "--query-gpu=name,driver_version", "--format=csv,noheader"]
+        name, driver = subprocess.run(q, capture_output=True, text=True, check=True).stdout.strip().split(", ")
+        return {"gpu": name, "driver": driver}
+    if backend == "cpu":
+        info = pathlib.Path("/proc/cpuinfo")
+        lines = info.read_text().splitlines() if info.exists() else []
+        return {"cpu": next((l.split(":", 1)[1].strip() for l in lines if l.startswith("model name")), platform.processor())}
+    return {"device": device}
