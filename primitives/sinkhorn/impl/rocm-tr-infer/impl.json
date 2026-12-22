@@ -1,0 +1,20 @@
+{
+  "name": "rocm-tr-infer",
+  "summary": "One thread per value",
+  "backend": "rocm",
+  "requires": "an AMD GPU supported by ROCm",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "after tr-infer, crates/tr-model/src/hip/sinkhorn_residual.hip at d78f2569c (MIT); the interface was made self-contained. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "post": {
+      "hc": {
+        "min": 1,
+        "max": 8
+      }
+    }
+  }
+}

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// What an implementation's binding.cpp exports so the harness can run it.
+// What an implementation's binding (binding.cpp, or binding.mm for Metal) exports so the harness can run it.
 //
-// Only binding.cpp includes this file. The kernel files beside it must build without it, so that
+// Only the binding includes this file. The kernel files beside it must build without it, so that
 // anyone can take them into their own engine.
 #pragma once
 #include <cstdint>
@@ -48,6 +48,8 @@ int lbb_run(void* state, int reps, char* err, size_t err_len);
 // Copy the outputs to the host arrays of `c`.
 int lbb_read(void* state, const lbb_case* c, char* err, size_t err_len);
 void lbb_close(void* state);
+// Optional, except for ROCm, Vulkan and Metal: "GPU name\tdriver or system version", for recorded results.
+int lbb_hardware(int device, char* text, size_t text_len);
 }
 
 namespace lbb {

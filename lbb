@@ -105,7 +105,7 @@ def cmd_bench(args):
                 "implementation": i.name,
                 "source_sha256": i.digest(),
                 "date": datetime.date.today().isoformat(),
-                "hardware": runner.hardware(i.manifest["backend"], args.device),
+                "hardware": runner.hardware(i.library, i.manifest["backend"], args.device),
                 "largest_error": r["worst"],
                 "timings": rows,
             }

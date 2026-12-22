@@ -33,7 +33,7 @@ primitives/<primitive>/
   reference.py     the same in plain float64 numpy; decides what is correct
   cases.py         test cases, benchmark cases, accuracy bounds
   vectors.json     a few stored results that keep the reference from drifting
-  impl/<name>/     one implementation: kernels, binding.cpp, impl.json, licence text
+  impl/<name>/     one implementation: kernels, binding.cpp (.mm for Metal), impl.json, licence text
   results/         recorded benchmarks
 ```
 
@@ -43,12 +43,13 @@ primitives/<primitive>/
 2. Read the implementation's licence and its `origin` in `impl.json`.
 3. Test it on your hardware.
 4. Copy its kernel files and its licence text. They do not include anything else from this
-   repository; `binding.cpp` is only there for the test harness.
+   repository; the binding is only there for the test harness.
 
 ## Test and time
 
-Needs Python 3 with numpy, CMake 3.24 or later, Ninja, and a C++17 compiler. CUDA implementations
-are built when `nvcc` is found.
+Needs Python 3.9 or later with numpy, CMake 3.24 or later, Ninja, and a C++17 compiler. What is built
+depends on what is found: `nvcc` for CUDA, ROCm for ROCm (looked for in `/opt/rocm`), the Vulkan headers
+and `glslc` for Vulkan, and Xcode for Metal.
 
 ```
 cmake -B build -G Ninja && cmake --build build
@@ -63,6 +64,8 @@ least 20 ms. An implementation that fails its tests is not timed.
 
 - On a GPU, calls of a few microseconds are often limited by how fast the CPU can launch them, not by
   the kernel.
+- With several GPUs, choose one with `--device N`. Each back end counts them its own way, and
+  `bench --save` records the name of the one used.
 - CPU implementations run on as many threads as they start themselves. Pin them (`numactl`,
   `taskset`) for steady numbers.
 

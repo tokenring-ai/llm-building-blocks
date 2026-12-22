@@ -198,7 +198,7 @@ def bench(impl, device=0, batches=21, batch_seconds=0.02):
     return rows
 
 
-def hardware(backend, device=0):
+def hardware(library, backend, device=0):
     """What was measured. No host name: results are published."""
     if backend == "cuda":
         q = ["nvidia-smi", f"--id={device}", "--query-gpu=name,driver_version", "--format=csv,noheader"]
@@ -208,4 +208,8 @@ def hardware(backend, device=0):
         info = pathlib.Path("/proc/cpuinfo")
         lines = info.read_text().splitlines() if info.exists() else []
         return {"cpu": next((l.split(":", 1)[1].strip() for l in lines if l.startswith("model name")), platform.processor())}
-    return {"device": device}
+    text = C.create_string_buffer(256)
+    if C.CDLL(str(library)).lbb_hardware(device, text, C.c_size_t(len(text))) != OK:
+        raise RuntimeError(f"{library.name} does not say what it runs on")
+    gpu, _, driver = text.value.decode().partition("\t")
+    return {"gpu": gpu, "driver": driver}

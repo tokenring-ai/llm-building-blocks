@@ -78,7 +78,7 @@ cmake -B build -G Ninja && cmake --build build
 on this machine. **"SKIPPED" and "not built" are not passes.** Use a GPU nobody else is using, or
 the times mean nothing.
 
-Then copy only the kernel files and the licence: not `binding.cpp`, not `harness/`. Test again in
+Then copy only the kernel files and the licence: not the binding, not `harness/`. Test again in
 the target project, with its real shapes, against its own reference.
 
 ## Report to your user

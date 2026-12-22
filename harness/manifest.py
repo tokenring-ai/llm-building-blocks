@@ -88,9 +88,10 @@ def problems(impl):
             out.append(f"the primitive has no operation {op!r}")
         for name, limit in limits.items():
             out += [f"{op}.{name}: unknown limit {k!r}" for k in limit if k not in LIMITS]
-    for f in ("binding.cpp", "CMakeLists.txt"):
-        if not (impl.dir / f).is_file():
-            out.append(f"no {f}")
+    if not any((impl.dir / f).is_file() for f in ("binding.cpp", "binding.mm")):
+        out.append("no binding.cpp or binding.mm")
+    if not (impl.dir / "CMakeLists.txt").is_file():
+        out.append("no CMakeLists.txt")
     return out
 
 

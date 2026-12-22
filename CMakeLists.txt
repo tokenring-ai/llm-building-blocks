@@ -7,8 +7,9 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Each back end is built when its compiler is present. For CUDA, set CMAKE_CUDA_ARCHITECTURES to
-# build for a card other than the one in this machine.
+# Each back end is built when its tools are present; an implementation's CMakeLists.txt asks for its
+# own with if(LBB_CUDA), if(LBB_ROCM), if(LBB_VULKAN) or if(LBB_METAL). To build for another GPU than
+# this machine's, set CMAKE_CUDA_ARCHITECTURES or CMAKE_HIP_ARCHITECTURES.
 include(CheckLanguage)
 check_language(CUDA)
 if(CMAKE_CUDA_COMPILER)
@@ -18,6 +19,33 @@ if(CMAKE_CUDA_COMPILER)
   set(CMAKE_CUDA_STANDARD 17)
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
+  set(LBB_CUDA ON)
+endif()
+
+list(APPEND CMAKE_PREFIX_PATH /opt/rocm)
+if(NOT APPLE AND NOT CMAKE_HIP_COMPILER AND EXISTS /opt/rocm/lib/llvm/bin/clang++)
+  set(CMAKE_HIP_COMPILER /opt/rocm/lib/llvm/bin/clang++)
+endif()
+check_language(HIP)
+if(CMAKE_HIP_COMPILER)
+  set(CMAKE_HIP_STANDARD 17)
+  enable_language(HIP)
+  find_package(hip REQUIRED)
+  set(LBB_ROCM ON)
+endif()
+
+find_package(Vulkan COMPONENTS glslc)
+if(Vulkan_FOUND AND Vulkan_glslc_FOUND)
+  set(LBB_VULKAN ON)
+endif()
+
+if(APPLE)
+  enable_language(OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 17)
+  execute_process(COMMAND xcrun -f metal RESULT_VARIABLE no_metal OUTPUT_QUIET ERROR_QUIET)
+  if(NOT no_metal)
+    set(LBB_METAL ON)
+  endif()
 endif()
 
 # lbb_implementation(SOURCES...): called from primitives/<primitive>/impl/<name>/CMakeLists.txt.
@@ -32,6 +60,39 @@ function(lbb_implementation)
   set_target_properties(${target} PROPERTIES PREFIX "" OUTPUT_NAME ${name} CXX_VISIBILITY_PRESET default
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib/${primitive})
   set(LBB_TARGET ${target} PARENT_SCOPE)
+endfunction()
+
+# lbb_rocm(): after lbb_implementation, for one with .hip sources.
+function(lbb_rocm)
+  target_link_libraries(${LBB_TARGET} PRIVATE hip::amdhip64)
+  target_compile_definitions(${LBB_TARGET} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:__HIP_PLATFORM_AMD__>)
+  set_target_properties(${LBB_TARGET} PROPERTIES BUILD_RPATH ${HIP_LIB_INSTALL_DIR})
+endfunction()
+
+# lbb_vulkan_shader(NAME SOURCE [glslc options...]): compiles SOURCE to NAME.spv.inc, a list of words
+# for the binding to include: const uint32_t code[] =\n#include "NAME.spv.inc"\n;
+# One source may be compiled several times with different names and -D options.
+function(lbb_vulkan_shader name source)
+  set(out ${CMAKE_CURRENT_BINARY_DIR}/shaders/${name}.spv.inc)
+  file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+  add_custom_command(OUTPUT ${out}
+    COMMAND Vulkan::glslc -O --target-env=vulkan1.3 -mfmt=c ${ARGN} -MD -MF ${out}.d -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${source}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${source} DEPFILE ${out}.d VERBATIM)
+  target_sources(${LBB_TARGET} PRIVATE ${out})
+  target_include_directories(${LBB_TARGET} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+  target_link_libraries(${LBB_TARGET} PRIVATE Vulkan::Vulkan)
+endfunction()
+
+# lbb_metal_library(SOURCE [metal options...]): compiles SOURCE to a library that the binding loads from
+# the path LBB_METALLIB.
+function(lbb_metal_library source)
+  set(out ${CMAKE_CURRENT_BINARY_DIR}/kernels.metallib)
+  add_custom_command(OUTPUT ${out} COMMAND xcrun metal -O3 ${ARGN} -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${source}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${source} VERBATIM)
+  add_custom_target(${LBB_TARGET}-metallib DEPENDS ${out})
+  add_dependencies(${LBB_TARGET} ${LBB_TARGET}-metallib)
+  target_compile_definitions(${LBB_TARGET} PRIVATE LBB_METALLIB="${out}")
+  target_link_libraries(${LBB_TARGET} PRIVATE "-framework Metal" "-framework Foundation")
 endfunction()
 
 file(GLOB implementations CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/primitives/*/impl/*/CMakeLists.txt)

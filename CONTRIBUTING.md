@@ -41,7 +41,10 @@ It is written so that an agent can follow it for its user; people follow the sam
    the directory, take plain pointers and sizes, and read no environment variables. Prefer to let
    the caller bring scratch memory.
 3. Write `binding.cpp`, which connects them to the harness through `harness/plugin.h`, and a
-   `CMakeLists.txt` that calls `lbb_implementation(...)`.
+   `CMakeLists.txt` that calls `lbb_implementation(...)`. For ROCm, Vulkan and Metal the root
+   `CMakeLists.txt` also has `lbb_rocm`, `lbb_vulkan_shader` and `lbb_metal_library`, and
+   `harness/vulkan.h` and `harness/metal.h` do the device work of a binding. The Sinkhorn
+   implementations show each of them.
 4. Refuse what you do not support: throw `lbb::Unsupported` from `lbb_open`, or
    `lbb::Unavailable` when the machine lacks the hardware. Never run an approximation instead.
 5. Fill in `impl.json` and add the licence text.
