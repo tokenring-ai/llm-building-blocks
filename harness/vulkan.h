@@ -16,7 +16,38 @@ inline void check(VkResult r, const char* what) {
     if (r != VK_SUCCESS) throw std::runtime_error(std::string(what) + ": VkResult " + std::to_string(int(r)));
 }
 
-// Physical device `index`, with every feature it supports enabled (but for robust buffer access).
+// The GPUs of this process, in the loader's order; software renderers are left out. The instance is made
+// once and never destroyed: after some twenty instances in one process NVIDIA's driver is no longer
+// listed, and every index would then mean another device.
+struct Gpus {
+    VkInstance instance = nullptr;
+    std::vector<VkPhysicalDevice> devices;
+
+    static const Gpus& get() {
+        static const Gpus* all = new Gpus;
+        return *all;
+    }
+
+private:
+    Gpus() {
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        ici.pApplicationInfo = &app;
+        if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) return;
+        uint32_t n = 0;
+        vkEnumeratePhysicalDevices(instance, &n, nullptr);
+        std::vector<VkPhysicalDevice> found(n);
+        if (n) vkEnumeratePhysicalDevices(instance, &n, found.data());
+        for (VkPhysicalDevice d : found) {
+            VkPhysicalDeviceProperties p;
+            vkGetPhysicalDeviceProperties(d, &p);
+            if (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) devices.push_back(d);
+        }
+    }
+};
+
+// Number `index` of Gpus, with every feature it supports enabled (but for robust buffer access).
 struct Device {
     VkInstance instance = nullptr;
     VkPhysicalDevice physical = nullptr;
@@ -27,6 +58,7 @@ struct Device {
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceMemoryProperties memory{};
     VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceSubgroupSizeControlProperties sizes{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkPhysicalDeviceVulkan11Features v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -34,22 +66,14 @@ struct Device {
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR coopmat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
 
     explicit Device(int index) {
-        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-        app.apiVersion = VK_API_VERSION_1_3;
-        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-        ici.pApplicationInfo = &app;
-        if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) throw Unavailable("no Vulkan 1.3");
-        uint32_t n = 0;
-        vkEnumeratePhysicalDevices(instance, &n, nullptr);
-        std::vector<VkPhysicalDevice> all(n);
-        if (n) vkEnumeratePhysicalDevices(instance, &n, all.data());
-        if (index < 0 || uint32_t(index) >= n) {
-            vkDestroyInstance(instance, nullptr);
-            throw Unavailable("no Vulkan device " + std::to_string(index));
-        }
-        physical = all[index];
+        const Gpus& gpus = Gpus::get();
+        if (!gpus.instance) throw Unavailable("no Vulkan 1.3");
+        if (index < 0 || size_t(index) >= gpus.devices.size()) throw Unavailable("no Vulkan GPU " + std::to_string(index));
+        instance = gpus.instance;
+        physical = gpus.devices[index];
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &subgroup;
+        subgroup.pNext = &sizes;
         vkGetPhysicalDeviceProperties2(physical, &p2);
         properties = p2.properties;
         vkGetPhysicalDeviceMemoryProperties(physical, &memory);
@@ -89,7 +113,6 @@ struct Device {
     ~Device() {
         if (pool) vkDestroyCommandPool(device, pool, nullptr);
         if (device) vkDestroyDevice(device, nullptr);
-        if (instance) vkDestroyInstance(instance, nullptr);
     }
 
     bool has(const char* extension) const {
@@ -100,6 +123,12 @@ struct Device {
         for (const auto& e : all)
             if (!std::strcmp(e.extensionName, extension)) return true;
         return false;
+    }
+
+    // Whether a Pipeline may ask for full subgroups of this size.
+    bool takes_subgroup(uint32_t size) const {
+        return v13.subgroupSizeControl && v13.computeFullSubgroups && (sizes.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+               sizes.minSubgroupSize <= size && size <= sizes.maxSubgroupSize;
     }
 
     // Records with `record`, submits, and waits for the end.
