@@ -76,6 +76,9 @@ Say so in `origin`, keep its copyright notices, and only bring code whose licenc
 ported or adapted something, that counts. An implementation without a licence is not accepted.
 
 Everything outside `impl/` is under the [MIT licence](LICENSES/MIT.txt), and so is what you add there.
+If a reference cannot do without data from another project (a format's tables), put that data into a file
+of its own with the project's full notice at the top, and list it in the README under "Licences". Its
+licence must be as permissive as MIT.
 
 ## Add a primitive
 

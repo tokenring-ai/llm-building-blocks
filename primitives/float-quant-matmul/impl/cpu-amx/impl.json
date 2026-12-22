@@ -1,0 +1,14 @@
+{
+  "name": "cpu-amx",
+  "summary": "One thread, straight from the checkpoint's bytes on AMX-BF16 tiles: for batches; mul with each activation as three bfloat16, mul_quant with one",
+  "backend": "cpu",
+  "requires": "x86-64 Linux with AMX-BF16 and AVX-512F, BW, DQ, VL, VBMI and BF16",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository from the specification. The transposition of the codes and the rounding of the activations are from cpu-avx512 beside it (MIT, same author).",
+  "ops": {
+    "mul": {"format": {"values": [0, 1, 2, 3]}},
+    "mul_quant": {"format": {"values": [0, 1, 2, 3]}}
+  }
+}

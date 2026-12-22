@@ -1,0 +1,13 @@
+{
+  "name": "cpu-avx512",
+  "summary": "One walk over the cache on one thread, 64 positions at a time: straight from the cache for up to 8 queries a cache head, 6 x 64 tiles over float32 copies for more",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. The idea of reading every key and value once for a block of queries, with the exponentials between the two, is in tr-infer (crates/tr-kernels/src/attn.rs at 0f862c7f6, MIT, by the same author), whose kernel keeps all logits of the cache and was not taken over. The arithmetic was checked against the formula in the documentation of PyTorch's scaled_dot_product_attention and the eager attention of Llama in Hugging Face Transformers 4.57.1 (Apache-2.0); no code was taken from either.",
+  "ops": {
+    "attend": {}
+  }
+}

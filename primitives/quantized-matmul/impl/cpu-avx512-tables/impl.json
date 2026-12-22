@@ -1,0 +1,14 @@
+{
+  "name": "cpu-avx512-tables",
+  "summary": "One thread, straight from the GGUF bytes of the IQ formats, tables looked up by byte permutes: integer products row by row for a few tokens, unpacked panels of 32 rows for more",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, DQ, VL, VBMI and VNNI, and GFNI (Intel from Ice Lake, AMD from Zen 4)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. The panels, the products with them and the rounding of activations are from this repository's cpu-avx512 (MIT, the same copyright holder). tr-infer's kernels for these formats (crates/tr-kernels/src/iq.rs and ggml_vnni.rs at 0f862c7f6) were read, not copied: they gather from the tables. The block layouts, the tables in iq_tables.h, the rounding of mul_q8 and the shape of the integer product (vpmaddubsw, then the scales as the second factor of vpmaddwd) follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c, ggml/src/ggml-cpu/arch/x86/quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [16, 17, 18, 21, 22, 23]}, "k": {"multiple_of": 256}},
+    "mul_q8": {"type": {"values": [16, 17, 18, 21, 22, 23]}, "k": {"multiple_of": 256}}
+  }
+}

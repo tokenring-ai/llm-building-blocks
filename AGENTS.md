@@ -35,7 +35,8 @@ copy it and `cases.py` (MIT).
 
 **There is no single licence for the repository.** Each implementation has its own, in its directory,
 covering only that directory. Never assume one from another. Everything outside `impl/` (specs,
-references, cases, harness, documentation) is under [MIT](LICENSES/MIT.txt).
+references, cases, harness, documentation) is under [MIT](LICENSES/MIT.txt), except files that name
+another copyright holder at the top; the [README](README.md#licences) lists them.
 
 For each implementation you want to use:
 

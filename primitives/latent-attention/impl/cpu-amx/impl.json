@@ -1,0 +1,14 @@
+{
+  "name": "cpu-amx",
+  "summary": "One thread on AMX's bfloat16 tiles with float32 accuracy: queries and weights as three bfloat16 pieces",
+  "backend": "cpu",
+  "requires": "x86-64 Linux with AMX-BF16, AVX-512BW, AVX-512VL and AVX-512-BF16",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "written for this repository",
+  "ops": {
+    "dense": {},
+    "indexed": {}
+  }
+}

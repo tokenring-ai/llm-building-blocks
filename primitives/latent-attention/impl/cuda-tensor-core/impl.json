@@ -1,0 +1,14 @@
+{
+  "name": "cuda-tensor-core",
+  "summary": "float16 and bfloat16 caches on the tensor cores with float32 accuracy, float32 caches in float32; one token or many",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later with 99 KB of shared memory a block; dependent launch is used from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. One pass with a running softmax over tiles of rows, split over blocks and put together afterwards, is how tr-infer does it (crates/tr-model/src/cuda/indexed_latent_attention.cuh at 391172601, MIT), which rounds queries and weights to one float16 and so is another operation; no code is from there. The launch code is from sinkhorn/cuda-tr-infer in this repository. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "dense": {"latent": {"multiple_of": 8, "max": 512}, "rope": {"multiple_of": 8, "max": 64}},
+    "indexed": {"latent": {"multiple_of": 8, "max": 512}, "rope": {"multiple_of": 8, "max": 64}}
+  }
+}

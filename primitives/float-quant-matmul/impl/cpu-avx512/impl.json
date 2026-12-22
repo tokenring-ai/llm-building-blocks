@@ -1,0 +1,14 @@
+{
+  "name": "cpu-avx512",
+  "summary": "One thread, straight from the checkpoint's bytes: row by row for a few tokens, decoded panels of 32 rows for more",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, DQ, VL and VBMI",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository from the specification. The shape of a panel, the transposition of its bytes and the tile product are from this repository's quantized-matmul/cpu-avx512 (MIT, same author).",
+  "ops": {
+    "mul": {"format": {"values": [0, 1, 2, 3]}},
+    "mul_quant": {"format": {"values": [0, 1, 2, 3]}}
+  }
+}

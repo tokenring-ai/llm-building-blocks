@@ -1,0 +1,14 @@
+{
+  "name": "cuda-tables",
+  "summary": "Straight from the GGUF bytes of the IQ formats, tables looked up in shared memory: dp4a for one token, integer tensor cores for more, with mul's activations as 24-bit integers by 32 columns",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. The digits of the activations, the tile on tensor cores, the split of the columns and the launch code are from this repository's cuda-tensor-core (MIT, the same copyright holder). tr-infer's kernels for these formats (crates/tr-model/src/cuda/projection_q8.cuh, ggml_block_decode.cuh and ggml_iq_grids.cuh at 0f862c7f6, MIT) were read: they round the activations more and so are another operation; putting signs on four table bytes at once with an exclusive or and an addition is from there. The block layouts, the tables in iq_tables.h and the rounding of mul_q8 follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [16, 17, 18, 21, 22, 23]}, "k": {"multiple_of": 256}, "m": {"max": 65528}},
+    "mul_q8": {"type": {"values": [16, 17, 18, 21, 22, 23]}, "k": {"multiple_of": 256}, "m": {"max": 65528}}
+  }
+}

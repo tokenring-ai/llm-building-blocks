@@ -1,0 +1,13 @@
+{
+  "name": "cuda-tensor-core",
+  "summary": "One walk over the cache in pieces that are merged: float32 for few queries, float16 tensor cores for many, where queries and weights are pairs of float16 numbers and nothing is rounded to float16 alone",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; tensor cores as of compute capability 8.0, dependent launch from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. tr-infer's tensor-core attention kernels (crates/tr-model/src/cuda/nvfp4_attention_tc.cuh and nvfp4_resident_attention.cuh at 0f862c7f6, MIT, by the same author) round queries and weights to float16 or bfloat16 and so are another operation; no code was taken from them. The launch code is from this repository's quantized-matmul/cuda-tensor-core. Computing logits, exponentials and values in one walk with a running maximum was published as FlashAttention (arXiv 2205.14135).",
+  "ops": {
+    "attend": {"dim": {"min": 32, "max": 256, "multiple_of": 32}}
+  }
+}

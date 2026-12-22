@@ -1,0 +1,14 @@
+{
+  "name": "cuda-grouped",
+  "summary": "Straight from the GGUF bytes: each pick by itself in float32 for a few tokens; for a batch, picks grouped by expert on the card and tiles of up to 64 tokens on the integer tensor cores",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; tensor cores are used from compute capability 8.0, dependent launch from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. The products of blocks and activations are from its quantized-matmul/cuda-tensor-core (MIT), changed: gate and up in one kernel, tiles of one expert's tokens. The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
+  "ops": {
+    "route": {"score": {"values": [0, 1]}, "n": {"max": 1024}},
+    "experts": {"type": {"values": [8, 12]}, "h": {"multiple_of": 32}, "ffn": {"multiple_of": 32}, "n": {"max": 1024}}
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "cpu-avx512",
+  "summary": "One thread, straight from the GGUF bytes, one expert at a time: row by row for one token, tiles of 4 decoded rows by 6 tokens for more",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, DQ and VL",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. The product of a Q4_K row with one token is from its quantized-matmul/cpu-avx512 (MIT), changed. The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
+  "ops": {
+    "route": {"score": {"values": [0, 1]}},
+    "experts": {"type": {"values": [8, 12]}, "h": {"multiple_of": 32}, "ffn": {"multiple_of": 32}}
+  }
+}

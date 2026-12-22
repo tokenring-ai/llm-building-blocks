@@ -1,0 +1,14 @@
+{
+  "name": "cpu-avx512",
+  "summary": "Exact float32 on one thread: logits and weighted sums as matrix tiles, a chunk of rows at a time",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "written for this repository",
+  "ops": {
+    "dense": {},
+    "indexed": {}
+  }
+}

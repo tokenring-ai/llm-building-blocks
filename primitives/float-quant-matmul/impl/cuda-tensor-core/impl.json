@@ -1,0 +1,14 @@
+{
+  "name": "cuda-tensor-core",
+  "summary": "Straight from the checkpoint's bytes: float32 for one token; for more, tensor cores: mul with activations as two float16 each, mul_quant with native FP8 and block-scaled FP4 products",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; tensor cores are used from compute capability 8.0, FP8 products from 8.9, dependent launch from 9.0, FP4 products on 12.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository from the specification and NVIDIA's PTX manual. The form of the FP4 product instruction with FP8 block scales and the FP4 to float16 conversion instruction are from tr-infer (crates/tr-model/src/cuda/nvfp4_ptx_tma.cuh and e2m1.cuh at 66f22c784, MIT). The one-token kernel, the shape of a tile and the launch code are from this repository's quantized-matmul/cuda-tensor-core (MIT, same author). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"format": {"values": [0, 1, 2, 3]}, "m": {"max": 65528}},
+    "mul_quant": {"format": {"values": [0, 1, 2, 3]}, "m": {"max": 65528}}
+  }
+}
