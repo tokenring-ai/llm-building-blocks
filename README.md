@@ -19,7 +19,7 @@ This is not an inference engine: no model loaders, no full layers, no scheduler.
 | [Gated DeltaNet recurrence](primitives/gated-deltanet/SPEC.md) (Qwen3-Next, Qwen3.5) | `delta` | [`cpu-avx512`](primitives/gated-deltanet/impl/cpu-avx512), [`cuda-chunked`](primitives/gated-deltanet/impl/cuda-chunked) |
 | [Kimi Delta Attention](primitives/kda/SPEC.md) (KDA) | `scan` | [`cpu-avx512`](primitives/kda/impl/cpu-avx512), [`cuda-tr-infer`](primitives/kda/impl/cuda-tr-infer) |
 | [Quantized key/value cache](primitives/kv-cache-quant/SPEC.md) (8 and 4 bits, Hadamard rotation) | `hadamard`, `encode`, `decode` | [`cpu-avx512`](primitives/kv-cache-quant/impl/cpu-avx512), [`cuda-tr-infer`](primitives/kv-cache-quant/impl/cuda-tr-infer) |
-| [Sinkhorn residual](primitives/sinkhorn/SPEC.md) (mHC) | `split`, `pre`, `post` | [`cpu-avx512`](primitives/sinkhorn/impl/cpu-avx512), [`cuda-tr-infer`](primitives/sinkhorn/impl/cuda-tr-infer) |
+| [Sinkhorn residual](primitives/sinkhorn/SPEC.md) (mHC) | `split`, `pre`, `post` | [`cpu-avx512`](primitives/sinkhorn/impl/cpu-avx512), [`cuda-tr-infer`](primitives/sinkhorn/impl/cuda-tr-infer); `post` only so far: [`rocm-tr-infer`](primitives/sinkhorn/impl/rocm-tr-infer), [`vulkan-tr-infer`](primitives/sinkhorn/impl/vulkan-tr-infer), [`metal-tr-infer`](primitives/sinkhorn/impl/metal-tr-infer) |
 | [Sparse attention index](primitives/sparse-attention-index/SPEC.md) (DSA) | `score`, `select`, `index` | [`cpu-avx512`](primitives/sparse-attention-index/impl/cpu-avx512), [`cuda-tiled`](primitives/sparse-attention-index/impl/cuda-tiled) |
 
 `./lbb results` prints the recorded times of all of them, on an RTX PRO 6000 and one thread of a Xeon
