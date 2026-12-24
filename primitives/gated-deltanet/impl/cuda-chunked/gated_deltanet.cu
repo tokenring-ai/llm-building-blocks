@@ -48,6 +48,10 @@ __device__ __forceinline__ int key_head(const GatedDeltaNetArgs& a, int head) {
     return a.periodic ? head % a.nk : head / (a.nv / a.nk);
 }
 
+// exp(g), exact where g is near 0. expf's rounding errors lean to one side there, and over many tokens
+// that forget next to nothing they add up.
+__device__ __forceinline__ float decay_of(float g) { return g > -0.5f ? 1.f + expm1f(g) : expf(g); }
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -78,7 +82,7 @@ __global__ void __launch_bounds__(64) k_serial(GatedDeltaNetArgs a) {
             reinterpret_cast<float4*>(warp ? k : q)[lane] = make_float4(x.x * f, x.y * f, x.z * f, x.w * f);
         }
         const size_t gate = size_t(t) * a.nv + head;
-        const float decay = expf(a.g[gate]), beta = a.beta[gate], v = a.v[gate * D + col];
+        const float decay = decay_of(a.g[gate]), beta = a.beta[gate], v = a.v[gate * D + col];
         __syncthreads();
         float read = 0.f;
 #pragma unroll
@@ -290,7 +294,7 @@ __global__ void __launch_bounds__(256) k_chunked(GatedDeltaNetArgs a) {
             for (int e = 0; e < 4; ++e) s.kt.set_row(4 * lane + e, 4 * (warp - 4), columns[e]);
         // the decays: lane j has D(i, j - 1) for i = 0 .. 15
         if (warp == 0) {
-            const float d = expf(next_g);
+            const float d = decay_of(next_g);
             float x = 1.f;
 #pragma unroll
             for (int i = 0; i < C; ++i) {

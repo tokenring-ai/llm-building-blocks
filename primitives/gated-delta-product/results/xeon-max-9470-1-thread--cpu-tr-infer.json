@@ -1,0 +1,68 @@
+{
+ "implementation": "cpu-tr-infer",
+ "source_sha256": "37b748850a812f273d6c78618ffaf4c9d68479a0849c271624f499e019f919f0",
+ "date": "2026-12-24",
+ "hardware": {
+  "cpu": "Intel(R) Xeon(R) CPU Max 9470"
+ },
+ "largest_error": {
+  "delta": {
+   "y": 1.16950893614514e-06,
+   "state": 2.339892245137615e-06
+  }
+ },
+ "timings": [
+  {
+   "op": "delta",
+   "params": {
+    "m": 1,
+    "nk": 24,
+    "nv": 24,
+    "nh": 3
+   },
+   "calls_per_batch": 512,
+   "median_us": 67.098,
+   "min_us": 67.038,
+   "max_us": 67.373
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 16,
+    "nk": 24,
+    "nv": 24,
+    "nh": 3
+   },
+   "calls_per_batch": 32,
+   "median_us": 1019.288,
+   "min_us": 1016.99,
+   "max_us": 1027.386
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 64,
+    "nk": 24,
+    "nv": 24,
+    "nh": 3
+   },
+   "calls_per_batch": 8,
+   "median_us": 3436.244,
+   "min_us": 3378.011,
+   "max_us": 3533.545
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 512,
+    "nk": 24,
+    "nv": 24,
+    "nh": 3
+   },
+   "calls_per_batch": 1,
+   "median_us": 29229.653,
+   "min_us": 28691.968,
+   "max_us": 35034.779
+  }
+ ]
+}

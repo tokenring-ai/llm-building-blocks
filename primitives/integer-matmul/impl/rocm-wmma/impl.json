@@ -1,0 +1,19 @@
+{
+  "name": "rocm-wmma",
+  "summary": "From strips of 16 rows whose codes go from memory straight into the operand of the matrix instruction: float16 with activations as pairs of float16 numbers, int8 for the 8-bit digits; mul for a few tokens in float32",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 2de789478 (MIT). From crates/tr-model/src/hip/kernels.hip, gemv_int_groups_f32 with ig_decode16_f32 and ig_load_scale_offset: strips of 16 rows, a wave's lanes over the rows, the codes of 16 columns decoded in registers, the zero point or bias applied to the sum of the activations or to the codes and the scale once a group. From dense_wmma.hip (tr_hip_wmma_gemm_16f): a wave for 16 rows, activations staged in shared memory, the next columns read while these are multiplied, columns split over blocks. The strips and their writer (strips.h, integer_strips.cpp) are those of cuda-tr-infer here, from crates/tr-kernels/src/code_strips.rs. For more than 8 tokens the original writes the whole matrix out as bfloat16, rounds the activations to bfloat16 and multiplies those: errors of several thousandths and time for the unpacking; replaced by tiles that decode into the operand and are exact to float32. Changed too: a new sum every 32 or 64 columns; blocks begin at different columns, since they otherwise all wait for one memory channel; four loads of codes in flight; a strip shared by several waves for small matrices. New here: the operations with 8-bit digits, mul_f16 and mul_a8. Left out: tables of codes and two-level scales of other formats, groups of 16 columns, gates and groups of matrices. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"k": {"multiple_of": 32}},
+    "mul_q8x1": {"k": {"multiple_of": 32}},
+    "mul_q8x1_offset": {"k": {"multiple_of": 32}},
+    "mul_q8x2": {"k": {"multiple_of": 32}},
+    "mul_q8x2_own": {"k": {"multiple_of": 32}},
+    "mul_f16": {"k": {"multiple_of": 32}},
+    "mul_a8": {"k": {"multiple_of": 32, "max": 65536}, "format": {"values": [3]}, "zeros": {"values": [0]}}
+  }
+}

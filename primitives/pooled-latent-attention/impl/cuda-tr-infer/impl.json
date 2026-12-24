@@ -1,0 +1,15 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "32 rows at a time for eight heads, a token's rows cut into parts when the tokens are few; the rounded form on the FP8 tensor cores",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later with 98 KB of shared memory a block; attend_fp8 from 8.9; dependent launch is used from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda/pooled_latent_attention.cu at 2de789478. From there: the kernels idx_select (here choose), mla_attn with mla_accumulate_tile (attend_tiles), mla_prefill_fp8 (attend_tiles_fp8) and mla_combine (combine), and the way they are launched. Left out: the decoder of KVarN tiles in mla_attn (Apache-2.0, Huawei), a drafter's separate rows, the dense 8-bit form mla_prefill_q8, and everything around the attention. Changed: plain tensors in place of the engine's row descriptors; the length of a list is found, not passed; other sizes than 512 + 64, other head counts and group sizes; -0 and 0 are one score; rows in float16, bfloat16, Q8_0 and FP8 are read 16 bytes at a time, not number by number; attend_tiles_fp8 issues all loads of a row before it stores one; the number of parts goes by the number of blocks; the rows of a tile are added up before they go to the others, and joining parts keeps what the additions lose. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "select": {"m": {"max": 65535}},
+    "attend": {"latent": {"multiple_of": 64, "max": 512}, "rope": {"multiple_of": 16, "max": 64}, "heads": {"max": 65535}},
+    "attend_fp8": {"latent": {"multiple_of": 64, "max": 512}, "rope": {"multiple_of": 16, "max": 64}, "heads": {"max": 65535}, "parts": {"min": 1, "max": 96}}
+  }
+}

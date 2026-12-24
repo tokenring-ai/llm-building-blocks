@@ -1,0 +1,15 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "Token by token as the formulas are written, on one thread, AVX-512F intrinsics; any sizes",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 2de789478 (MIT): the recurrence of crates/tr-model/src/exec/pipeline/gdp.rs with the vector operations of crates/tr-kernels/src/elem.rs, from Rust to C++. Changed: g and beta are inputs, their activations left to the caller; key heads may serve several value heads; the ends of rows are masked vectors instead of scalar loops; reading the state keeps its sums in registers; subnormal numbers count as zero; the caller gives the scratch memory. Its results were checked against the published code of flash-linear-attention (MIT) and of the model for vLLM (Apache-2.0); none of either is copied. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "delta": {}
+  }
+}

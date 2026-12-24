@@ -1,0 +1,5 @@
+if(LBB_METAL)
+  lbb_implementation(binding.mm integer_rows.cpp)
+  target_compile_options(${LBB_TARGET} PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  lbb_metal_library(integer_matmul.metal -std=metal4.0 -mmacosx-version-min=26.2 -fmetal-math-mode=safe)
+endif()

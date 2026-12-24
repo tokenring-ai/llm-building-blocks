@@ -1,0 +1,35 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "Straight from the checkpoint's bytes: a row a simdgroup in float32 for a few tokens, the M5's tensor operations for more, with each activation as the float32 it is, as three bfloat16, or as the one or two of the rounded operations",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "From tr-infer at 2de789478 (MIT), crates/tr-model/src/metal, for few tokens, up to 8 with float32 and float16 weights and up to 1 to 6 with bfloat16 ones, depending on the size and the operation: dm_rows is gemv_q of legacy.metal with the decoders F16R and BF16R of formats.metal, and dm_rows_f32 is gemv_f32_fast of legacy.metal. Changed: rows of any length and any number of rows, and rounded activations in dm_rows. Written for this repository, for more tokens: dm_split, dm_tile and dm_add. The original runs its few-token kernels in strips of 8 there, up to 31 tokens, which is accurate but slower: 9, 16 and 31 tokens on an M5 Ultra, microseconds and relative error, original against dm_tile: bfloat16, 12288 x 4096, 16 and 31 tokens, 286 and 550 (1e-7) against 103 and 169 (2e-7); float16, 4096 x 4096, 63, 91 and 177 (1e-7) against 42, 44 and 48 (2e-7); float32, 4096 x 4096, 86, 101 and 198 (2e-7) against 65, 49 and 75 (2e-7). Its kernels for 32 tokens and more keep one sum for all columns and miss the bound of 1e-6: gemm_q, simdgroup matrices in float32, has up to 2.6e-6, and gemm_mpp_rhs, float16 weights with relaxed precision, up to 8.5e-4. An exact form of the latter was tried and took 2 to 5 times as long as dm_tile. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {
+      "type": {
+        "values": [
+          0,
+          1,
+          30
+        ]
+      }
+    },
+    "mul_bf16": {
+      "type": {
+        "values": [
+          30
+        ]
+      }
+    },
+    "mul_bf16x2": {
+      "type": {
+        "values": [
+          30
+        ]
+      }
+    }
+  }
+}

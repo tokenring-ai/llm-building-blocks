@@ -1,0 +1,15 @@
+{
+  "name": "cpu-avx512",
+  "summary": "Blocks of up to 16 updates across tokens on one thread, AVX-512F intrinsics; any sizes",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "written for this repository, which had no blocked CPU kernel of this recurrence to take over: tr-infer's (crates/tr-model/src/exec/pipeline/gdp.rs at 2de789478, MIT) goes token by token and is here as cpu-tr-infer. It follows the block form of tr-infer's Gated DeltaNet kernel (gdn_block16_wy_avx512 in crates/tr-kernels/src/gdn.rs, MIT) with blocks counted in updates, which may begin and end inside a token. Its results were checked against the published code of flash-linear-attention (MIT) and of the model for vLLM (Apache-2.0); none of either is copied. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "delta": {}
+  }
+}

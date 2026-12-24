@@ -1,0 +1,14 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "8 heads for each reading of a row, all heads for each 64 rows, on one thread; the exact operations only",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, DQ and VL",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-kernels/src/pooled_latent.rs at 2de789478: select_groups with kpool_attended (here select), mla_attend and mla_attend_encoded (attend). Kept from them: the arithmetic and its order, logits of all rows first, the sink as one more logit of the softmax, and coded rows decoded to float32 as they are read. New here: the loops, in C++. The original reads all rows once for every head and takes exponentials one by one, and it sorts the groups; here 8 heads share a row in registers and all heads share 64 rows in the L2 cache, as in compressed-attention's cpu-tr-infer, exponentials are vectors (exp512 of crates/tr-kernels/src/elem.rs), weights and rows are added up in groups and the sums keep what the additions lose (the original adds row after row and drifts), results below 2^-126 are flushed to 0, and the choice is a vector quickselect, as in qwen-sparse-attention's cpu-tr-infer. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "select": {},
+    "attend": {"latent": {"multiple_of": 16}, "rope": {"multiple_of": 16}}
+  }
+}

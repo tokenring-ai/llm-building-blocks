@@ -1,0 +1,15 @@
+{
+  "name": "rocm-wmma",
+  "summary": "Weights go from memory straight into the operand of the matrix instruction: as float16 with activations as pairs of float16 numbers for mul, as bfloat16 for the rounded forms; a few tokens in float32",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 2de789478 (MIT), files of crates/tr-model/src/hip: dense_wmma.hip (tr_hip_wmma_gemm_16f: a wave for 16 rows whose weights go straight into the operand, activations staged in shared memory for the block, the next columns read while these are multiplied, columns split over blocks and added at the end) and kernels.hip (gemv_bf16_v8, gemv_f16_v8, gemv_bf16w_f32x_reg, gemv_f16w_f32x_reg: float32 multiply-adds for a few tokens, several rows and tokens a wave). Changed: a new sum every 32 columns, where the original keeps one for all, which the instruction rounds after every pair of columns, and passes 1e-6 from 2 tokens on; blocks begin at different columns, since rows a power of two apart otherwise all wait for one memory channel; up to 64 tokens a block. New here: mul for batches on the matrix instruction, with activations as two float16 numbers, float32 weights as two, and a power of two for each row and token and 64 columns, where the original multiplies in float32; mul_bf16x2; float32 weights in the kernel for a few tokens; rows of any length. Left out: bfloat16 outputs, products added to y, gates, groups of matrices, and the special kernel for a vocabulary's rows. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [0, 1, 30]}},
+    "mul_bf16": {"type": {"values": [30]}},
+    "mul_bf16x2": {"type": {"values": [30]}}
+  }
+}

@@ -66,6 +66,7 @@ TESTS = (
     + [case(m, nk=n, nv=n * r, periodic=o) for m in (2, 35) for n, r in ((1, 1), (1, 3), (3, 2), (5, 1)) for o in (0, 1)]
     + [case(m, nk=16, nv=nv) for m in (1, 48) for nv in (16, 32, 64)]
     + [case(1500, nk=1, nv=2, kind=k) for k in (PLAIN, LONG)]
+    + [case(600, nk=1, nv=2, kind=ALIGNED, piece=n) for n in (0, 1)]  # an exp that errs to one side adds up
     + [case(m, dk=dk, dv=dv) for m in (1, 2, 3, 6, 21) for dk, dv in ((1, 1), (4, 16), (7, 5), (64, 96), (33, 130), (96, 64))]
 )
 

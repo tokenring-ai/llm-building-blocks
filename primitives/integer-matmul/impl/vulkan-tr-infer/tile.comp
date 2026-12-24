@@ -1,0 +1,196 @@
+#version 460
+// Many tokens times a matrix packed by strips.h (../../SPEC.md), on float16 cooperative matrices with float32 sums.
+//
+// prepare.comp makes the activations: one or two (PARTS) float16 numbers each. The weights are their codes less the zero point, which a
+// float16 holds exactly; the products of a block of 32 columns are added up, and then multiplied with the scales in float32. With
+// 8-bit digits these sums are integers below 2^24 and exact. For mul_f16 the weights are whole weights, rounded to float16.
+//
+// A workgroup is a tile of ROWS rows by TOKENS tokens. Its subgroups share the decoded rows; each multiplies 16 * HIGH
+// rows by 16 * GROUPS tokens. While a step is multiplied, the codes of the next are on their way.
+//
+// Needs subgroups of exactly 32 and cooperative matrices of 16 x 16 by 16 x 16. Dispatch (ceil(n / ROWS), ceil(m / TOKENS),
+// splits); each split sums its share of the columns into y[split], and add.comp adds them up.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);  // DenormPreserve
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 16);  // RoundingModeRTE
+layout(local_size_x_id = 12) in;  // LANES
+#include "matrix.glsl"
+layout(constant_id = 7) const uint GROUPS = 1;  // of 16 tokens a subgroup: 1 or 2
+layout(constant_id = 8) const uint ACROSS = 1;  // subgroups side by side along the tokens: 1, 2 or 4
+layout(constant_id = 9) const uint HIGH = 2;    // times 16 rows a subgroup: 1, 2 or 4
+layout(constant_id = 10) const uint PAD = 4;    // words between rows: 4 spreads the lanes over an AMD GPU's memory banks
+layout(constant_id = 11) const uint STEP = 2;   // blocks of 32 columns decoded at a time: 1, 2 or 4
+layout(constant_id = 12) const uint LANES = 128;  // 128 or 256, at most ROWS * STEP
+layout(set = 0, binding = 1) readonly buffer Parts { uint parts[]; };    // [m / 16][k / 32][PARTS][16 tokens][16]
+layout(set = 0, binding = 2) readonly buffer Blocks { vec4 blocks[]; };  // [m / 16][k / 32][16 tokens]
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };          // [splits][m][n]
+
+const uint ROWS = LANES / 32 / ACROSS * 16 * HIGH, TOKENS = 16 * GROUPS * ACROSS;
+const uint UNITS = ROWS * STEP / LANES;  // blocks of a row that an invocation decodes
+const uint PITCH = STEP * 16 + PAD;      // words of a decoded row
+const uint PARTS = OP == MUL || OP == Q8X2 || OP == Q8X2_OWN ? 2 : 1;
+
+shared uint code[2 * ROWS * PITCH];
+// Of a row's block: what its sums are multiplied with, the bias, and for mul_q8x1_offset what the zero point leaves
+shared float row_scale[2 * STEP * ROWS], row_bias[2 * STEP * ROWS], row_zero[2 * STEP * ROWS];
+shared float number[256];
+
+#define MATRIX(R, C, USE) coopmat<float16_t, gl_ScopeSubgroup, R, C, gl_MatrixUse##USE>
+#define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+const uint OWN = 8;  // elements of a 16 x 16 matrix an invocation of 32 holds
+
+// What the weights of mul_f16 are multiplied with, so that none of them is a subnormal float16, which a Radeon loses here.
+float raised(const Group g) { return abs(g.scale) * 256.0 + abs(g.bias) < 1.0 ? 16384.0 : 1.0; }
+
+void decode(const Raw raw, const Group g, uint to) {
+    const float16_t less = float16_t(1024.0 + g.zero);
+    const float up = raised(g), scale = g.scale * up, bias = g.bias * up;
+    // Below 2^-14 a float16 is a multiple of 2^-24. That must be done by hand, and takes time, so only where such weights count: without
+    // a bias none is smaller than the scale, and with one few are much smaller.
+    const bool small = OP == HALF && up != 1.0 && abs(g.scale) < (OFFSET == BIASES ? 1.0 / 2048.0 : 1.0 / 16384.0);
+    f16vec2 w[16];
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        const uint q = bytes_of(raw, i);
+        w[2 * i] = unpackFloat2x16((q & 255) | (q & 0xff00) << 8 | 0x64006400u) - less;  // the bits of 1024 + code
+        w[2 * i + 1] = unpackFloat2x16((q >> 16 & 255) | (q >> 24) << 16 | 0x64006400u) - less;
+    }
+    if (small) {
+        [[unroll]] for (uint i = 0; i < 16; ++i) {
+            precise vec2 v = OFFSET == BIASES ? fma(vec2(w[i]), vec2(scale), vec2(bias)) : vec2(w[i]) * scale;
+            v = mix(v, roundEven(v * 1024.0) * (1.0 / 1024.0), lessThan(abs(v), vec2(1.0)));
+            w[i] = f16vec2(v);
+        }
+    } else if (OP == HALF) {
+        [[unroll]] for (uint i = 0; i < 16; ++i) {
+            const vec2 v = OFFSET == BIASES ? fma(vec2(w[i]), vec2(scale), vec2(bias)) : vec2(w[i]) * scale;
+            // Rounded to float32 first. Without the min, which changes nothing, Mesa's compiler for AMD rounds only once, `precise` or not.
+            w[i] = f16vec2(NUMBER == 2 || OFFSET == BIASES ? min(v, vec2(1e30)) : v);
+        }
+    }
+    [[unroll]] for (uint i = 0; i < 16; ++i) code[to + i] = packFloat2x16(w[i]);
+}
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, sg = gl_SubgroupID, blocks_ = p.k / 32;
+    // Which elements of a matrix an invocation holds is not specified: ask, with a matrix of the elements' numbers.
+    number[id] = float(id);
+    if (LANES == 128) number[128 + id] = float(128 + id);
+    barrier();
+    SUMS numbers;
+    coopMatLoad(numbers, number, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    uint er[OWN], ec[OWN];
+    [[unroll]] for (uint e = 0; e < OWN; ++e) {
+        er[e] = uint(numbers[e]) / 16;
+        ec[e] = uint(numbers[e]) % 16;
+    }
+
+    const uint r0 = gl_WorkGroupID.x * ROWS;
+    uint mine[UNITS], part[UNITS], row[UNITS];  // what it decodes of a step: block `part` of row `mine`
+    [[unroll]] for (uint u = 0; u < UNITS; ++u) {
+        mine[u] = (u * LANES + id) % ROWS;
+        part[u] = (u * LANES + id) / ROWS;
+        row[u] = min(r0 + mine[u], p.n - 1);
+    }
+    const uint rows = sg / ACROSS * 16 * HIGH, g0 = gl_WorkGroupID.y * GROUPS * ACROSS + sg % ACROSS * GROUPS, groups = (p.m + 15) / 16;
+    // The split's share of the columns, in steps
+    const uint z = gl_WorkGroupID.z, steps = (blocks_ + STEP - 1) / STEP;
+    const uint first = steps * z / gl_NumWorkGroups.z, count = steps * (z + 1) / gl_NumWorkGroups.z - first;
+
+    float sum[HIGH][GROUPS][OWN];
+    int whole[HIGH][GROUPS][OWN];
+    [[unroll]] for (uint h = 0; h < HIGH; ++h)
+        [[unroll]] for (uint g = 0; g < GROUPS; ++g)
+            [[unroll]] for (uint e = 0; e < OWN; ++e) sum[h][g][e] = 0.0, whole[h][g][e] = 0;
+
+    // Blocks past the last are read as the last one, and not multiplied.
+#define LOAD(S)                                                             \
+    [[unroll]] for (uint u = 0; u < UNITS; ++u) {                           \
+        const uint c = min((S) * STEP + part[u], blocks_ - 1) * 32;         \
+        raw[u] = load(row[u], c);                                           \
+        group[u] = group_of(row[u], c);                                     \
+    }
+#define DECODE(STAGE)                                                                                          \
+    [[unroll]] for (uint u = 0; u < UNITS; ++u) {                                                              \
+        decode(raw[u], group[u], ((STAGE) * ROWS + mine[u]) * PITCH + part[u] * 16);                           \
+        const uint at = ((STAGE) * STEP + part[u]) * ROWS + mine[u];                                           \
+        row_scale[at] = OP == HALF ? 1.0 / raised(group[u]) : group[u].scale;                                  \
+        if (OFFSET == BIASES) row_bias[at] = group[u].bias;                                                    \
+        if (OP == Q8X1_OFFSET) row_zero[at] = (BITS == 8 ? 128.0 : 0.0) - group[u].zero;                       \
+    }
+    // Tiles that read the same columns would wait for the same memory: each begins at another step.
+    const uint start = gl_WorkGroupID.x * 5 % count;
+    Raw raw[UNITS];
+    Group group[UNITS];
+    LOAD(first + start)
+    DECODE(0)
+    uint now = 0;
+    for (uint i = 0; i < count; ++i) {
+        const uint s = first + (start + i) % count, after = first + (start + i + 1) % count;
+        LOAD(after)
+        barrier();
+        [[unroll]] for (uint q = 0; q < STEP; ++q) {
+            if (s * STEP + q >= blocks_) break;
+            SUMS c[HIGH][GROUPS][PARTS];
+            [[unroll]] for (uint h = 0; h < HIGH; ++h)
+                [[unroll]] for (uint g = 0; g < GROUPS; ++g)
+                    [[unroll]] for (uint d = 0; d < PARTS; ++d) c[h][g][d] = SUMS(0.0);
+            [[unroll]] for (uint i = 0; i < 2; ++i) {  // 16 columns each
+                MATRIX(16, 16, A) w[HIGH];
+                [[unroll]] for (uint h = 0; h < HIGH; ++h)
+                    coopMatLoad(w[h], code, (now * ROWS + rows + 16 * h) * PITCH + q * 16 + i * 8, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint g = 0; g < GROUPS; ++g) {
+                    const uint at = (min(g0 + g, groups - 1) * blocks_ + s * STEP + q) * PARTS;
+                    [[unroll]] for (uint d = 0; d < PARTS; ++d) {
+                        MATRIX(16, 16, B) x;
+                        coopMatLoad(x, parts, (at + d) * 256 + i * 8, 16, gl_CooperativeMatrixLayoutColumnMajor);
+                        [[unroll]] for (uint h = 0; h < HIGH; ++h) c[h][g][d] = coopMatMulAdd(w[h], x, c[h][g][d]);
+                    }
+                }
+            }
+            float scale[HIGH][OWN], bias[HIGH][OWN], zero[HIGH][OWN];  // read once for all groups of tokens: much faster on a Radeon
+            [[unroll]] for (uint h = 0; h < HIGH; ++h)
+                [[unroll]] for (uint e = 0; e < OWN; ++e) {
+                    const uint at = (now * STEP + q) * ROWS + rows + 16 * h + er[e];
+                    if (OP != A8) scale[h][e] = row_scale[at];
+                    if (OFFSET == BIASES && OP != HALF) bias[h][e] = row_bias[at];
+                    if (OP == Q8X1_OFFSET) zero[h][e] = row_zero[at];
+                }
+            [[unroll]] for (uint g = 0; g < GROUPS; ++g)
+                [[unroll]] for (uint e = 0; e < OWN; ++e) {
+                    if (OP == A8) {
+                        [[unroll]] for (uint h = 0; h < HIGH; ++h) whole[h][g][e] += int(roundEven(c[h][g][0][e]));  // a Radeon's sums may be just below the integer
+                        continue;
+                    }
+                    const vec4 with = blocks[(min(g0 + g, groups - 1) * blocks_ + s * STEP + q) * 16 + ec[e]];
+                    [[unroll]] for (uint h = 0; h < HIGH; ++h) {
+                        float v = c[h][g][0][e] * with.x;
+                        if (PARTS == 2) v = fma(c[h][g][PARTS - 1][e], with.y, v);
+                        if (OP == Q8X1_OFFSET) v = fma(zero[h][e], with.w, v);
+                        v *= scale[h][e];
+                        if (OFFSET == BIASES && OP != HALF) v = fma(bias[h][e], with.z, v);
+                        sum[h][g][e] += v;
+                    }
+                }
+        }
+        now ^= 1;
+        DECODE(now)
+    }
+    [[unroll]] for (uint h = 0; h < HIGH; ++h)
+        [[unroll]] for (uint e = 0; e < OWN; ++e) {
+            const uint r = r0 + rows + 16 * h + er[e];
+            if (r >= p.n) continue;
+            [[unroll]] for (uint g = 0; g < GROUPS; ++g) {
+                const uint t = (g0 + g) * 16 + ec[e];
+                if (t >= p.m) continue;
+                float v = sum[h][g][e];
+                if (OP == A8) v = float(whole[h][g][e]) * (blocks[(g0 + g) * blocks_ * 16 + ec[e]].x * number_at(p.scales, r));
+                y[(z * p.m + t) * p.n + r] = v;
+            }
+        }
+}

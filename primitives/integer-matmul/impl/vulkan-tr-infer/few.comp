@@ -1,0 +1,104 @@
+#version 460
+// A few tokens times a matrix packed by strips.h (../../SPEC.md). `mul` is done in float32; the operations that round the
+// activations to 8-bit digits with integer dot products, and all that belongs to one block of 32 columns in integers, so that nothing
+// is lost where the zero points nearly cancel the codes.
+//
+// A workgroup takes a strip of 16 rows and TOKENS tokens, for which the codes are read once. A lane has a row, and every 16th block
+// of 32 columns.
+//
+// Needs subgroups of exactly 32. Dispatch (strips, ceil(m / TOKENS)).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+#include "matrix.glsl"
+layout(constant_id = 7) const uint TOKENS = 1;
+layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };           // [m][k / 4], for mul
+layout(set = 0, binding = 2) readonly buffer Digits { uvec4 digits[]; };  // [2][m][k / 16], from prepare.comp
+layout(set = 0, binding = 3) readonly buffer Blocks { vec4 blocks[]; };  // [m][k / 32]: two scales and two sums, or a scale and a zero point
+layout(set = 0, binding = 4) writeonly buffer Y { float y[]; };         // [m][n]
+
+shared uint partial[8][TOKENS][16];  // float32, or the integers of mul_a8
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, row = lane % 16, half_ = lane / 16;
+    const uint r = gl_WorkGroupID.x * 16 + row, t0 = gl_WorkGroupID.y * TOKENS;
+    float sum[TOKENS];
+    int whole[TOKENS];
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) sum[t] = 0.0, whole[t] = 0;
+    for (uint b = 2 * gl_SubgroupID + half_; b < p.k / 32; b += 16) {
+        const Raw raw = load(r, 32 * b);
+        const Group g = group_of(r, 32 * b);
+        if (OP == MUL) {
+            vec4 w[8];
+            [[unroll]] for (uint i = 0; i < 8; ++i) {
+                const uint q = bytes_of(raw, i);
+                w[i] = vec4(q & 255, q >> 8 & 255, q >> 16 & 255, q >> 24) - g.zero;
+                if (OFFSET == BIASES) w[i] = fma(vec4(g.scale), w[i], vec4(g.bias));
+            }
+            [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+                if (t0 + t >= p.m) continue;
+                float s = 0.0;
+                [[unroll]] for (uint i = 0; i < 8; ++i) {
+                    const vec4 v = x[(t0 + t) * (p.k / 4) + 8 * b + i];
+                    [[unroll]] for (uint e = 0; e < 4; ++e) s = fma(w[i][e], v[e], s);
+                }
+                sum[t] = OFFSET == BIASES ? sum[t] + s : fma(s, g.scale, sum[t]);
+            }
+        } else {
+            int q[8];  // less 128 for 8 bits, for they are signed here
+            [[unroll]] for (uint i = 0; i < 8; ++i) q[i] = int(bytes_of(raw, i) ^ (BITS == 8 ? 0x80808080u : 0));
+            const int zero = int(g.zero) - (BITS == 8 ? 128 : 0);
+            [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+                if (t0 + t >= p.m) continue;
+                const uint at = (t0 + t) * (p.k / 16) + 2 * b;
+                const uvec4 d1[2] = {digits[at], digits[at + 1]};
+                int first = 0, second = 0;
+                [[unroll]] for (uint i = 0; i < 8; ++i) first += dotPacked4x8EXT(q[i], int(d1[i / 4][i % 4]));
+                if (OP == A8) {
+                    whole[t] += first;
+                    continue;
+                }
+                if (OP == Q8X2 || OP == Q8X2_OWN) {
+                    const uvec4 d2[2] = {digits[p.m * (p.k / 16) + at], digits[p.m * (p.k / 16) + at + 1]};
+                    [[unroll]] for (uint i = 0; i < 8; ++i) second += dotPacked4x8EXT(q[i], int(d2[i / 4][i % 4]));
+                }
+                const vec4 with = blocks[(t0 + t) * (p.k / 32) + b];
+                const int sum1 = int(with.z), sum2 = int(with.w);
+                if (OP == Q8X1) {
+                    sum[t] = fma(fma(float(first - zero * sum1), g.scale, g.bias * with.z), with.x, sum[t]);
+                } else if (OP == Q8X2_OWN) {
+                    sum[t] = fma(fma(float(first - zero * sum1), g.scale, g.bias * with.z), with.x, sum[t]);
+                    sum[t] = fma(fma(float(second - zero * sum2), g.scale, g.bias * with.w), with.y, sum[t]);
+                } else {  // in 256ths; `second` is zero for mul_q8x1_offset
+                    const int both = 256 * sum1 + sum2;
+                    sum[t] = fma(fma(float(256 * first + second - zero * both), g.scale, g.bias * float(both)), with.y, sum[t]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+        if (OP == A8) whole[t] += subgroupShuffleXor(whole[t], 16);
+        else sum[t] += subgroupShuffleXor(sum[t], 16);
+        if (half_ == 0) partial[gl_SubgroupID][t][row] = OP == A8 ? uint(whole[t]) : floatBitsToUint(sum[t]);
+    }
+    barrier();
+    if (gl_SubgroupID != 0 || half_ != 0 || r >= p.n) return;
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+        if (t0 + t >= p.m) continue;
+        float s = 0.0;
+        int all = 0;
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            const uint v = partial[i][t][row];
+            if (OP == A8) all += int(v);
+            else s += uintBitsToFloat(v);
+        }
+        if (OP == A8) {
+            const vec4 with = blocks[(t0 + t) * (p.k / 32)];
+            s = float(all - int(with.y) * int(words[p.sums + r])) * (with.x * number_at(p.scales, r));
+        }
+        y[(t0 + t) * p.n + r] = s;
+    }
+}

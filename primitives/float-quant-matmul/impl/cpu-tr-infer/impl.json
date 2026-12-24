@@ -1,0 +1,15 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "MXFP4 and MXFP8 on one thread: float32 activations from strips of 16 rows or from rows; 8-bit activations on AMX tiles",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, DQ and VL; AMX-INT8 is used where there is one",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-kernels/src/code_strips_e8m0_amx.rs, quant.rs, amx.rs, code_strips.rs and mxfp8_rows.rs at 2de789478 (MIT), translated from Rust to C++ with the same arithmetic: the strips, the MXFP4 kernel for up to 8 tokens, the rounding to one or two 8-bit integers by 256 columns, the AMX tiles with the weights shifted to one scale and the sums by 32 columns where that is not possible, and the MXFP8 row product for one token. For MXFP4 the outputs are the original's to the bit. Changed: MXFP8 rows with a NaN code or scale byte 255 give NaN (the original refuses such files when it loads them). The codes of MXFP8 are read as float16 numbers, because the original's reading passes through subnormal float32 numbers, which take the CPU a slow path. New here: mul for more than 8 tokens with MXFP4 and for more than one with MXFP8, from panels of weights decoded once; the original goes on 8 tokens at a time, or row by row for each token. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"format": {"values": [4, 5]}, "k": {"multiple_of": 32}},
+    "mul_q8x1": {"format": {"values": [4]}, "k": {"multiple_of": 32}},
+    "mul_q8x2_own": {"format": {"values": [4]}, "k": {"multiple_of": 32}}
+  }
+}

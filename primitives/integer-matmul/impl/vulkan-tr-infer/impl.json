@@ -1,0 +1,19 @@
+{
+  "name": "vulkan-tr-infer",
+  "summary": "From strips of 16 rows: for a few tokens float32, or 8-bit digits with integer dot products; for more, float16 cooperative matrices with float32 sums on the codes less their zero points, which a float16 holds exactly",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3, subgroups of 32 and integer dot products (NVIDIA, AMD from RDNA). mul_f16 needs float16 cooperative matrices of 16 x 16 by 16 x 16 with float32 results (VK_KHR_cooperative_matrix) and float16 arithmetic that keeps subnormal numbers and rounds to the nearest; the others use them for many tokens and do without if there are none",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Based on tr-infer's Vulkan shaders at 2de789478 (MIT), crates/tr-model/src/vulkan. few.comp: int_groups.comp, the product with float32 activations from strips of 16 rows, whose columns are shared out over 16 halves of subgroups; here up to 8 tokens share the codes, which the original reads for each token again, and biases are taken from the middle of the codes. tile.comp: mm_cm.comp's form for these weights, a tile whose subgroups share decoded rows, one step ahead; the arithmetic was written anew, because the original rounds the weights and each activation to one float16 number, which is mul_f16 and not mul: here the matrices hold the codes less their zero points and one or two exact numbers or digits of an activation, and the scales are multiplied in float32 after each 32 columns. The products with 8-bit digits, mul_a8, the scales of mul_f16's tokens and prepare.comp are new; tr-infer has none of them for these weights on Vulkan. strips.h and integer_strips.cpp are those of cuda-tr-infer beside this (tr-infer, crates/tr-kernels/src/code_strips.rs, MIT). The launch code, the splits and the division that rounds correctly are from this repository's float-quant-matmul/vulkan-cooperative (MIT, same author). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"k": {"multiple_of": 32, "max": 16776960}, "n": {"max": 1048560}, "m": {"max": 65520}},
+    "mul_q8x1": {"k": {"multiple_of": 32, "max": 16776960}, "n": {"max": 1048560}, "m": {"max": 65520}},
+    "mul_q8x1_offset": {"k": {"multiple_of": 32, "max": 16776960}, "n": {"max": 1048560}, "m": {"max": 65520}},
+    "mul_q8x2": {"k": {"multiple_of": 32, "max": 16776960}, "n": {"max": 1048560}, "m": {"max": 65520}},
+    "mul_q8x2_own": {"k": {"multiple_of": 32, "max": 16776960}, "n": {"max": 1048560}, "m": {"max": 65520}},
+    "mul_f16": {"k": {"multiple_of": 32, "max": 16776960}, "n": {"max": 1048560}, "m": {"max": 65520}},
+    "mul_a8": {"format": {"values": [3]}, "zeros": {"values": [0]}, "k": {"multiple_of": 32, "max": 65536}, "n": {"max": 1048560}, "m": {"max": 65520}}
+  }
+}

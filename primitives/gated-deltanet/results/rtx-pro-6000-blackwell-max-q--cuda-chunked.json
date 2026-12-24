@@ -1,15 +1,15 @@
 {
  "implementation": "cuda-chunked",
- "source_sha256": "c624fa180c1efbbb5b01e507330217e85b63e2cad0a9f60ba83e9b5649495e40",
- "date": "2026-12-22",
+ "source_sha256": "88f86f2c619c4c0450990e9474a454bf0411841d2c099f2a68b3763d393206d2",
+ "date": "2026-12-24",
  "hardware": {
   "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
   "driver": "620.70.06"
  },
  "largest_error": {
   "delta": {
-   "y": 1.3794619436064417e-06,
-   "state": 1.814861279257529e-06
+   "y": 1.0965573108746072e-06,
+   "state": 9.797257933369675e-07
   }
  },
  "timings": [
@@ -21,9 +21,9 @@
     "nv": 32
    },
    "calls_per_batch": 8192,
-   "median_us": 2.564,
-   "min_us": 2.563,
-   "max_us": 2.566
+   "median_us": 2.59,
+   "min_us": 2.59,
+   "max_us": 2.689
   },
   {
    "op": "delta",
@@ -33,9 +33,9 @@
     "nv": 32
    },
    "calls_per_batch": 4096,
-   "median_us": 6.277,
-   "min_us": 6.273,
-   "max_us": 6.285
+   "median_us": 6.306,
+   "min_us": 6.298,
+   "max_us": 6.318
   },
   {
    "op": "delta",
@@ -45,9 +45,9 @@
     "nv": 32
    },
    "calls_per_batch": 2048,
-   "median_us": 16.038,
-   "min_us": 16.031,
-   "max_us": 16.043
+   "median_us": 16.158,
+   "min_us": 16.152,
+   "max_us": 16.167
   },
   {
    "op": "delta",
@@ -57,9 +57,9 @@
     "nv": 32
    },
    "calls_per_batch": 256,
-   "median_us": 107.659,
-   "min_us": 107.545,
-   "max_us": 107.683
+   "median_us": 108.346,
+   "min_us": 108.285,
+   "max_us": 108.461
   }
  ]
 }

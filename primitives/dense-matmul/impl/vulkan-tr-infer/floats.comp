@@ -1,0 +1,104 @@
+#version 460
+// Many tokens times a matrix of float32, float16 or bfloat16 weights (../../SPEC.md) in float32, straight from the
+// checkpoint's bytes.
+//
+// A workgroup is a tile of ROWS rows by TOKENS tokens. Weights and activations go through shared memory, DEPTH columns at a
+// time; the next ones are loaded into registers while these are multiplied. Each of the 256 invocations has 4 * HIGH rows,
+// 64 apart in fours, of WIDE tokens, 16 apart. There is a new sum every 64 columns.
+//
+// Dispatch (ceil(n / ROWS), ceil(m / TOKENS), splits); each split sums its share of the columns into y[split], and add.comp
+// adds them up.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint TYPE = 0;      // ggml's number
+layout(constant_id = 1) const bool ODD = true;    // k is odd
+layout(constant_id = 2) const bool TAIL = true;   // k is no multiple of DEPTH
+layout(constant_id = 3) const bool ROUND = false;  // activations to bfloat16 first
+layout(constant_id = 4) const uint HIGH = 1;      // 64 rows each: 1 or 2
+layout(constant_id = 5) const uint WIDE = 4;      // 16 tokens each: 1, 2 or 4
+layout(constant_id = 6) const uint DEPTH = 32;    // 16 or 32
+layout(push_constant) uniform Push { uint n, k, m; } p;
+#include "weights.glsl"
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };   // [m][k]
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };  // [splits][m][n]
+
+const uint ROWS = 64 * HIGH, TOKENS = 16 * WIDE;
+const uint W4 = ROWS * DEPTH / 4 / 256, X4 = (TOKENS * DEPTH / 4 + 255) / 256;  // fours of columns an invocation loads
+// The same numbers seen by columns: four rows' weights in a vec4. The one more in each row spreads the lanes over the memory's banks.
+shared vec4 ws[DEPTH][ROWS / 4 + 1];
+shared float xs[DEPTH][TOKENS + 1];
+
+vec4 next_w[W4], next_x[X4];  // the loaded columns, on their way to shared memory
+
+void load(uint c0) {
+    const uint id = gl_LocalInvocationIndex;
+    [[unroll]] for (uint i = 0; i < W4; ++i) {
+        const uint at = id + 256 * i;
+        next_w[i] = four(min(gl_WorkGroupID.x * ROWS + at / (DEPTH / 4), p.n - 1) * p.k, c0 + at % (DEPTH / 4) * 4);
+    }
+    [[unroll]] for (uint i = 0; i < X4; ++i) {
+        const uint at = id + 256 * i, t = gl_WorkGroupID.y * TOKENS + at / (DEPTH / 4), c = c0 + at % (DEPTH / 4) * 4;
+        next_x[i] = vec4(0.0);
+        if (at < TOKENS * DEPTH / 4 && t < p.m)
+            [[unroll]] for (uint e = 0; e < 4; ++e) {
+                if (!TAIL || c + e < p.k) next_x[i][e] = x[t * p.k + c + e];
+                if (ROUND) next_x[i][e] = bf16(next_x[i][e]);
+            }
+    }
+}
+void store() {
+    const uint id = gl_LocalInvocationIndex;
+    [[unroll]] for (uint i = 0; i < W4; ++i) {
+        const uint at = id + 256 * i, r = at / (DEPTH / 4), c = at % (DEPTH / 4) * 4;
+        [[unroll]] for (uint e = 0; e < 4; ++e) ws[c + e][r / 4][r % 4] = next_w[i][e];
+    }
+    [[unroll]] for (uint i = 0; i < X4; ++i) {
+        const uint at = id + 256 * i, c = at % (DEPTH / 4) * 4;
+        if (at < TOKENS * DEPTH / 4)
+            [[unroll]] for (uint e = 0; e < 4; ++e) xs[c + e][at / (DEPTH / 4)] = next_x[i][e];
+    }
+}
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, high = id / 16, wide = id % 16;
+    const uint steps = (p.k + DEPTH - 1) / DEPTH, z = gl_WorkGroupID.z;
+    const uint first = steps * z / gl_NumWorkGroups.z, count = steps * (z + 1) / gl_NumWorkGroups.z - first;
+    // Rows are often a power of two apart, so tiles that read the same columns would all wait for one memory channel: each
+    // begins at another step.
+    const uint start = gl_WorkGroupID.x * 5 % count;
+    vec4 sum[HIGH][WIDE], part[HIGH][WIDE];
+    [[unroll]] for (uint h = 0; h < HIGH; ++h)
+        [[unroll]] for (uint t = 0; t < WIDE; ++t) sum[h][t] = part[h][t] = vec4(0.0);
+    load((first + start) * DEPTH);
+    store();
+    for (uint i = 0; i < count; ++i) {
+        barrier();
+        load((first + (start + i + 1) % count) * DEPTH);
+        [[unroll]] for (uint c = 0; c < DEPTH; ++c) {
+            vec4 w[HIGH];
+            [[unroll]] for (uint h = 0; h < HIGH; ++h) w[h] = ws[c][16 * h + high];
+            [[unroll]] for (uint t = 0; t < WIDE; ++t) {
+                const float v = xs[c][16 * t + wide];
+                [[unroll]] for (uint h = 0; h < HIGH; ++h) part[h][t] = fma(w[h], vec4(v), part[h][t]);
+            }
+        }
+        if (i % (64 / DEPTH) == 64 / DEPTH - 1 || i + 1 == count)
+            [[unroll]] for (uint h = 0; h < HIGH; ++h)
+                [[unroll]] for (uint t = 0; t < WIDE; ++t) {
+                    sum[h][t] += part[h][t];
+                    part[h][t] = vec4(0.0);
+                }
+        barrier();
+        store();
+    }
+    [[unroll]] for (uint t = 0; t < WIDE; ++t) {
+        const uint token = gl_WorkGroupID.y * TOKENS + 16 * t + wide;
+        if (token >= p.m) continue;
+        [[unroll]] for (uint h = 0; h < HIGH; ++h)
+            [[unroll]] for (uint e = 0; e < 4; ++e) {
+                const uint r = gl_WorkGroupID.x * ROWS + 64 * h + 4 * high + e;
+                if (r < p.n) y[(z * p.m + token) * p.n + r] = sum[h][t][e];
+            }
+    }
+}

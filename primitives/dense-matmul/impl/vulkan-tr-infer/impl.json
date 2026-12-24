@@ -1,0 +1,14 @@
+{
+  "name": "vulkan-tr-infer",
+  "summary": "Straight from the checkpoint's bytes: float32 for up to 8 tokens and for float32 weights; for more tokens float16 cooperative matrices with float32 sums, on weights scaled by a power of two for each 64 columns of a row, with an activation as two float16 numbers for mul and as one for mul_bf16",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3, subgroups of 32 and float16 arithmetic that keeps subnormal numbers (NVIDIA, AMD from RDNA). Float16 cooperative matrices of 16 x 16 by 16 x 16 with float32 results (VK_KHR_cooperative_matrix) are used if there are any, and float32 tiles without them",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Based on tr-infer's Vulkan shaders at 2de789478 (MIT), crates/tr-model/src/vulkan. rows.comp: bf16_f32.comp, which reads each weight once for up to 8 tokens, 32 lanes a row; here also for float32 weights and any number of columns, with the activations in shared memory and the rows of a workgroup staggered over the memory channels. floats.comp: tgemm.comp's tile and its loading of the next columns while these are multiplied, but with a new sum every 64 columns, where the original keeps one for all and drifts to 2e-6, with 32 columns a step, staggered tiles, 16-bit weights and splits of the columns. tile.comp and prepare.comp: mm_cm.comp's bfloat16 form, a tile whose subgroups share the weights converted to float16, one step ahead; the arithmetic was written anew, because the original rounds every activation to one float16 number, takes weights only where they are within float16's range, and on NVIDIA's GPUs also sums in float16: here a scale for each 64 columns of a row and each 128 of a token, two float16 numbers an activation, and sums in float32 over 64 columns. The launch code, the splits and the pairs are from this repository's float-quant-matmul/vulkan-cooperative (MIT, same author). Left out: stacks of experts, MXFP8, batched and transposed products, biases. mul_bf16x2 is not offered: it would cost what mul costs. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [0, 1, 30]}, "m": {"max": 65520}, "n": {"max": 4194240}, "k": {"max": 16776960}},
+    "mul_bf16": {"type": {"values": [30]}, "m": {"max": 65520}, "n": {"max": 4194240}, "k": {"max": 16776960}}
+  }
+}

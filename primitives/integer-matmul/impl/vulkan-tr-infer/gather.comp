@@ -1,0 +1,12 @@
+#version 460
+// GPTQ's g_idx: the columns in the order of the strips. Dispatch (ceil(k / 256), m).
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint k; } p;
+layout(set = 0, binding = 0) readonly buffer Packed { uint column[]; };  // the first section of the strips
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Sorted { float sorted[]; };
+
+void main() {
+    const uint j = gl_GlobalInvocationID.x;
+    if (j < p.k) sorted[gl_WorkGroupID.y * p.k + j] = x[gl_WorkGroupID.y * p.k + column[j]];
+}

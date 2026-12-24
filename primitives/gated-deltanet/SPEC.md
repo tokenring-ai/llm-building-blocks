@@ -76,16 +76,19 @@ Each output is compared with the float64 reference: `y` one token at a time, `st
 time. The bounds are in [`cases.py`](cases.py).
 
 **The error grows with length where nothing is forgotten.** When the keys are nearly equal and the decay
-is almost 1, no rounding error fades, so those of all tokens add up. This is float32, not the blocks:
-computing one token at a time gives the same. Measured over 1,500 such tokens (`kind` ALIGNED in
-`cases.py`, `nk` 1, `nv` 2, the norm on), which is longer than any test case of that kind:
+is almost 1, no rounding error fades, so those of all tokens add up. Measured over 1,500 such tokens
+(`kind` ALIGNED in `cases.py`, `nk` 1, `nv` 2, the norm on); the longest test case of that kind has 600:
 
 | | `y` | `state` |
 |---|---|---|
 | `cpu-avx512`, blocks of 16 | 2.7e-6 | 2.7e-6 |
-| `cpu-avx512`, one token at a time | 2.2e-6 | 2.0e-6 |
-| `cuda-chunked`, chunks of 16 | 1.7e-5 | 1.7e-5 |
-| `cuda-chunked`, one token at a time (plain float32) | 2.0e-5 | 1.8e-5 |
+| `cpu-avx512`, one token at a time | 1.8e-6 | 1.4e-6 |
+| `cuda-chunked`, chunks of 16 | 2.6e-6 | 2.5e-6 |
+| `cuda-chunked`, one token at a time | 1.8e-6 | 1.4e-6 |
 
-These are above the bounds, which hold for the test cases (100 tokens of that kind). With ordinary
+Some of these are above the bounds, which hold for the test cases.
+
+**Mind the exponential.** `exp(g)` for `g` near 0 is where a kernel loses most here. CUDA's `expf` errs to
+one side there: with it the same tokens gave 1.7e-5 to 2.0e-5, in chunks and one at a time. `1 + expm1(g)`,
+or a series about 0, does not. With ordinary
 random inputs the error does not grow: over 1,500 tokens it stays below 1e-6 for both.

@@ -1,0 +1,140 @@
+#version 460
+// The activations as few.comp and tile.comp take them, rounded as each operation defines it (../../SPEC.md).
+//
+// A subgroup takes a block of 32 columns of one token. For few.comp (TILED = false), digits are bytes, four a word, the second ones
+// behind all first ones; for tile.comp every number is a float16. What belongs to a block goes to `blocks`.
+//
+// Vulkan does not define a division to the last bit: `divide` does. Dispatch (ceil(k / 256), m; for tiles m rounded up to
+// a multiple of 16). Needs subgroups of exactly 32.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint OP = 0;
+layout(constant_id = 1) const bool TILED = false;
+layout(constant_id = 2) const uint ACT = 0;  // of mul_a8
+layout(push_constant) uniform Push { uint k, m; float x_scale, x_zero; } p;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };           // [m][k]
+layout(set = 0, binding = 1) readonly buffer Range { vec2 range[]; };    // [m], from range.comp
+layout(set = 0, binding = 2) writeonly buffer Parts { uint parts[]; };   // [2][m][k / 4], or [m / 16][k / 32][PARTS][16 tokens][16]
+layout(set = 0, binding = 3) writeonly buffer Blocks { vec4 blocks[]; };  // [m][k / 32], or [m / 16][k / 32][16 tokens]
+
+const uint MUL = 0, Q8X1 = 1, Q8X1_OFFSET = 2, Q8X2 = 3, Q8X2_OWN = 4, HALF = 5, A8 = 6;
+const uint PARTS = OP == MUL || OP == Q8X2 || OP == Q8X2_OWN ? 2 : 1;  // for tiles
+
+// a / b rounded to the nearest float32, halves to even, for a >= 0 (-0.0 too) and b > 0. Below the normal numbers it is zero, above them
+// the largest of them.
+float divide(float a, float b) {
+    const uint ua = floatBitsToUint(a) & 0x7fffffff, ub = floatBitsToUint(b);
+    if (ua == 0) return 0.0;
+    uint ma = ua & 0x7fffff, mb = ub & 0x7fffff;
+    int ea = int(ua >> 23), eb = int(ub >> 23);
+    if (ea == 0) {
+        const int s = 23 - findMSB(ma);
+        ma <<= s;
+        ea = 1 - s;
+    } else ma |= 0x800000;
+    if (eb == 0) {
+        const int s = 23 - findMSB(mb);
+        mb <<= s;
+        eb = 1 - s;
+    } else mb |= 0x800000;
+    // An estimate of ma 2^bits / mb, off by a few; what is left of ma 2^bits is small, so 32 bits of it are enough.
+    const int bits = ma < mb ? 24 : 23;
+    uint q = uint(float(ma) / float(mb) * float(1 << bits));
+    int rest = int((ma << bits) - q * mb);
+    [[unroll]] for (int i = 0; i < 6; ++i) {
+        const int by = rest < 0 ? -1 : rest >= int(mb) ? 1 : 0;
+        q += by;
+        rest -= by * int(mb);
+    }
+    if (2 * rest > int(mb) || (2 * rest == int(mb) && (q & 1) == 1)) ++q;
+    const int e = ea - eb + 126 - (bits - 23);  // the leading bit of q adds one
+    return e < 0 ? 0.0 : e >= 254 ? 3.4028234e38 : uintBitsToFloat((uint(e) << 23) + q);
+}
+
+float power(int e) { return uintBitsToFloat(uint(e + 127) << 23); }
+int exponent(float v) { return int(floatBitsToUint(v) >> 23 & 255) - 127; }
+// The nearest float16, halves to the even one
+float half_of(float v) {
+    const int unit = max(exponent(v), -14) - 10;
+    precise const float r = roundEven(v * power(-unit)) * power(unit);
+    return r;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.y, j = gl_GlobalInvocationID.x, lane = gl_SubgroupInvocationID, block = j / 32;
+    if (block >= p.k / 32) return;  // whole subgroups
+    const bool there = t < p.m;
+    const float v = there ? x[t * p.k + j] : 0.0;
+    float a = 0.0, b = 0.0;   // the numbers
+    vec4 with = vec4(0.0);  // for tiles: the factors of a and b, the sum of what they stand for, and mul_q8x1_offset's rest
+    if (OP == MUL) {
+        const int e = clamp(14 - exponent(subgroupMax(abs(v))), -126, 126);
+        precise const float scaled = v * power(e), high = half_of(scaled), low = scaled - high;  // exact
+        a = high;
+        b = low * 2048.0;
+        with = vec4(power(-e), power(-e) / 2048.0, subgroupAdd(v), 0.0);
+    } else if (OP == HALF) {
+        const vec2 r = there ? range[t] : vec2(0.0);
+        const float peak = max(-r.x, r.y);
+        const int e = peak > 0.0 ? exponent(peak) - 13 : 0;
+        a = half_of(v * power(-e));
+        with.x = power(e);
+    } else if (OP == A8) {
+        float scale = p.x_scale, zero = p.x_zero;
+        if (ACT < 2) {
+            const vec2 r = there ? range[t] : vec2(0.0);
+            precise const float size = ACT == 0 ? max(-r.x, r.y) : r.y - r.x;
+            scale = divide(size, ACT == 0 ? 127.5 : 255.0);
+            if (scale == 0.0) scale = 1.0;  // a token of zeros
+            precise const float low = -128.0 + divide(-r.x, scale);
+            zero = ACT == 0 ? 0.0 : roundEven(clamp(low, -128.0, 127.0));
+        }
+        const float size = divide(abs(v), scale);
+        precise const float code = (v < 0.0 ? -size : size) + zero;
+        a = roundEven(clamp(code, -128.0, 127.0));
+        with = vec4(scale, zero, 0.0, 0.0);
+        if (TILED) a -= zero;
+    } else {
+        const float peak = subgroupMax(abs(v)), s1 = divide(peak, 127.0), u = peak > 0.0 ? divide(127.0, peak) : 0.0;
+        precise const float t1 = v * u;
+        a = clamp(roundEven(t1), -127.0, 127.0);
+        precise const float rest = fma(-a, s1, v);
+        float s2 = s1 / 256.0;
+        if (OP == Q8X2_OWN) {
+            const float peak2 = subgroupMax(abs(rest));
+            s2 = divide(peak2, 127.0);
+            precise const float t2 = rest * (peak2 > 0.0 ? divide(127.0, peak2) : 0.0);
+            b = clamp(roundEven(t2), -127.0, 127.0);
+        } else {
+            precise const float u2 = 256.0 * u, t2 = rest * u2;
+            b = clamp(roundEven(t2), -128.0, 127.0);
+        }
+        const float sum1 = float(subgroupAdd(int(a))), sum2 = float(subgroupAdd(int(b)));
+        if (!TILED) with = vec4(s1, s2, sum1, sum2);
+        else if (OP == Q8X1) with = vec4(s1, 0.0, s1 * sum1, 0.0);
+        else if (OP == Q8X2_OWN) with = vec4(s1, s2, fma(s1, sum1, s2 * sum2), 0.0);
+        else with = vec4(s1, s2, s1 * (sum1 + sum2 / 256.0), s1 * (sum2 / 256.0));
+    }
+    if (TILED) {
+        const uint at = t / 16 * (p.k / 32) + block, to = at * PARTS * 256 + t % 16 * 16 + lane / 2;
+        const vec2 after = vec2(subgroupShuffleXor(a, 1), subgroupShuffleXor(b, 1));
+        if ((lane & 1) == 0) {
+            parts[to] = packHalf2x16(vec2(a, after.x));
+            if (PARTS == 2) parts[to + 256] = packHalf2x16(vec2(b, after.y));
+        }
+        if (lane == 0) blocks[at * 16 + t % 16] = with;
+    } else {
+        const uint shift = lane % 4 * 8, to = (t * p.k + j) / 4;
+        uint q1 = (uint(int(a)) & 255) << shift, q2 = (uint(int(b)) & 255) << shift;
+        q1 |= subgroupShuffleXor(q1, 1), q2 |= subgroupShuffleXor(q2, 1);
+        q1 |= subgroupShuffleXor(q1, 2), q2 |= subgroupShuffleXor(q2, 2);
+        if (lane % 4 == 0) {
+            parts[to] = q1;
+            if (OP == Q8X2 || OP == Q8X2_OWN) parts[p.m * p.k / 4 + to] = q2;
+        }
+        if (lane == 0) blocks[t * (p.k / 32) + block] = with;
+    }
+}

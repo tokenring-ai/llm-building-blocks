@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MIT
-"""Test cases, benchmark cases and accuracy bounds of the matrix product with NVFP4 or FP8 weights."""
+"""Test cases, benchmark cases and accuracy bounds of the matrix product with NVFP4, FP8, MXFP4 or MXFP8 weights."""
 import numpy as np
 
-NVFP4, FP8_TENSOR, FP8_ROW, FP8_BLOCK = 0, 1, 2, 3
+NVFP4, FP8_TENSOR, FP8_ROW, FP8_BLOCK, MXFP4, MXFP8 = 0, 1, 2, 3, 4, 5
 FORMATS = (NVFP4, FP8_TENSOR, FP8_ROW, FP8_BLOCK)
 # Relative L2 error of the worst token. Weights decoded without error and multiplied by a float32 BLAS
 # measure up to 2.4e-6 on such cases, for one huge column costs digits in a long sum. Implementations
-# that start a new sum every 128 or 256 columns measure 7e-7 or less, so the bound asks for that.
-BOUNDS = {"mul": {"y": 1.5e-6}, "mul_quant": {"y": 1.5e-6}}
+# that start a new sum every 128 or 256 columns measure 7e-7 or less, so the bound asks for that. The products
+# with rounded activations are exact once those are rounded, and have the same bound: they measure up to 1.1e-6.
+BOUNDS = {"mul": {"y": 1.5e-6}, "mul_quant": {"y": 1.5e-6}, "mul_mxfp8": {"y": 1.5e-6}, "mul_q8x1": {"y": 1.5e-6}, "mul_q8x2_own": {"y": 1.5e-6}}
 BENCH_PARAMS = ("m", "format", "n", "k")  # what tells the benchmark's rows apart
 
 
@@ -35,10 +36,76 @@ def finish(t):
     return {name: v.reshape(-1) if v.dtype == np.uint8 else v.reshape(-1).astype(np.float32) for name, v in t.items()}
 
 
+def mx_tensors(op, p, rng):
+    """`tensors` for MXFP4 and MXFP8."""
+    m, n, k, format, spread = p["m"], p["n"], p["k"], p["format"], p["spread"]
+    few, largest = n < 16, 6 if format == MXFP4 else 448
+    # rows of a quantizer: the least power of two that leaves the group's largest weight in range
+    w = rng.normal(0, 1, (n, k // 32, 32)) * np.exp(rng.normal(0, 0.3, (n, k // 32, 1)))
+    e = np.ceil(np.log2(abs(w).max(axis=2) / largest)).astype(int)
+    v = w * 2.0 ** -e[:, :, None]
+    if format == MXFP4:
+        grid = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+        codes = np.searchsorted((grid[1:] + grid[:-1]) / 2, abs(v)).astype(np.uint8) | (v < 0).astype(np.uint8) << 3
+    else:
+        codes = fp8_codes(np.clip(v, -447, 447))
+    # and rows with every code there is, and scales next to each other or far apart: a kernel that shifts integers in place of
+    # scaling meets its limit. 16 rows are all of one kind, or mixed.
+    kind = rng.integers(0, 4, -(-n // 16)).repeat(16)[:n]
+    wild, near, blocks = (kind == 1) | (kind == 2) | (kind == 3) & rng.integers(0, 2, n).astype(bool), kind == 2, (n, k // 32)
+    if p["real"]:
+        wild[:] = False
+    any_code = rng.integers(0, 16, codes.shape, np.uint8) if format == MXFP4 else rng.integers(0, 127, codes.shape, np.uint8) | rng.integers(0, 2, codes.shape, np.uint8) << 7
+    codes[wild] = any_code[wild]
+    reach = 8 if spread > 2 else 2
+    apart = np.where(near[:, None], rng.integers(0, 4, blocks), rng.integers(-reach, reach + 1, blocks))
+    e[wild] = (apart + (0 if format == MXFP4 else -6))[wild]
+    scale = (e + (rng.integers(105, 140) if p["gain"] == 1 else 120)).astype(np.uint8)
+    which = rng.integers(0, 64, blocks)
+    for i, code in enumerate((0, 1)):  # 2**-127, a subnormal number in float32, and the least normal one
+        scale[(which == i) & (wild & ~near)[:, None] & (np.arange(k // 32) > 0)] = code  # but not in a whole row: its result would be subnormal
+    codes = codes.reshape(n, k)
+    if few:  # see `tensors`
+        codes &= 7 if format == MXFP4 else 127
+    if p["nan"]:
+        scale[n // 3, -1] = 255
+        codes[n // 3, -32:] = 0  # the scale alone makes the row NaN
+        if format == MXFP8:
+            codes[n // 2, k - 1], codes[n - 1, k // 2] = 127, 255
+    t = {"W": codes if format == MXFP8 else codes[:, ::2] | codes[:, 1::2] << 4, "scale": scale}
+
+    if p["ties"]:  # every quotient is exact, and most lie halfway between two codes
+        group = 32 if op == "mul_mxfp8" else 256
+        unit = 2.0 ** rng.integers(-3, 4, (m, -(-k // group))).repeat(group, axis=1)[:, :k]
+        if op == "mul_mxfp8":
+            top, x = 448, np.minimum((rng.integers(0, 16, (m, k)) * 2 + 17) * 2.0 ** (rng.integers(-2, 14, (m, k)) - 10), 448)
+        else:
+            top, x = 127, rng.integers(0, 127, (m, k)) + 0.5
+        x *= rng.choice([-1, 1], (m, k))
+        x[:, ::group] = top
+        t["x"] = x * unit
+        return finish(t)
+
+    x = rng.normal(0.1, 1, (m, k)) * np.exp(rng.normal(0, spread, (m, 1)))
+    x *= np.exp(rng.normal(0, spread, (m, k // 32))).repeat(32, axis=1)
+    if few:
+        x = abs(x)
+    if spread and k >= 64:
+        x[:, k // 3] *= p["peak"]
+    x *= p["gain"]
+    if m > 2:
+        x[m // 2] = 0
+        x[m - 1, : k // 64 * 32] = 0
+    t["x"] = x
+    return finish(t)
+
+
 def tensors(op, p, rng):
     """Weights as a quantizer makes them (the largest of each scale's range is 448 or 6) in half of the
     rows and every code there is in the others; activations with what makes real ones hard: tokens and
     groups of very different sizes, an offset, one huge column, and a token that is all zero."""
+    if p["format"] >= MXFP4:
+        return mx_tensors(op, p, rng)
     m, n, k, format, spread = p["m"], p["n"], p["k"], p["format"], p["spread"]
     few = n < 16  # so few outputs can cancel to nearly nothing, where no float32 sum is accurate
     wild = rng.integers(0, 2, n).astype(bool)
@@ -139,9 +206,38 @@ TESTS = (
     + [case(op, f, n, k, m) for op in OPS for f in FORMATS for n, k, m in ((1024, 4096, 1), (512, 12288, 2), (512, 7168, 16), (512, 4096, 256))]
     + [case("mul", f, 4096, 4096, 1) for f in (NVFP4, FP8_BLOCK)]
 )
+
+
+def mx(op, format, n, k, m, *args, real=0, **kwargs):
+    """`real`: only weights as a quantizer makes them, for the benchmark."""
+    op, p = case(op, format, n, k, m, *args, **kwargs)
+    return op, {**p, "real": real}
+
+
+MX = [("mul", MXFP4), ("mul", MXFP8), ("mul_mxfp8", MXFP4), ("mul_mxfp8", MXFP8), ("mul_q8x1", MXFP4), ("mul_q8x2_own", MXFP4)]
+TESTS += (
+    [mx(*o, *s) for o in MX for s in zip((1, 3, 17, 33, 65, 130), (32, 96, 128, 1088, 320, 4000), (1, 2, 3, 5, 40, 9))]
+    + [mx(*o, 100, 1280, m) for o in MX for m in (1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 24, 25, 31, 33, 63, 64, 65, 127, 128, 129, 130, 257)]
+    # every number of 32-column groups in the last step of 128 or 256 columns
+    + [mx(*o, 129, 32 * g, m) for o in MX for g in range(1, 18) for m in (1, 12, 33, 70)]
+    + [mx(*o, 200, 2048, m, s) for o in MX for m in (1, 18, 70) for s in (0.0, 3.0)]
+    + [mx(*o, 200, k, m, 0.5, 1e5) for o in MX for k in (256, 4096) for m in (1, 20, 70)]
+    + [mx(*o, 100, 1280, m, gain=g) for o in MX for m in (1, 20, 70) for g in (1e-25, 1e25)]
+    # around the least scale of mul_mxfp8, below which a group is zero
+    + [mx("mul_mxfp8", f, 100, 1280, m, gain=1e-35) for f in (MXFP4, MXFP8) for m in (1, 20, 70)]
+    + [mx(*o, 100, 1280, m, ties=1) for o in MX[2:] for m in (1, 20, 70)]
+    + [mx(*o, 100, 1280, m, nan=1) for o in MX for m in (1, 3, 20, 70)]
+    + [mx(*o, n, 224, m) for o in MX for n in (7, 9, 15, 17, 23, 31, 33, 57, 63, 90) for m in (6, 19, 70)]
+    # sizes of real models: gpt-oss' 2880 columns are not whole tiles of 128
+    + [mx(*o, n, k, m) for o in MX for n, k, m in ((1024, 4096, 1), (2880, 2880, 1), (512, 12288, 2), (512, 2880, 16), (512, 4096, 256), (300, 2880, 300))]
+    # So many outputs that a GPU has nothing to gain from splitting the columns: tensor cores that add all of them up in one sum
+    # reach 4.5e-6 with MXFP8, for they round toward zero. A plain float32 sum stays below 6e-7.
+    + [mx("mul_mxfp8", f, 1024, 8192, 1536, 0.5, real=1) for f in (MXFP4, MXFP8)]
+)
 BENCH = (  # FP8 per tensor or per row takes about as long as by blocks; mul_quant per row reads x twice
     [case(op, f, 4096, 4096, m) for op in OPS for f in (NVFP4, FP8_BLOCK) for m in (1, 16, 256)]
     + [case("mul_quant", FP8_ROW, 4096, 4096, 16)]
     + [case("mul", NVFP4, 4096, 12288, m) for m in (1, 256)]
     + [case("mul", NVFP4, 2048, 7168, m) for m in (1, 16)]
 )
+BENCH += [mx(*o, 4096, 4096, m, real=1) for o in MX[:4] for m in (1, 16, 256)] + [mx(*o, 4096, 4096, m, real=1) for o in MX[4:] for m in (16, 256)]

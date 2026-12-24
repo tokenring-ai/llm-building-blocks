@@ -1,0 +1,14 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "MXFP4 and MXFP8 from strips of 16 rows: float32 for a few tokens, bfloat16 tensor cores for batches; mul_mxfp8 on Blackwell's block-scaled products",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 12.0 or later (Blackwell); compiled for sm_120a",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-model/src/cuda/projection_fp.cu at 2de789478 (MIT): fp_gemv_strip (a few tokens), fp_mxfp8_quantize, fp_mma_mxf8f6f4_cs, fp_mma_mxf8f6f4_cs_ws, fp_mma_mxf8f6f4_mx and fp_mma_mxf8f6f4_mx_ws (mul_mxfp8) and sum_splits. Changed: in mul_mxfp8 the tensor cores add up 256 columns at a time, not all of them, which cost the original digits; its tiles are used from 2 or 3 tokens on; k need only be a multiple of 32. New here: the exact product of batches, whose tile is the one of integer-matmul/cuda-tr-infer, and mul_mxfp8 for fewer tokens. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"format": {"values": [4, 5]}, "k": {"multiple_of": 32}, "m": {"max": 65528}},
+    "mul_mxfp8": {"format": {"values": [4, 5]}, "k": {"multiple_of": 32}, "m": {"max": 65528}}
+  }
+}

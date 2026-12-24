@@ -1,0 +1,38 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "From packed rows: a row a simdgroup in float32 for a few tokens; for more the M5's tensor operations, on integers in float16 with each activation as three bfloat16, on rounded float16, or on bytes",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "From tr-infer at 2de789478 (MIT), crates/tr-model/src/metal: ig_rows, mul for up to 8 tokens, is gemv_ig of legacy.metal with the decoder ig_dec of formats.metal. Changed: it reads rows that a packer has brought into one layout for all formats, with the columns sorted where there is an order, 32 codes at a time, and the format is fixed when the pipeline is made. Written for this repository: the packer; ig_tile, mul for more than 8 tokens; ig_tile_f16, mul_f16; and ig_bytes for mul_a8, which the original has not. The original has two ways for mul with more than 8 tokens: gemm_mpp_ig of tensor_ops.metal, which rounds weights and activations to float16 and is 2e-4 to 4e-4 off, and gemm_ig of legacy.metal, float32 with simdgroup matrices, which meets the bound but takes 2 to 3 times as long as ig_tile: 4096 x 4096 on an M5 Ultra, microseconds and relative error, gemm_ig against ig_tile: AWQ, 9, 16 and 31 tokens, 177, 177 and 179 (1e-6) against 62, 64 and 68 (2e-7); MLX 8 bits, 16 and 31 tokens, 174 and 183 (1e-6) against 83 and 88 (2e-7). For mul_f16 a port of gemm_mpp_ig was made that meets the bound, with the scale a token that SPEC.md defines and a new sum every 256 columns; ig_tile_f16 takes less time: compressed-tensors 4 bits, 16, 31, 64 and 256 tokens, 37, 41, 56 and 231 (2e-7) against 33, 36, 46 and 129 (1e-7 to 2e-7). Left out: mul_q8x1, mul_q8x1_offset, mul_q8x2 and mul_q8x2_own, which the original has not either. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {
+      "k": {
+        "multiple_of": 32
+      }
+    },
+    "mul_f16": {
+      "k": {
+        "multiple_of": 32
+      }
+    },
+    "mul_a8": {
+      "k": {
+        "multiple_of": 32,
+        "max": 65536
+      },
+      "format": {
+        "values": [
+          3
+        ]
+      },
+      "zeros": {
+        "values": [
+          0
+        ]
+      }
+    }
+  }
+}

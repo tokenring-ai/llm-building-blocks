@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""NVFP4 and FP8 matrix times activations, in float64: the definition of a correct result."""
+"""NVFP4, FP8, MXFP4 and MXFP8 matrix times activations, in float64: the definition of a correct result."""
 import numpy as np
 
-NVFP4, FP8_TENSOR, FP8_ROW, FP8_BLOCK = 0, 1, 2, 3  # `format`
+NVFP4, FP8_TENSOR, FP8_ROW, FP8_BLOCK, MXFP4, MXFP8 = 0, 1, 2, 3, 4, 5  # `format`
 
 
 def e4m3(code):
@@ -18,12 +18,22 @@ def e2m1(code):
     return np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])[code]
 
 
+def e8m0(code):
+    """MX scale bytes -> powers of two from 2**-127 to 2**127; 255 is NaN."""
+    code = code.astype(np.int64)
+    return np.where(code == 255, np.nan, 2.0 ** (code - 127))
+
+
 def decode(p, t):
     """The weights [n][k]. Nothing is rounded."""
     n, k, format = p["n"], p["k"], p["format"]
-    if format == NVFP4:
+    if format in (NVFP4, MXFP4):
         b = t["W"].reshape(n, k // 2)
         q = e2m1(np.stack([b & 15, b >> 4], axis=2).reshape(n, k))  # the low nibble is the first column
+    if format in (MXFP4, MXFP8):
+        q = q if format == MXFP4 else e4m3(t["W"]).reshape(n, k)
+        return q * e8m0(t["scale"]).reshape(n, k // 32).repeat(32, axis=1)
+    if format == NVFP4:
         return q * e4m3(t["scale"]).reshape(n, k // 16).repeat(16, axis=1) / t["global_scale"][0]
     q = e4m3(t["W"]).reshape(n, k)
     if format == FP8_TENSOR:
@@ -80,4 +90,42 @@ def mul_quant(p, t):
     return mul(p, {**t, "x": x})
 
 
-OPS = {"mul": mul, "mul_quant": mul_quant}
+def mul_mxfp8(p, t):
+    """The activations rounded to MXFP8, by 32 columns. Exact arithmetic, but for the rounding to E4M3."""
+    x = t["x"].reshape(-1, 32).astype(np.float64)
+    peak = abs(x).max(axis=1, keepdims=True)
+    f, e = np.frexp(peak / 448)  # peak / 448 = f * 2**e, f at least 0.5
+    e = np.where(f == 0.5, e - 1, e)  # the smallest e with peak <= 448 * 2**e
+    p8 = np.where((peak > 0) & (e >= -126), nearest(np.ldexp(x, -e), 3, -6, 448), 0)
+    return mul(p, {**t, "x": np.ldexp(p8, e)})
+
+
+def digits(p, t):
+    """The activations as two 8-bit digits, by 256 columns (the last block may be smaller): x is nearly s1 * q1 + s2 * p2.
+    Float32 arithmetic with a rounding after each operation and one for `rest`, which is a fused multiply-add."""
+    f = np.float32
+    x = t["x"].reshape(p["m"], p["k"]).astype(f)
+    first, second = np.zeros(x.shape), np.zeros(x.shape)
+
+    def digit(v):
+        peak = abs(v).max(axis=1, keepdims=True)
+        inverse = np.where(peak > 0, f(127) / np.where(peak > 0, peak, f(1)), f(0))
+        return (peak / f(127)).astype(np.float64), np.clip(np.rint(v * inverse), -127, 127).astype(np.float64)  # halves to even
+
+    for j in range(0, p["k"], 256):
+        v = x[:, j : j + 256]
+        s1, q1 = digit(v)
+        s2, p2 = digit((v - q1 * s1).astype(f))
+        first[:, j : j + 256], second[:, j : j + 256] = s1 * q1, s2 * p2
+    return first, second
+
+
+def mul_q8x1(p, t):
+    return mul(p, {**t, "x": digits(p, t)[0]})
+
+
+def mul_q8x2_own(p, t):
+    return mul(p, {**t, "x": sum(digits(p, t))})
+
+
+OPS = {"mul": mul, "mul_quant": mul_quant, "mul_mxfp8": mul_mxfp8, "mul_q8x1": mul_q8x1, "mul_q8x2_own": mul_q8x2_own}

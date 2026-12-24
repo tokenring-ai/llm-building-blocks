@@ -1,0 +1,53 @@
+#version 460
+// The activations as tile.comp takes them: float16 numbers times a power of two, which over 128 columns of a token brings the
+// largest to 2^14 or more.
+//
+//   -DPARTS=2  for `mul`: x = (a + b / 2048) * scale, 22 bits or more
+//   -DPARTS=1  for `mul_bf16`: the nearest bfloat16, whose 8 bits a float16 holds
+//
+// A segment with a NaN or an infinity has NaN for its scale. A workgroup takes 256 columns of one token. Dispatch
+// (ceil(k / 256), m rounded up to a multiple of 16). Needs subgroups of exactly 32.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint k, m; } p;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };            // [m][k]
+layout(set = 0, binding = 1) writeonly buffer Parts { uint parts[]; };    // [m / 16][k / 128][4][PARTS][16 tokens][32 columns]
+layout(set = 0, binding = 2) writeonly buffer Scales { float scales[]; };  // [m / 16][k / 128][16 tokens]
+shared uint tops[8];
+
+void main() {
+    const uint t = gl_WorkGroupID.y, j = gl_GlobalInvocationID.x, lane = gl_SubgroupInvocationID, c = j % 128;
+    uint u = j < p.k && t < p.m ? floatBitsToUint(x[t * p.k + j]) : 0;
+#if PARTS == 1
+    if ((u & 0x7fffffffu) < 0x7f800000u) u = (u + 0x7fffu + (u >> 16 & 1)) & 0xffff0000u;  // halves to even; may become infinite
+#endif
+    uint top = subgroupMax(u & 0x7fffffffu);
+    if (lane == 0) tops[gl_SubgroupID] = top;
+    barrier();
+    const uint s = gl_SubgroupID / 4 * 4;
+    top = max(max(tops[s], tops[s + 1]), max(tops[s + 2], tops[s + 3])) >> 23;
+    const bool bad = top == 255;
+    const int e = clamp(14 - (int(top) - 127), -126, 126);
+    float part[PARTS];
+    precise const float a = bad ? 0.0 : uintBitsToFloat(u) * uintBitsToFloat(uint(e + 127) << 23);
+#if PARTS == 1
+    part[0] = a;
+#else
+    // The nearest number of 11 bits, no finer than 2^-24. The difference is exact.
+    const int unit = max(int(floatBitsToUint(a) >> 23 & 255) - 127, -14) - 10;
+    precise const float high = roundEven(a * uintBitsToFloat(uint(127 - unit) << 23)) * uintBitsToFloat(uint(127 + unit) << 23), low = a - high;
+    part[0] = high;
+    part[1] = low * 2048.0;
+#endif
+    const uint segments = (p.k + 127) / 128;
+    if (j / 128 >= segments) return;  // whole subgroups
+    const uint at = t / 16 * segments + j / 128;
+    [[unroll]] for (uint d = 0; d < PARTS; ++d) {
+        const float other = subgroupShuffleXor(part[d], 1);
+        if ((lane & 1) == 0) parts[((at * 4 + c / 32) * PARTS + d) * 256 + t % 16 * 16 + lane / 2] = packHalf2x16(vec2(part[d], other));
+    }
+    if (c == 0) scales[at * 16 + t % 16] = bad ? uintBitsToFloat(0x7fc00000u) : uintBitsToFloat(uint(127 - e) << 23);
+}

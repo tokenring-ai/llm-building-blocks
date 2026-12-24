@@ -1,0 +1,27 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "16 tokens at a time on the tensor cores with float16 pairs for up to 4 updates a token, token by token in float32 below 5 tokens or above 4 updates",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from 9.0",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 2de789478 (MIT), crates/tr-model/src/cuda/ml5_block.cuh: gdp_delta_128x64 (token by token) and gdp_chunk_128x64 (chunks of 16 tokens). The chunked one descends from tr-infer's Gated DeltaNet kernel, which follows the design of llama.cpp's ggml/src/ggml-cuda/gated-delta-net-mma.cu (MIT, the ggml authors), so their notice is kept. Changed for this repository. Token by token: a thread holds one column of 16 keys in place of 8 columns of one key, and each update reads for the next one in the same pass. Chunked: operands are pairs of float16 numbers near 1 instead of bfloat16 pairs; decays are multiplied up, as distances from 1, instead of taken from running sums; a half warp solves for one column in the registers; the next chunk is read ahead. Both: exp(g) rounded once; separate q, k, v, g and beta, with the gates' activations left to the caller; the norm optional; any number of value columns that is a multiple of 16. Batches of several sequences are not included. Its results were checked against the published code of flash-linear-attention (MIT) and of the model for vLLM (Apache-2.0); none of either is copied. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "delta": {
+      "dk": {
+        "values": [
+          128
+        ]
+      },
+      "dv": {
+        "multiple_of": 16
+      },
+      "nh": {
+        "max": 16
+      }
+    }
+  }
+}
