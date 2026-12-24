@@ -1,0 +1,15 @@
+{
+  "name": "metal-simdgroup",
+  "summary": "A plane is balanced in the registers of 1024 threads, only its scales in threadgroup memory; attention rotates the query, sums straight from the codes of a tile at a time, and splits long caches among threadgroups",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf", "the KVarN authors (Huawei Technologies Switzerland AG)"],
+  "license": "Apache-2.0",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository after its cuda-tr-infer, which derives from tr-infer (its CUDA kernels) and KVarN (https://github.com/huawei-csl/KVarN at 7586257f, Apache-2.0); tr-infer has no Metal kernel for this format. From there: the order of the steps of encode, and attention on rotated queries straight from whole words of codes. New: each simdgroup holds 4 tokens and dim / 32 channels of a plane, so that no sum along a line leaves it; the scales are updated by products, without logarithms; exponentials keep their powers of two apart.",
+  "ops": {
+    "encode": {"dim": {"values": [32, 64, 128, 256, 512]}},
+    "decode": {"dim": {"values": [32, 64, 128, 256, 512]}},
+    "attend": {"dim": {"values": [32, 64, 128, 256, 512]}}
+  }
+}

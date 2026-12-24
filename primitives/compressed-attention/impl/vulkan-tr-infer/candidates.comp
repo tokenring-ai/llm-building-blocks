@@ -1,0 +1,186 @@
+#version 460
+// `candidates` of compressed attention (../../SPEC.md). A radix select over groups of compressed rows. Vulkan 1.1.
+//
+// GROUPS finds the best score of every group as an integer of the same order, 0 for a group without any. Three times, from the
+// top digit down, HISTOGRAM counts the digits of the groups that agree with what is known of the last chosen one, and
+// DIGIT finds its next digit. COUNT counts the groups that are equal to it, and WRITE takes all better ones and of the equal ones
+// the first.
+//
+// A token's groups are shared out in parts of PART, so that one token with a long history is parallel too.
+// Dispatches, each after the one before has finished, with parts = ceil(ceil(n / size) / 8192):
+//   GROUPS (parts, m, 1);  shift = 21, 10, 0:  HISTOGRAM (parts, m, 1), DIGIT (m, 1, 1);  COUNT (parts, m, 1), WRITE (parts, m, 1)
+// `histogram` must be zero before the first call; it is again after each.
+#extension GL_EXT_control_flow_attributes : require
+#ifdef WRITE
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#endif
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push {
+    uint n, top, size;
+    uint shift;  // of the digit
+} p;
+struct Found {
+    uint key;   // the last chosen group's as far as it is known; 0 with want = 0: every group that has a score is chosen
+    uint want;  // how many of the groups that agree with it are chosen
+};
+layout(set = 0, binding = 0) readonly buffer Scores { uint scores[]; };    // [m][n], float32 bits
+layout(set = 0, binding = 1) readonly buffer Visible { int visible[]; };   // [m]
+layout(set = 0, binding = 3) buffer Histogram { uint histogram[]; };       // [m][BINS]
+layout(set = 0, binding = 4) buffer State { Found found[]; };              // [m]
+layout(set = 0, binding = 5) buffer Keys { uint keys[]; };                 // [m][groups]
+layout(set = 0, binding = 6) buffer Counts { uint counts[]; };             // [m][parts]
+
+const uint PART = 8192, EACH = PART / 256, BINS = 2048;
+uint groups() { return (p.n + p.size - 1) / p.size; }
+
+#ifdef GROUPS
+// Integers, because a float comparison may take subnormal numbers for zero.
+uint order(uint u) {
+    if (u == 0x80000000u) u = 0;  // -0 equals 0
+    const bool never = (u & 0x7fffffffu) > 0x7f800000u || u == 0xff800000u;  // NaN, -infinity
+    return never ? 0u : (u & 0x80000000u) != 0 ? ~u : u | 0x80000000u;
+}
+void main() {
+    const uint t = gl_WorkGroupID.y, seen = uint(visible[t]), all = groups();
+    for (uint i = 0; i < EACH; ++i) {
+        const uint b = gl_WorkGroupID.x * PART + 256 * i + gl_LocalInvocationIndex, first = b * p.size;
+        if (b >= all) break;
+        uint best = 0;
+        for (uint r = 0; r < p.size; r += 8) {
+            uint v[8];
+            [[unroll]] for (uint j = 0; j < 8; ++j) v[j] = scores[t * p.n + min(first + r + j, p.n - 1)];
+            [[unroll]] for (uint j = 0; j < 8; ++j)
+                if (r + j < p.size && first + r + j < seen) best = max(best, order(v[j]));
+        }
+        if (first < seen && first + p.size >= seen) best = 0xff800000u;  // the newest group: +infinity
+        keys[t * all + b] = best;
+    }
+}
+#endif
+
+#ifdef HISTOGRAM
+shared uint bins[BINS];
+void main() {
+    const uint t = gl_WorkGroupID.y, id = gl_LocalInvocationIndex, first = gl_WorkGroupID.x * PART, all = groups();
+    [[unroll]] for (uint i = 0; i < BINS / 256; ++i) bins[256 * i + id] = 0;
+    barrier();
+    const Found f = found[t];
+    const bool top = p.shift == 21;
+    if (top || f.want != 0) {
+        const uint above = p.shift == 10 ? 21 : 10;  // the bits from here up are known
+        for (uint i = 0; i < EACH; i += 8) {
+            uint v[8];
+            [[unroll]] for (uint j = 0; j < 8; ++j) v[j] = keys[t * all + min(first + (i + j) * 256 + id, all - 1)];
+            [[unroll]] for (uint j = 0; j < 8; ++j)
+                if (first + (i + j) * 256 + id < all && v[j] != 0 && (top || v[j] >> above == f.key >> above))
+                    atomicAdd(bins[v[j] >> p.shift & (p.shift == 0 ? 1023 : 2047)], 1);
+        }
+    }
+    barrier();
+    [[unroll]] for (uint i = 0; i < BINS / 256; ++i) {
+        const uint c = bins[256 * i + id];
+        if (c != 0) atomicAdd(histogram[t * BINS + 256 * i + id], c);
+    }
+}
+#endif
+
+#if defined(DIGIT) || defined(WRITE)
+shared uint ones[256], sixteens[16];
+// Sum of the v of all invocations before this one; `total` of all.
+uint before(uint v, out uint total) {
+    const uint id = gl_LocalInvocationIndex;
+    ones[id] = v;
+    barrier();
+    if (id < 16) {
+        uint s = 0;
+        [[unroll]] for (uint i = 0; i < 16; ++i) s += ones[16 * id + i];
+        sixteens[id] = s;
+    }
+    barrier();
+    uint s = 0;
+    total = 0;
+    [[unroll]] for (uint i = 0; i < 16; ++i) {
+        total += sixteens[i];
+        s += (i < id >> 4 ? sixteens[i] : 0) + (i < (id & 15) ? ones[(id & ~15u) + i] : 0);
+    }
+    return s;
+}
+#endif
+
+#ifdef DIGIT
+void main() {
+    const uint t = gl_WorkGroupID.x, id = gl_LocalInvocationIndex;
+    // an invocation takes 8 bins, the highest first
+    uint c[8], mine = 0;
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        const uint at = t * BINS + BINS - 1 - (8 * id + i);
+        c[i] = histogram[at];
+        histogram[at] = 0;
+        mine += c[i];
+    }
+    const bool top = p.shift == 21;
+    const uint want = top ? p.top : found[t].want, known = top ? 0 : found[t].key;
+    uint total, upto = before(mine, total);  // its barriers are between the reads of `found` and the writes
+    if (want == 0) return;
+    if (total < want) {  // fewer groups than may be chosen; only the top digit can find that
+        if (id == 0) found[t] = Found(0, 0);
+        return;
+    }
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        if (upto < want && want <= upto + c[i]) found[t] = Found(known | (BINS - 1 - (8 * id + i)) << p.shift, want - upto);
+        upto += c[i];
+    }
+}
+#endif
+
+#ifdef COUNT
+shared uint sum;
+void main() {
+    const uint t = gl_WorkGroupID.y, part = gl_WorkGroupID.x, id = gl_LocalInvocationIndex, all = groups(), key = found[t].key;
+    if (id == 0) sum = 0;
+    barrier();
+    uint mine = 0;
+    for (uint i = 0; i < EACH; i += 8) {
+        uint v[8];
+        [[unroll]] for (uint j = 0; j < 8; ++j) v[j] = keys[t * all + min(part * PART + (i + j) * 256 + id, all - 1)];
+        [[unroll]] for (uint j = 0; j < 8; ++j) mine += part * PART + (i + j) * 256 + id < all && v[j] == key ? 1 : 0;
+    }
+    atomicAdd(sum, mine);
+    barrier();
+    if (id == 0) counts[t * gl_NumWorkGroups.x + part] = sum;
+}
+#endif
+
+#ifdef WRITE
+layout(set = 0, binding = 2) writeonly buffer Mask { uint8_t mask[]; };     // [m][n]
+layout(set = 0, binding = 2) writeonly buffer MaskWords { uint words[]; };  // the same bytes
+void main() {
+    const uint t = gl_WorkGroupID.y, part = gl_WorkGroupID.x, id = gl_LocalInvocationIndex, all = groups(), seen = uint(visible[t]);
+    const Found f = found[t];
+    uint v[EACH], ties = 0;  // an invocation takes neighbouring groups
+    const uint first = part * PART + id * EACH;
+    [[unroll]] for (uint i = 0; i < EACH; ++i) v[i] = keys[t * all + min(first + i, all - 1)];
+    [[unroll]] for (uint i = 0; i < EACH; ++i) {
+        if (first + i >= all) v[i] = 0;
+        ties += v[i] == f.key && v[i] != 0 ? 1 : 0;
+    }
+    uint total, rank = before(ties, total);
+    for (uint i = 0; i < part; ++i) rank += counts[t * gl_NumWorkGroups.x + i];
+    const bool whole = (t * p.n) % 4 == 0 && p.size % 4 == 0;  // a group's bytes are words
+    for (uint i = 0; i < EACH; ++i) {
+        const uint lo = (first + i) * p.size, hi = min(lo + p.size, p.n);
+        bool chosen = v[i] > f.key;
+        if (v[i] != 0 && v[i] == f.key) chosen = rank++ < f.want;
+        const uint ones_to = chosen ? min(hi, seen) : lo;
+        if (whole && hi == lo + p.size) {
+            for (uint r = lo; r < hi; r += 4) {
+                const uint here = ones_to > r ? min(ones_to - r, 4) : 0;
+                words[(t * p.n + r) / 4] = here == 4 ? 0x01010101u : 0x01010101u & (1u << 8 * here) - 1;
+            }
+        } else {
+            for (uint r = lo; r < hi; ++r) mask[t * p.n + r] = uint8_t(r < ones_to ? 1 : 0);
+        }
+    }
+}
+#endif

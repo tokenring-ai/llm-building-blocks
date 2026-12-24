@@ -1,0 +1,14 @@
+KVarN cache kernels (kvarn_k4v2_g128)
+
+Copyright 2026 Huawei Technologies Switzerland AG
+Copyright contributors to the vLLM project
+Copyright 2026 Mark Dierolf
+
+Derived from KVarN, https://github.com/huawei-csl/KVarN at 7586257f1c632e63187bfacbbe21ccb51540f7b3, licensed
+under the Apache License, Version 2.0 (LICENSE): the record layout (vllm/model_executor/layers/quantization/
+kvarn/config.py), the variance normalisation (kvarn/sinkhorn.py there) and the quantization and packing of a
+tile (vllm/v1/attention/ops/kvarn_store.py). KVarN has no NOTICE file at that commit; those files carry the
+copyright line of the vLLM contributors, of whose project KVarN is a fork.
+
+Modified by Mark Dierolf, 2026: rewritten for tr-infer, and changed again for this repository. Each source
+file says so at its top. Parts that do not come from KVarN are also available under LICENSE-MIT.

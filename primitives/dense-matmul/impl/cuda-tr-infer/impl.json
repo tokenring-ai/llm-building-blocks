@@ -1,0 +1,14 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "Bfloat16 weights on the tensor cores, with each activation as one bfloat16 or as three; few tokens, small products and the other types in float32",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; the fast tensor-core kernels need 12.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at af2e2fc55 (MIT), files of crates/tr-model/src/cuda: bf16_ptx_tma.cuh (the tiles brought by the copy engine, split and streamed), bf16_rows_gemv.cuh (up to 8 tokens with rounded activations), projection_f32.cu (few, some and many tokens in float32) and nvfp4_resident_block.cuh (the rounding). New here: the tensor cores start a new sum every 64 columns, where the original keeps one for all and drifts to several millionths; for that, the kernel for very many tiles works on 128 x 128 instead of 128 x 256, as its registers have no room for a second set of sums; mul with bfloat16 weights as three bfloat16 an activation through the same tiles, where the original multiplies in float32; tiles from fewer tokens on, by the size of the product, and equal shares of the columns for few rows; fewer loads in flight; a tensor-core kernel without the copy engine for rows that are no multiple of 8; fewer than 16 rows always in float32. Left out: the TF32 kernels, which nothing calls, the replacing of activations that are not finite by zeros, the tiled kernel for compute capability 8.0, bfloat16 outputs, and what serves gates and groups of matrices. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [0, 1, 30]}},
+    "mul_bf16": {"type": {"values": [30]}}
+  }
+}

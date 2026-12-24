@@ -1,0 +1,463 @@
+{
+ "implementation": "metal-tensor-ops",
+ "source_sha256": "c6a75c7280e11e9c7185ef39ec8cd1ab8f7cae40a77e03685928be4c8819aa34",
+ "date": "2026-12-24",
+ "hardware": {
+  "gpu": "Apple M5 Ultra",
+  "driver": "macOS Version 27.0.1 (Build 26A434)"
+ },
+ "largest_error": {
+  "mul": {
+   "y": 5.480979656001002e-07
+  },
+  "mul_f16": {
+   "y": 2.89473580185832e-07
+  },
+  "decode": {
+   "r": 0.0
+  },
+  "rows_first": {
+   "tiles": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "mul",
+   "params": {
+    "m": 1,
+    "bits": 2,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 23.301,
+   "min_us": 23.278,
+   "max_us": 23.338
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 16,
+    "bits": 2,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 512,
+   "median_us": 42.197,
+   "min_us": 42.139,
+   "max_us": 42.239
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 256,
+    "bits": 2,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 64,
+   "median_us": 325.055,
+   "min_us": 324.514,
+   "max_us": 325.337
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 1,
+    "bits": 3,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 23.69,
+   "min_us": 23.669,
+   "max_us": 23.718
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 16,
+    "bits": 3,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 512,
+   "median_us": 43.71,
+   "min_us": 43.633,
+   "max_us": 43.769
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 256,
+    "bits": 3,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 64,
+   "median_us": 325.266,
+   "min_us": 325.032,
+   "max_us": 325.654
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 1,
+    "bits": 4,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 22.977,
+   "min_us": 22.948,
+   "max_us": 22.997
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 16,
+    "bits": 4,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 512,
+   "median_us": 42.349,
+   "min_us": 42.315,
+   "max_us": 42.397
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 256,
+    "bits": 4,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 64,
+   "median_us": 324.363,
+   "min_us": 323.837,
+   "max_us": 324.818
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 1,
+    "bits": 6,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 24.722,
+   "min_us": 24.621,
+   "max_us": 24.735
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 16,
+    "bits": 6,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 512,
+   "median_us": 44.572,
+   "min_us": 44.549,
+   "max_us": 44.601
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 256,
+    "bits": 6,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 64,
+   "median_us": 325.533,
+   "min_us": 324.986,
+   "max_us": 326.448
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 1,
+    "bits": 2,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 23.138,
+   "min_us": 23.115,
+   "max_us": 23.159
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 16,
+    "bits": 2,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 30.954,
+   "min_us": 30.931,
+   "max_us": 30.983
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 256,
+    "bits": 2,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 256,
+   "median_us": 105.451,
+   "min_us": 105.239,
+   "max_us": 105.602
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 1,
+    "bits": 3,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 23.678,
+   "min_us": 23.622,
+   "max_us": 23.747
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 16,
+    "bits": 3,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 33.496,
+   "min_us": 33.363,
+   "max_us": 33.54
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 256,
+    "bits": 3,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 256,
+   "median_us": 106.725,
+   "min_us": 106.589,
+   "max_us": 106.96
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 1,
+    "bits": 4,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 23.037,
+   "min_us": 22.989,
+   "max_us": 23.052
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 16,
+    "bits": 4,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 31.333,
+   "min_us": 31.324,
+   "max_us": 31.353
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 256,
+    "bits": 4,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 256,
+   "median_us": 107.481,
+   "min_us": 107.284,
+   "max_us": 107.642
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 1,
+    "bits": 6,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 24.751,
+   "min_us": 24.71,
+   "max_us": 24.771
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 16,
+    "bits": 6,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 34.403,
+   "min_us": 34.381,
+   "max_us": 34.469
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 256,
+    "bits": 6,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 256,
+   "median_us": 109.148,
+   "min_us": 108.974,
+   "max_us": 109.332
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 1,
+    "bits": 2,
+    "n": 640,
+    "k": 2560
+   },
+   "calls_per_batch": 2048,
+   "median_us": 15.535,
+   "min_us": 15.49,
+   "max_us": 15.563
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 16,
+    "bits": 2,
+    "n": 640,
+    "k": 2560
+   },
+   "calls_per_batch": 1024,
+   "median_us": 23.394,
+   "min_us": 23.365,
+   "max_us": 23.412
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 256,
+    "bits": 2,
+    "n": 640,
+    "k": 2560
+   },
+   "calls_per_batch": 512,
+   "median_us": 50.031,
+   "min_us": 49.978,
+   "max_us": 50.06
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 1,
+    "bits": 2,
+    "n": 640,
+    "k": 2560
+   },
+   "calls_per_batch": 2048,
+   "median_us": 15.313,
+   "min_us": 15.262,
+   "max_us": 15.362
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 16,
+    "bits": 2,
+    "n": 640,
+    "k": 2560
+   },
+   "calls_per_batch": 1024,
+   "median_us": 19.746,
+   "min_us": 19.646,
+   "max_us": 19.804
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 256,
+    "bits": 2,
+    "n": 640,
+    "k": 2560
+   },
+   "calls_per_batch": 1024,
+   "median_us": 26.451,
+   "min_us": 26.395,
+   "max_us": 26.481
+  },
+  {
+   "op": "decode",
+   "params": {
+    "bits": 2,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 512,
+   "median_us": 67.408,
+   "min_us": 67.245,
+   "max_us": 67.512
+  },
+  {
+   "op": "decode",
+   "params": {
+    "bits": 4,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 512,
+   "median_us": 67.066,
+   "min_us": 67.024,
+   "max_us": 67.279
+  },
+  {
+   "op": "rows_first",
+   "params": {
+    "bits": 2,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 4096,
+   "median_us": 8.587,
+   "min_us": 8.544,
+   "max_us": 8.621
+  },
+  {
+   "op": "rows_first",
+   "params": {
+    "bits": 4,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 2048,
+   "median_us": 10.616,
+   "min_us": 10.581,
+   "max_us": 10.68
+  }
+ ]
+}

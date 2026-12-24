@@ -1,0 +1,16 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "A radix select in one threadgroup a token; attention in registers, a piece of the list at a time, at close to the GPU's float32 rate; scores in registers for a few tokens and with the M5's tensor operations for many",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After tr-infer (MIT), crates/tr-model/src/metal at af2e2fc55: qsa_scan and qsa_merge are its attn_split_gqa and attn_merge (kernels.metal: heads that share a head of the cache read each listed row once, pieces of the list are walked side by side and merged), qsa_select its qsa_select (legacy.metal: a radix select, ranks of equal scores by a sum over the threads, neighbouring blocks in each thread), qsa_score_few its qsa_score (legacy.metal). Rewritten: qsa_scan takes logits of several rows and heads out of one reduction and keeps exponentials' powers of two apart, as kva_scan of kv-attention's metal-tensor-ops in this repository, whose loads and reduction it shares; qsa_select splits only the range that is left, by 11 bits, and compares the last few scores with each other; qsa_score_few computes 8 blocks by 4 heads at once. qsa_score_many is new. attend_f16 is left out: this kernel's float32 attention was faster than each form of the rounded one that was tried. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "score": {"dim": {"min": 32, "max": 256, "multiple_of": 32}},
+    "score_bf16": {"dim": {"min": 32, "max": 256, "multiple_of": 32}},
+    "select": {},
+    "attend": {"dim": {"max": 320}}
+  }
+}

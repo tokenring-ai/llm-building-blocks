@@ -1,0 +1,16 @@
+{
+  "name": "rocm-wmma",
+  "summary": "Weights are decoded in registers: into the operand of the float16 matrix instruction, with activations as pairs of float16 numbers (one in mul_f16), or into float32 multiply-adds for a few tokens",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-model/src/hip/wmma_gemm.hip and kernels.hip at af2e2fc55 (MIT). From exl3_wmma_gemm_kernel: tiles in shared memory decoded straight into the operand of the matrix instruction, a wave for 16 outputs, activations staged once for the whole block, the next step read while this one is computed, two codebook values in one packed multiply-add, and the rotation of the sums in registers at the end. That kernel has float16 activations and is mul_f16 here; for mul the activations are pairs of float16 numbers with a power of two for each token and 128 inputs. From gemv_warp_exl3: the float32 kernel for a few tokens, eight states to a lane, and splitting the inputs over blocks. Changed: that kernel reads its words from memory straight into the lanes that need them, four tiles ahead, and decodes a tile once for up to four tokens; the half-integer rates; 1 / sqrt(128) correctly rounded (the original has the next larger float32); an input split also for batches. New: decode and rows_first (tr-infer does both on the CPU). Left out: stacks of experts and bfloat16 outputs. Those files derive in part from ExLlamaV3 (MIT, copyright Turboderp): the codebook, the reading of the states and the order in a tile; notice in LICENSE. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128}},
+    "mul_f16": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128}},
+    "decode": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128}},
+    "rows_first": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128}}
+  }
+}

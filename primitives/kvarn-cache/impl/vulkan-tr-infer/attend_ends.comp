@@ -1,0 +1,74 @@
+#version 460
+// The first and the last pass of `attend` of the variance-normalised cache. A subgroup takes a head of a token.
+//
+// ROTATE: the queries times the normalised Hadamard matrix, for attend_codes.comp.
+// JOIN: adds up the pieces of attend_plain.comp and attend_codes.comp, those of the second turned back with one more transform.
+//
+// Copyright 2026 Mark Dierolf
+// SPDX-License-Identifier: MIT
+//
+// After rotate() and k_combine of this primitive's cuda-tr-infer. Needs subgroups of exactly 32. Dispatch (x, y, 1) with x * y at least
+// ceil(m * heads / 8).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "kvarn.glsl"
+layout(push_constant) uniform Push {
+    uint rows;               // m * heads
+    uint pieces;
+    uint coded, coded_end;   // the pieces that attend_codes.comp has made
+} p;
+
+#ifdef ROTATE
+layout(set = 0, binding = 0) readonly buffer Query { float query[]; };      // [rows][DIM]
+layout(set = 0, binding = 1) writeonly buffer Rotated { float rotated[]; };  // the same
+#endif
+#ifdef JOIN
+layout(set = 0, binding = 0) readonly buffer Part { float part_[]; };      // [pieces][rows][DIM]
+layout(set = 0, binding = 1) readonly buffer Heads { vec2 heads[]; };      // [pieces][rows]: exponent, sum of the weights
+layout(set = 0, binding = 2) writeonly buffer Result { float result[]; };  // [rows][DIM]
+#endif
+
+void main() {
+    const uint row = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 8 + gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    if (row >= p.rows) return;
+    float x[R];
+#ifdef ROTATE
+    [[unroll]] for (uint j = 0; j < R; ++j) x[j] = query[row * DIM + lane + 32 * j];
+    butterflies(x);
+    [[unroll]] for (uint j = 0; j < R; ++j) rotated[row * DIM + lane + 32 * j] = x[j] * inversesqrt(float(DIM));
+#endif
+#ifdef JOIN
+    const uint BATCH = 4;  // pieces whose loads are under way at once
+    float top = -1e30, total = 0.0, plain[R];
+    for (uint s = 0; s < p.pieces; s += BATCH) {
+        float e[BATCH];
+        [[unroll]] for (uint i = 0; i < BATCH; ++i) e[i] = heads[min(s + i, p.pieces - 1) * p.rows + row].x;
+        [[unroll]] for (uint i = 0; i < BATCH; ++i) top = max(top, e[i]);
+    }
+    [[unroll]] for (uint j = 0; j < R; ++j) x[j] = plain[j] = 0.0;
+    for (uint s = 0; s < p.pieces; s += BATCH) {
+        vec2 h[BATCH];
+        float v[BATCH][R];
+        [[unroll]] for (uint i = 0; i < BATCH; ++i) {
+            const uint at = min(s + i, p.pieces - 1) * p.rows + row;
+            h[i] = heads[at];
+            [[unroll]] for (uint j = 0; j < R; ++j) v[i][j] = part_[at * DIM + lane + 32 * j];
+        }
+        [[unroll]] for (uint i = 0; i < BATCH; ++i) {
+            const float w = s + i < p.pieces ? uintBitsToFloat(uint(int(max(h[i].x - top, -127.0)) + 127) << 23) : 0.0;
+            const bool codes = s + i >= p.coded && s + i < p.coded_end;
+            total = fma(h[i].y, w, total);
+            [[unroll]] for (uint j = 0; j < R; ++j) {
+                x[j] = fma(v[i][j], codes ? w : 0.0, x[j]);
+                plain[j] = fma(v[i][j], codes ? 0.0 : w, plain[j]);
+            }
+        }
+    }
+    butterflies(x);
+    const float norm = inversesqrt(float(DIM));
+    [[unroll]] for (uint j = 0; j < R; ++j) result[row * DIM + lane + 32 * j] = fma(x[j], norm, plain[j]) / total;
+#endif
+}

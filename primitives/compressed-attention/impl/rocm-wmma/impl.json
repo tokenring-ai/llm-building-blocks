@@ -1,0 +1,17 @@
+{
+  "name": "rocm-wmma",
+  "summary": "One walk over a token's rows for 32 heads at a time on matrix instructions, cut into pieces when the tokens are few: exact with pairs of float16 numbers, or rounded to bfloat16 as attend_bf16 defines",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "attend and attend_bf16: written for this repository after latent-attention/rocm-wmma (MIT), whose walk they have, and tr-infer's ROCm kernels k_attn and k_attn_combine (crates/tr-model/src/hip/compressed_attention.hip at af2e2fc55, MIT): one row serves 32 heads as key and value and is staged once, 16 rows at a time, first of the window and then of the compressed rows that the token picked; a running softmax that begins with the sink; pieces of the list that are combined; the rotation is taken back on the way out. k_attn does its sums in float32 multiply-adds. Here they run on float16 matrix instructions, with queries, weights and float32 numbers as pairs of float16 numbers (one bfloat16 each in attend_bf16), the running maximum is a power of two, and the sink comes last. pool: rewritten after tr-infer's k_csa_fold (same file), which reads its rows from a ring and stores the result in its cache; here a thread reads eight rows at a time and adds up in parts. candidates: written for this repository; finding the cut 11 bits at a time is from sparse-attention-index/rocm-tiled (MIT). score_bf16: from qwen-sparse-attention/rocm-wmma, after tr-infer's gemm_wmma_bf16_relu4 (hip/kernels.hip at af2e2fc55, MIT). How the matrix instruction's operands lie in the lanes is as in tr-infer's qsa3.hip, which was ported from work on llama.cpp (MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "pool": {"dim": {"max": 1024}},
+    "candidates": {},
+    "score_bf16": {"heads": {"max": 64}, "dim": {"multiple_of": 16, "max": 128}},
+    "attend": {"dim": {"multiple_of": 16, "max": 512}},
+    "attend_bf16": {"dim": {"multiple_of": 16, "max": 512}}
+  }
+}

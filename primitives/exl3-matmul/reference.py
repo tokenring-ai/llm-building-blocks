@@ -8,7 +8,7 @@ import numpy as np
 CODEBOOK = runpy.run_path(str(pathlib.Path(__file__).with_name("exl3_codebook.py")))  # ExLlamaV3's, with its licence
 SIZE = 128  # of a Hadamard block, on both sides
 # hadamard[i, j] = (-1)^(number of ones in i & j) / sqrt(128)
-SIGN = np.array([[-1.0 if (i & j).bit_count() % 2 else 1.0 for j in range(SIZE)] for i in range(SIZE)])
+SIGN = np.array([[-1.0 if bin(i & j).count("1") % 2 else 1.0 for j in range(SIZE)] for i in range(SIZE)])
 HADAMARD = SIGN / np.sqrt(SIZE)
 
 

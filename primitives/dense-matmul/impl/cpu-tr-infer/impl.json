@@ -1,0 +1,15 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "One thread: several rows and tokens at a time in float32 or with AVX-512 BF16, and AMX tiles for batches with bfloat16 weights",
+  "backend": "cpu",
+  "requires": "x86-64 Linux with AVX-512F, BW, VL and BF16; AMX-BF16 is used if there is any",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at af2e2fc55 (MIT), translated from Rust to C++ with the same arithmetic: crates/tr-kernels/src/packed.rs (one token), bf16_rows.rs (2 to 8 tokens), smallgemm.rs (float32), amx.rs (tiles) and, for what is packed when, crates/tr-model/src/graph/matrix.rs. New here: the last columns, up to 31, are rounded like the others and go through the same loop, where the original multiplies most of them as float32; float16 weights are widened in the loop; six tokens at a time in float32; columns and tokens in blocks that fit the L2 cache, with the activations as tiles; tiles from 3, 5 or 7 tokens on instead of 16; mul on AMX with three bfloat16 an activation. Left out: the replacement for CPUs without AVX-512 BF16. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [0, 1, 30]}},
+    "mul_bf16": {"type": {"values": [30]}},
+    "mul_bf16x2": {"type": {"values": [30]}}
+  }
+}

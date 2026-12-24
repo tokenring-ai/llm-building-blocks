@@ -1,0 +1,17 @@
+{
+  "name": "rocm-wmma",
+  "summary": "Attention as one walk over a token's list on float16 matrix instructions, with queries and weights as pairs of float16 numbers; a tiled float32 score, a bfloat16 one on matrix instructions, and a select by bins",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "attend and attend_f16: written for this repository after kv-attention/rocm-wmma (MIT), itself based on a kernel of tr-infer, and after tr-infer's qsa_decode_wmma_partial and qsa_decode_merge (crates/tr-model/src/hip/qsa3.hip at af2e2fc55, MIT; ported from work on llama.cpp, notice in LICENSE): a walk over the list 16 keys at a time, logits and sums on float16 matrix instructions, a running softmax between them, pieces of the list that are merged. Those round queries, keys, weights and values to float16, which is attend_f16; for attend, queries, weights and float32 numbers are pairs of float16 numbers, and the running maximum is a power of two. tr-infer's kernel for prompts there, qsa3_attn_kernel, which walks over the union of four tokens' lists, is not used: attend_f16 defines its sums by each token's own list. score and select: from this repository's sparse-attention-index/rocm-tiled (MIT), as tr-infer's own index at that commit is (indexer_topk.hip); new are any ratio, the rule that a token sees whole blocks only, and the order and the filling of the list. score_bf16: after tr-infer's gemm_wmma_bf16_relu4 (hip/kernels.hip at af2e2fc55, MIT), with new sums for each instruction, which rounds up to 16 times. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "score": {"dim": {"multiple_of": 4, "max": 256}, "heads": {"max": 64}},
+    "score_bf16": {"dim": {"multiple_of": 16, "max": 256}, "heads": {"max": 64}},
+    "select": {},
+    "attend": {"dim": {"multiple_of": 8, "max": 320}},
+    "attend_f16": {"dim": {"multiple_of": 8, "max": 320}}
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "Weights are decoded in registers, 8 states a lane: into float32 multiply-adds for a few tokens, into the operands of the M5's tensor operations for more",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After tr-infer (MIT), crates/tr-model/src/metal/exl3.metal at af2e2fc55: exl3_few is its exl3_gemv and exl3_pre in one, with its codebook in float16 arithmetic. Rewritten: a lane reads its 8 neighbouring states with one load of two or three words and uses them for both of their outputs, where the original looks up each state by itself; the inputs are rotated in a simdgroup's registers; matrices are cut into pieces of the inputs. New: exl3_many, mul_f16, the half-integer rates, rows_first. Left out: stacks of experts, the mcg codebook, index maps. That file derives in part from ExLlamaV3 (MIT, copyright Turboderp): the codebook, the reading of the states and the order in a tile; notice in LICENSE. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128}},
+    "mul_f16": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128}},
+    "decode": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128}},
+    "rows_first": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128}}
+  }
+}

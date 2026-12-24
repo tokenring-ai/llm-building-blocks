@@ -1,0 +1,47 @@
+{
+  "name": "vulkan-tr-infer",
+  "summary": "A workgroup encodes a plane that it holds in registers, by rows and by columns; attention rotates the query and multiplies it on float16 cooperative matrices by the codes themselves, with pieces of the cache spread over the GPU",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3 and subgroups of 32 (NVIDIA, AMD from RDNA); encode needs workgroups of 1,024, attend float16 cooperative matrices of 16 x 16 with float32 results (VK_KHR_cooperative_matrix) and float16 numbers that keep their subnormals",
+  "authors": [
+    "Mark Dierolf",
+    "the KVarN authors (Huawei Technologies Switzerland AG)"
+  ],
+  "license": "Apache-2.0",
+  "license_file": "LICENSE",
+  "origin": "After this primitive's cuda-tr-infer, which is tr-infer's crates/tr-model/src/cuda/resident_dense_kvarn.cuh reworked; tr-infer has no Vulkan shader for this format at af2e2fc55. Rewritten in GLSL. decode.comp follows k_decode. encode.comp keeps the method of k_encode, a workgroup a plane, but holds the plane in registers twice, takes a deviation in two passes and keeps scales as products. attend_codes.comp keeps the method of k_attend, a rotated query and each factor of the format applied once a tile, on cooperative matrices; attend_plain.comp and the walk itself come from kv-attention's vulkan-cooperative in this repository (MIT). The record layout and the variance normalisation derive from KVarN (https://github.com/huawei-csl/KVarN at 7586257f, Apache-2.0); see NOTICE",
+  "ops": {
+    "encode": {
+      "dim": {
+        "values": [
+          32,
+          64,
+          128,
+          256,
+          512
+        ]
+      }
+    },
+    "decode": {
+      "dim": {
+        "values": [
+          32,
+          64,
+          128,
+          256,
+          512
+        ]
+      }
+    },
+    "attend": {
+      "dim": {
+        "values": [
+          32,
+          64,
+          128,
+          256
+        ]
+      }
+    }
+  }
+}

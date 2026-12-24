@@ -1,0 +1,119 @@
+#version 460
+// Rotated activations times the rotated weights of an EXL3 matrix, on float16 cooperative matrices with float32 results.
+//
+// A subgroup has 16 outputs, which is one tile at a time, and up to 128 tokens. A tile is decoded once for all of them, by
+// each invocation into the elements of the second operand that it holds, if those are the 8 states it decodes; if a GPU gives an
+// invocation others, through shared memory. The weights are float16 numbers and need no rounding. The activations are
+// float16 numbers times a power of two for each 128 channels: for mul_f16 the rounded ones, exactly (PARTS = 1); for mul
+// two each, x = high + low, which keep float32's precision, and their products add up in the same sum (PARTS = 2).
+//
+// Needs subgroups of exactly 32 and float16 cooperative matrices of 16 x 16 x 16 with float32 results.
+// Dispatch (n / 128, ceil(m / (16 GROUPS)), parts). Codebook: ExLlamaV3's, see codebook.glsl.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "codebook.glsl"
+layout(constant_id = 1) const uint GROUPS = 1;  // of 16 tokens
+layout(constant_id = 2) const uint PARTS = 2;
+layout(push_constant) uniform Push {
+    uint n, k, m;
+    uint chunk;  // tiles of a part of the inputs, a multiple of 8
+    uint rows;   // m rounded up to a multiple of 16
+} p;
+layout(set = 0, binding = 0) readonly buffer Tiles { uint tiles[]; };    // [n / 16][k / 16][TILE]
+layout(set = 0, binding = 1) readonly buffer Z { uint z[]; };            // [PARTS][rows][k / 2], pairs of float16
+layout(set = 0, binding = 2) writeonly buffer Sums { float sums[]; };    // [parts][m][n]
+layout(set = 0, binding = 3) readonly buffer Down { float down[]; };     // [m][k / 128]: what undoes the scaling of z
+
+#define MATRIX(T, USE) coopmat<T, gl_ScopeSubgroup, 16, 16, gl_MatrixUse##USE>
+const uint ELEMENTS = 8;  // of a matrix, that an invocation of 32 holds
+const uint STRIDE = 12;  // words of 16 inputs, more than their contents for the banks of shared memory
+shared uint decoded[8][256];  // [output][pair of inputs]; 8,192 bytes
+
+uint word[LANE_WORDS];  // of this lane
+uvec3 words;
+void fetch(uint tile) {
+    [[unroll]] for (uint i = 0; i < LANE_WORDS; ++i) words[i] = tiles[tile + word[i]];
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, row = gl_WorkGroupID.x * 8 + sg, across = p.k / 16;
+    const uint first = gl_WorkGroupID.z * p.chunk, end = min(first + p.chunk, across), token0 = gl_WorkGroupID.y * 16 * GROUPS;
+    [[unroll]] for (uint i = 0; i < LANE_WORDS; ++i) word[i] = lane_word(lane, i);
+    words = uvec3(0);
+
+    // Which elements of a matrix an invocation holds is not specified: ask, with matrices of the elements' numbers.
+    [[unroll]] for (uint i = 0; i < 4; ++i)
+        decoded[sg][i * 32 + lane] = packHalf2x16(vec2(2 * (i * 32 + lane), 2 * (i * 32 + lane) + 1));
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    MATRIX(float16_t, B) numbers;
+    coopMatLoad(numbers, decoded[sg], 0, 8, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    bool own = true;  // this lane's states are its elements
+    [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) {
+        const uint i = uint(numbers[e]) / 16, o = uint(numbers[e]) % 16;
+        own = own && ((o % 8 * 4 + i % 8 / 2) * 8 + o / 8 * 4 + i / 8 * 2 + i % 2) == 8 * lane + e;
+    }
+    own = subgroupAll(own);
+    uint er[ELEMENTS], ec[ELEMENTS];  // the same for a matrix of results
+    [[unroll]] for (uint i = 0; i < 8; ++i) decoded[sg][i * 32 + lane] = floatBitsToUint(float(i * 32 + lane));
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    MATRIX(float, Accumulator) s[GROUPS];
+    coopMatLoad(s[0], decoded[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) {
+        er[e] = uint(s[0][e]) / 16;
+        ec[e] = uint(s[0][e]) % 16;
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+
+    float sum[GROUPS][ELEMENTS];
+    [[unroll]] for (uint g = 0; g < GROUPS; ++g)
+        [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) sum[g][e] = 0.0;
+    if (first < end) fetch((row * across + first) * TILE);
+    for (uint block = first; block < end; block += 8) {
+        [[unroll]] for (uint g = 0; g < GROUPS; ++g) s[g] = MATRIX(float, Accumulator)(0.0);
+        for (uint c = block; c < block + 8; ++c) {
+            const uvec3 w = lane_align(lane, words);
+            fetch((row * across + min(c + 1, end - 1)) * TILE);  // arrives while this tile is computed
+            float u[8];
+            [[unroll]] for (uint j = 0; j < 8; ++j) u[j] = weight(lane_state(w, j));
+            MATRIX(float16_t, B) b;
+            if (own) {
+                [[unroll]] for (uint j = 0; j < 8; ++j) b[j] = float16_t(u[j]);
+            } else {
+                // States j and j + 1 are neighbouring inputs of one output.
+                [[unroll]] for (uint j = 0; j < 8; j += 2)
+                    decoded[sg][(lane / 4 + j / 4 * 8) * STRIDE + lane % 4 + j / 2 % 2 * 4] = packHalf2x16(vec2(u[j], u[j + 1]));
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                coopMatLoad(b, decoded[sg], 0, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+            }
+            [[unroll]] for (uint g = 0; g < GROUPS; ++g)
+                [[unroll]] for (uint part = 0; part < PARTS; ++part) {
+                    MATRIX(float16_t, A) a;
+                    coopMatLoad(a, z, (((PARTS - 1 - part) * p.rows + min(token0 + 16 * g, p.rows - 16)) * p.k + 16 * c) / 2, p.k / 2, gl_CooperativeMatrixLayoutRowMajor);
+                    s[g] = coopMatMulAdd(a, b, s[g]);
+                }
+        }
+        [[unroll]] for (uint g = 0; g < GROUPS; ++g)
+            [[unroll]] for (uint e = 0; e < ELEMENTS; ++e)
+                sum[g][e] = fma(s[g][e], down[min(token0 + 16 * g + er[e], p.m - 1) * (p.k / 128) + block / 8], sum[g][e]);
+    }
+    [[unroll]] for (uint g = 0; g < GROUPS; ++g)
+        [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) {
+            const uint token = token0 + 16 * g + er[e];
+            if (token < p.m) sums[(gl_WorkGroupID.z * p.m + token) * p.n + row * 16 + ec[e]] = sum[g][e];
+        }
+}

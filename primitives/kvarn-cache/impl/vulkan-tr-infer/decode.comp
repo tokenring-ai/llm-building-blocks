@@ -1,0 +1,52 @@
+#version 460
+// `decode` of the variance-normalised cache. A subgroup decodes the keys or the values of one head of one position.
+//
+// Copyright 2026 Huawei Technologies Switzerland AG
+// Copyright contributors to the vLLM project
+// Copyright 2026 Mark Dierolf
+// SPDX-License-Identifier: Apache-2.0
+//
+// MODIFIED FILE. After k_decode of this primitive's cuda-tr-infer, which derives from KVarN; see kvarn.glsl.
+//
+// Needs subgroups of exactly 32. Dispatch (tiles * kv_heads, 16, 2).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "kvarn.glsl"
+layout(push_constant) uniform Push {
+    uint kv_heads;
+    uint stride;  // words from one record to the next
+} p;
+layout(set = 0, binding = 0) readonly buffer Records { uint records[]; };  // [tiles][kv_heads][stride]
+layout(set = 0, binding = 1) writeonly buffer Keys { float k[]; };         // [tiles][T][kv_heads][DIM]
+layout(set = 0, binding = 2) writeonly buffer Values { float v[]; };       // the same
+
+float half_at(uint at, uint i) { return from_half(records[at + i / 2] >> (i % 2 * 16) & 0xffffu); }
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, t = gl_WorkGroupID.y * 8 + gl_SubgroupID, plane = gl_WorkGroupID.x;
+    const uint r = plane * p.stride, out_ = ((plane / p.kv_heads * T + t) * p.kv_heads + plane % p.kv_heads) * DIM + lane;
+    const bool values = gl_WorkGroupID.z != 0;
+    float x[R];
+    if (values) {
+        const float step_ = half_at(r + V_STEP, t), low = half_at(r + V_LOW, t);
+        [[unroll]] for (uint j = 0; j < R; ++j) {
+            const uint c = lane + 32 * j, code = records[r + V_CODES + (t * DIM + c) / 16] >> (c % 16 * 2) & 3u;
+            x[j] = fma(float(code), step_, low) * half_at(r + V_CHANNEL, c);
+        }
+    } else {
+        const float token = half_at(r + K_TOKEN, t);
+        [[unroll]] for (uint j = 0; j < R; ++j) {
+            const uint c = lane + 32 * j, code = records[r + K_CODES + c * (T / 8) + t / 8] >> (t % 8 * 4) & 15u;
+            x[j] = fma(float(code), half_at(r + K_STEP, c), half_at(r + K_LOW, c)) * token;
+        }
+    }
+    butterflies(x);
+    const float norm = inversesqrt(float(DIM));
+    [[unroll]] for (uint j = 0; j < R; ++j) {
+        if (values) v[out_ + 32 * j] = x[j] * norm;
+        else k[out_ + 32 * j] = x[j] * norm;
+    }
+}

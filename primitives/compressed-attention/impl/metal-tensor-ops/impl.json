@@ -1,0 +1,17 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "tr-infer's walk over rows that 16 heads read together, a piece of the list each; pooling a block a threadgroup; groups chosen by a radix select; the rounded forms on the M5's tensor operations",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After tr-infer (MIT), crates/tr-model/src/metal/compressed_attention.metal at af2e2fc55: csa_attend and csa_combine are its ca_pattn2 and ca_pattn_combine (8 rows staged in threadgroup memory for 16 heads, 2 heads a simdgroup, pieces of the list side by side, the inverse rotary embedding with the merge), csa_pool its ca_dec_pool. Changed: exponentials with their powers of two apart, as in kv-attention's metal-tensor-ops of this repository; pieces for any number of tokens; the sink joins in the merge; any width in steps of 16; pooling splits long blocks among more threads and sums a few rows at a time. csa_choose is qsa_select of qwen-sparse-attention's metal-tensor-ops, itself after tr-infer's qsa_select; the original chooses groups one after another in one thread. csa_score and csa_attend_bf16 are new. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "pool": {"dim": {"max": 1024}},
+    "candidates": {},
+    "score_bf16": {"dim": {"multiple_of": 16, "max": 128}},
+    "attend": {"dim": {"multiple_of": 16, "max": 512}},
+    "attend_bf16": {"dim": {"multiple_of": 16, "max": 512}, "parts": {"max": 96}}
+  }
+}

@@ -1,0 +1,201 @@
+{
+ "implementation": "metal-simdgroup",
+ "source_sha256": "5a3487470b3c36eed622306738dbab968e36d509d2f5439c739046f406afeb08",
+ "date": "2026-12-24",
+ "hardware": {
+  "gpu": "Apple M5 Ultra",
+  "driver": "macOS Version 27.0.1 (Build 26A434)"
+ },
+ "largest_error": {
+  "encode": {
+   "records": 0.0
+  },
+  "decode": {
+   "k": 1.0713053674124854e-07,
+   "v": 1.1665082891168667e-07
+  },
+  "attend": {
+   "y": 3.1814173341352514e-07,
+   "long": 2.685986113045895e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "encode",
+   "params": {
+    "tiles": 1,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 512,
+   "median_us": 53.457,
+   "min_us": 53.398,
+   "max_us": 53.478
+  },
+  {
+   "op": "encode",
+   "params": {
+    "tiles": 4,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 256,
+   "median_us": 103.548,
+   "min_us": 103.472,
+   "max_us": 103.656
+  },
+  {
+   "op": "encode",
+   "params": {
+    "tiles": 16,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 128,
+   "median_us": 202.282,
+   "min_us": 202.017,
+   "max_us": 202.542
+  },
+  {
+   "op": "decode",
+   "params": {
+    "tiles": 1,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.164,
+   "min_us": 4.12,
+   "max_us": 4.201
+  },
+  {
+   "op": "decode",
+   "params": {
+    "tiles": 4,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.403,
+   "min_us": 5.363,
+   "max_us": 5.434
+  },
+  {
+   "op": "decode",
+   "params": {
+    "tiles": 16,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 2048,
+   "median_us": 11.686,
+   "min_us": 11.65,
+   "max_us": 11.744
+  },
+  {
+   "op": "attend",
+   "params": {
+    "tiles": 9,
+    "m": 1,
+    "n": 1024,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 512,
+   "median_us": 46.353,
+   "min_us": 46.233,
+   "max_us": 46.449
+  },
+  {
+   "op": "attend",
+   "params": {
+    "tiles": 129,
+    "m": 1,
+    "n": 16384,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 512,
+   "median_us": 63.378,
+   "min_us": 63.317,
+   "max_us": 63.484
+  },
+  {
+   "op": "attend",
+   "params": {
+    "tiles": 513,
+    "m": 1,
+    "n": 65536,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 256,
+   "median_us": 137.718,
+   "min_us": 137.455,
+   "max_us": 137.876
+  },
+  {
+   "op": "attend",
+   "params": {
+    "tiles": 33,
+    "m": 16,
+    "n": 4096,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 256,
+   "median_us": 118.205,
+   "min_us": 118.033,
+   "max_us": 118.37
+  },
+  {
+   "op": "attend",
+   "params": {
+    "tiles": 17,
+    "m": 64,
+    "n": 2048,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 128,
+   "median_us": 239.121,
+   "min_us": 238.482,
+   "max_us": 240.116
+  },
+  {
+   "op": "attend",
+   "params": {
+    "tiles": 17,
+    "m": 256,
+    "n": 2048,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 32,
+   "median_us": 651.31,
+   "min_us": 649.13,
+   "max_us": 655.464
+  },
+  {
+   "op": "attend",
+   "params": {
+    "tiles": 5,
+    "m": 512,
+    "n": 512,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 128,
+   "median_us": 265.245,
+   "min_us": 264.54,
+   "max_us": 266.007
+  }
+ ]
+}

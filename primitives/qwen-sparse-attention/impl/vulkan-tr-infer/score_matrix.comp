@@ -1,0 +1,79 @@
+#version 460
+// `score_bf16` of Qwen's sparse attention (../../SPEC.md) for many tokens, on float16 cooperative matrices with float32
+// results. score_prepare.comp has brought both sides to float16, exactly.
+//
+// A workgroup takes 64 keys, which its subgroups share, and 16 query heads a subgroup. The products of 16 channels are
+// added up by the matrix unit and those sums outside it: what a matrix unit adds to a large sum it may cut off.
+//
+// Needs subgroups of exactly 32 and float16 cooperative matrices of 16 x 16 x 16 with float32 results.
+// Dispatch (ceil(blocks / 64), ceil(m * HEADS / (16 * SUBGROUPS)), 1).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(constant_id = 0) const uint DIM = 128;      // a multiple of 16 up to 256
+layout(constant_id = 1) const uint HEADS = 4;      // 1, 2, 4, 8 or 16
+layout(constant_id = 2) const uint SUBGROUPS = 8;
+layout(local_size_x_id = 3) in;                    // 32 * SUBGROUPS
+layout(push_constant) uniform Push { uint m, blocks, ratio; } p;
+layout(set = 0, binding = 0) readonly buffer Q { uvec4 q[]; };             // [m][HEADS][DIM], float16
+layout(set = 0, binding = 1) readonly buffer QUndo { float q_undo[]; };    // [m][HEADS]
+layout(set = 0, binding = 2) readonly buffer Keys { uvec4 keys[]; };       // [blocks][DIM], float16
+layout(set = 0, binding = 3) readonly buffer KUndo { float k_undo[]; };    // [blocks]
+layout(set = 0, binding = 4) readonly buffer Visible { int visible[]; };   // [m]
+layout(set = 0, binding = 5) writeonly buffer Scores { float scores[]; };  // [m][blocks]
+
+const uint KEYS = 64, WIDE = DIM / 8, ROW = WIDE + 1;  // vec4 of a key; rows a little apart, for the banks of shared memory
+const uint LOADS = (KEYS * WIDE + 32 * SUBGROUPS - 1) / (32 * SUBGROUPS), TOKENS = 16 / HEADS;
+// 1,024 (WIDE + 1) + 1,280 SUBGROUPS bytes: at most 44 KB
+const uint SUM_ROW = 20;  // a matrix wants its rows at multiples of 16 bytes
+shared uvec4 staged[KEYS * ROW];
+shared float sums[SUBGROUPS][16 * SUM_ROW];
+const float NONE = -1.0 / 0.0;
+#define MATRIX(T, USE) coopmat<T, gl_ScopeSubgroup, 16, 16, gl_MatrixUse##USE>
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, id = sg * 32 + lane;
+    const uint b0 = gl_WorkGroupID.x * KEYS, row0 = (gl_WorkGroupID.y * SUBGROUPS + sg) * 16, rows = p.m * HEADS;
+    [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+        const uint e = 32 * SUBGROUPS * i + id, key = e / WIDE;
+        const uvec4 v = keys[min(b0 + key, p.blocks - 1) * WIDE + e % WIDE];
+        if (e < KEYS * WIDE) staged[key * ROW + e % WIDE] = v;
+    }
+    barrier();
+    // Past the last query the matrices would read beyond the buffer; the caller has padded it to whole tiles of 16 rows.
+    const bool live = row0 < rows;
+    MATRIX(float, Accumulator) s[4];
+    [[unroll]] for (uint t = 0; t < 4; ++t) s[t] = MATRIX(float, Accumulator)(0.0);
+    if (live) {
+        [[unroll]] for (uint c = 0; c < DIM / 16; ++c) {
+            MATRIX(float16_t, A) a;
+            coopMatLoad(a, q, row0 * WIDE + 2 * c, WIDE, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint t = 0; t < 4; ++t) {
+                MATRIX(float16_t, B) b;
+                coopMatLoad(b, staged, 16 * t * ROW + 2 * c, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+                s[t] = s[t] + coopMatMulAdd(a, b, MATRIX(float, Accumulator)(0.0));
+            }
+        }
+    }
+    // A lane has a token and up to 8 keys, or a part of the heads of one
+    const uint token = row0 / HEADS + lane % TOKENS;
+    const uint whole = uint(visible[min(token, p.m - 1)]) / p.ratio;
+    float undo[HEADS];
+    [[unroll]] for (uint h = 0; h < HEADS; ++h) undo[h] = q_undo[min(token * HEADS + h, rows - 1)];
+    [[unroll]] for (uint t = 0; t < 4; ++t) {
+        subgroupBarrier();
+        coopMatStore(s[t], sums[sg], 0, SUM_ROW, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        [[unroll]] for (uint i = 0; i < (16 * TOKENS + 31) / 32; ++i) {
+            const uint e = 32 * i + lane, k = e / TOKENS, b = b0 + 16 * t + k;
+            if (k < 16) {
+                float score = 0.0;
+                [[unroll]] for (uint h = 0; h < HEADS; ++h) score = fma(max(sums[sg][(lane % TOKENS * HEADS + h) * SUM_ROW + k], 0.0), undo[h], score);
+                if (token < p.m && b < p.blocks) scores[token * p.blocks + b] = b < whole ? score * k_undo[b] : NONE;
+            }
+        }
+    }
+}

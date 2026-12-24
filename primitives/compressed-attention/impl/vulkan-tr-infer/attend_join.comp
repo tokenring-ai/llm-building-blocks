@@ -1,0 +1,57 @@
+#version 460
+// Joins the pieces of attend.comp with each other and with the heads' sinks, and turns the last ROT columns back. An
+// invocation takes two neighbouring channels of a head of a token; as many heads as fit share a workgroup.
+//
+// Dispatch (x, y, 1) with x * y at least ceil(m * heads / (512 / DIM)). DIM is even and at most 512.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint DIM = 512;
+layout(constant_id = 1) const bool ROUNDED = false;  // attend_bf16: exponents are natural logarithms, else powers of two
+layout(push_constant) uniform Push {
+    uint m, heads, pieces, rot;
+    uint from_sink;  // 1: the sums have the sinks already
+} p;
+layout(set = 0, binding = 0) readonly buffer Part { vec2 part_[]; };     // [pieces][m][heads][DIM / 2]
+layout(set = 0, binding = 1) readonly buffer Heads { vec2 heads[]; };    // [pieces][m][heads]: exponent, sum of the weights
+layout(set = 0, binding = 2) readonly buffer Sink { float sink[]; };     // [heads]
+layout(set = 0, binding = 3) readonly buffer Turn { vec2 turn[]; };      // [m][rot / 2]: cos, sin
+layout(set = 0, binding = 4) writeonly buffer Result { vec2 result[]; };  // [m][heads][DIM / 2]
+const uint FIT = 512 / DIM, BATCH = 8;
+
+float weight(float x) { return ROUNDED ? exp(max(x, -100.0)) : exp2(max(x, -200.0)); }
+
+void main() {
+    const uint i = gl_LocalInvocationIndex, group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint row = group * FIT + i / (DIM / 2), pair = i % (DIM / 2), rows = p.m * p.heads;
+    if (i / (DIM / 2) >= FIT || row >= rows) return;
+    float own = sink[row % p.heads], top = -1e30;
+    if (!ROUNDED) own *= 1.4426950408889634;
+    const bool sunk = p.from_sink == 0 && own > -1e30;
+    if (sunk) top = own;
+    for (uint s = 0; s < p.pieces; s += BATCH) {
+        float e[BATCH];
+        [[unroll]] for (uint j = 0; j < BATCH; ++j) e[j] = heads[min(s + j, p.pieces - 1) * rows + row].x;
+        [[unroll]] for (uint j = 0; j < BATCH; ++j) top = max(top, e[j]);
+    }
+    vec2 sum = vec2(0.0);
+    float total = sunk ? weight(own - top) : 0.0;
+    for (uint s = 0; s < p.pieces; s += BATCH) {
+        vec2 h[BATCH], v[BATCH];
+        [[unroll]] for (uint j = 0; j < BATCH; ++j) {
+            const uint at = min(s + j, p.pieces - 1) * rows + row;
+            h[j] = heads[at];
+            v[j] = part_[at * (DIM / 2) + pair];
+        }
+        [[unroll]] for (uint j = 0; j < BATCH; ++j) {
+            const float w = s + j < p.pieces ? weight(h[j].x - top) : 0.0;
+            total = fma(h[j].y, w, total);
+            sum = fma(v[j], vec2(w), sum);
+        }
+    }
+    vec2 y = total > 0.0 ? sum / total : vec2(0.0);
+    if (pair >= (DIM - p.rot) / 2) {
+        const vec2 t = turn[row / p.heads * (p.rot / 2) + pair - (DIM - p.rot) / 2];
+        y = vec2(y.x * t.x + y.y * t.y, y.y * t.x - y.x * t.y);
+    }
+    result[row * (DIM / 2) + pair] = y;
+}

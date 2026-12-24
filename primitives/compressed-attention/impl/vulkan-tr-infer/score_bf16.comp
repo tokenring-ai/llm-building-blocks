@@ -1,0 +1,144 @@
+#version 460
+// `score_bf16` of compressed attention (../../SPEC.md) on float16 cooperative matrices with float32 results.
+//
+// A workgroup takes 64 keys, which its subgroups share, and the query heads of TOKENS tokens, 16 a subgroup. A row, rounded to
+// bfloat16, is stored as float16 times a power of two of its own that brings its largest channel to between 2^14 and 2^15. A
+// bfloat16 number has 8 significant bits and float16 11, so nothing more is rounded unless it is 2^-28 of the largest or
+// less, and then it loses at most 2^-39 of the largest. The products of 16 channels are added up by the matrix unit and
+// those sums outside it: what a matrix unit adds to a large sum it may cut off.
+//
+// Needs subgroups of exactly 32 and float16 cooperative matrices of 16 x 16 x 16 with float32 results.
+// Dispatch (ceil(n / 64), ceil(m / TOKENS), 1).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(constant_id = 0) const uint DIM = 128;    // a multiple of 16 up to 128
+layout(constant_id = 1) const uint HEADS = 32;   // at most 128
+layout(constant_id = 2) const uint TOKENS = 4;
+layout(constant_id = 3) const uint THREADS = 256;  // 32 * TOKENS * ceil(HEADS / 16)
+layout(local_size_x_id = 3) in;
+layout(push_constant) uniform Push {
+    uint m, n;
+    float scale;
+} p;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };             // [m][HEADS][DIM]
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };             // [m][HEADS]
+layout(set = 0, binding = 2) readonly buffer Keys { float keys[]; };       // [n][DIM]
+layout(set = 0, binding = 3) readonly buffer Visible { int visible[]; };   // [m]
+layout(set = 0, binding = 4) writeonly buffer Scores { float scores[]; };  // [m][n]
+
+const uint KEYS = 64, PER = (HEADS + 15) / 16, SUBGROUPS = TOKENS * PER;
+const uint ROW = DIM / 2 + 4;  // words of a row, a little longer than its contents, for the banks of shared memory
+const uint FOURS = DIM / 4, KEY_LOADS = (KEYS * FOURS + THREADS - 1) / THREADS, QUERY_LOADS = (16 * FOURS + 31) / 32;
+const uint ROWS = 16 * SUBGROUPS > KEYS ? 16 * SUBGROUPS : KEYS;
+// 4 ROWS ROW + 4 (64 + 16 SUBGROUPS) + 1,536 SUBGROUPS bytes: 47,872 for 8 subgroups and 128 channels
+shared uint rows[ROWS * ROW];  // first of the queries, then of the keys
+shared uint peaks[KEYS + 16 * SUBGROUPS];
+shared float sums[SUBGROUPS][16 * 20];  // a matrix wants its rows at multiples of 16 bytes
+shared float parts[SUBGROUPS][KEYS];
+const float NONE = -1.0 / 0.0;
+#define MATRIX(T, USE) coopmat<T, gl_ScopeSubgroup, 16, 16, gl_MatrixUse##USE>
+
+uvec4 rounded(vec4 x) {  // to bfloat16, halves to even
+    const uvec4 u = floatBitsToUint(x);
+    return (u + 0x7fffu + (u >> 16 & 1u)) & 0xffff0000u;
+}
+uint peak_of(uvec4 u) {
+    u &= 0x7fffffffu;
+    return max(max(u.x, u.y), max(u.z, u.w));
+}
+int lift(uint peak) { return clamp(14 - (int(peak >> 23) - 127), -126, 126); }
+float times(int e) { return uintBitsToFloat(uint(e + 127) << 23); }
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, id = sg * 32 + lane;
+    const uint first = gl_WorkGroupID.x * KEYS, share = sg % PER, token = gl_WorkGroupID.y * TOKENS + sg / PER;
+    const bool live = token < p.m;
+    const uint seen = live ? uint(visible[min(token, p.m - 1)]) : 0;
+    uvec4 k[KEY_LOADS], h[QUERY_LOADS];
+    [[unroll]] for (uint i = 0; i < KEY_LOADS; ++i) {
+        const uint e = THREADS * i + id, at = min(first + e / FOURS, p.n - 1) * DIM + e % FOURS * 4;
+        k[i] = rounded(vec4(keys[at], keys[at + 1], keys[at + 2], keys[at + 3]));
+    }
+    [[unroll]] for (uint i = 0; i < QUERY_LOADS; ++i) {
+        const uint e = 32 * i + lane, head = share * 16 + e / FOURS;
+        const uint at = (min(token, p.m - 1) * HEADS + min(head, HEADS - 1)) * DIM + e % FOURS * 4;
+        h[i] = rounded(vec4(q[at], q[at + 1], q[at + 2], q[at + 3]));
+        if (head >= HEADS) h[i] = uvec4(0);
+    }
+    for (uint i = id; i < KEYS + 16 * SUBGROUPS; i += THREADS) peaks[i] = 0;
+    barrier();
+    [[unroll]] for (uint i = 0; i < KEY_LOADS; ++i) {
+        const uint row = (THREADS * i + id) / FOURS;
+        if (row < KEYS) atomicMax(peaks[row], peak_of(k[i]));
+    }
+    [[unroll]] for (uint i = 0; i < QUERY_LOADS; ++i) {
+        const uint row = (32 * i + lane) / FOURS;
+        if (row < 16) atomicMax(peaks[KEYS + sg * 16 + row], peak_of(h[i]));
+    }
+    barrier();
+    [[unroll]] for (uint i = 0; i < QUERY_LOADS; ++i) {
+        const uint e = 32 * i + lane, row = sg * 16 + e / FOURS;
+        if (e < 16 * FOURS) {
+            const vec4 v = uintBitsToFloat(h[i]) * times(lift(peaks[KEYS + row]));
+            rows[row * ROW + e % FOURS * 2] = packHalf2x16(v.xy);
+            rows[row * ROW + e % FOURS * 2 + 1] = packHalf2x16(v.zw);
+        }
+    }
+    barrier();
+    MATRIX(float16_t, A) a[DIM / 16];
+    [[unroll]] for (uint c = 0; c < DIM / 16; ++c) coopMatLoad(a[c], rows, sg * 16 * ROW + 8 * c, ROW, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    [[unroll]] for (uint i = 0; i < KEY_LOADS; ++i) {
+        const uint e = THREADS * i + id, row = e / FOURS;
+        if (row < KEYS) {
+            const vec4 v = uintBitsToFloat(k[i]) * times(lift(peaks[row]));
+            rows[row * ROW + e % FOURS * 2] = packHalf2x16(v.xy);
+            rows[row * ROW + e % FOURS * 2 + 1] = packHalf2x16(v.zw);
+        }
+    }
+    barrier();
+    MATRIX(float, Accumulator) s[KEYS / 16];
+    [[unroll]] for (uint t = 0; t < KEYS / 16; ++t) s[t] = MATRIX(float, Accumulator)(0.0);
+    if (first < seen) {
+        [[unroll]] for (uint c = 0; c < DIM / 16; ++c) {
+            [[unroll]] for (uint t = 0; t < KEYS / 16; ++t) {
+                MATRIX(float16_t, B) b;
+                coopMatLoad(b, rows, 16 * t * ROW + 8 * c, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+                s[t] = s[t] + coopMatMulAdd(a[c], b, MATRIX(float, Accumulator)(0.0));
+            }
+        }
+    }
+    // Two lanes a key: eight heads each
+    float weight[8];
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        const uint row = lane / 16 * 8 + i, head = share * 16 + row;
+        const float x = w[min(token, p.m - 1) * HEADS + min(head, HEADS - 1)];
+        weight[i] = head < HEADS ? x * times(-lift(peaks[KEYS + sg * 16 + row])) : 0.0;
+    }
+    [[unroll]] for (uint t = 0; t < KEYS / 16; ++t) {
+        coopMatStore(s[t], sums[sg], 0, 20, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        float score = 0.0;
+        [[unroll]] for (uint i = 0; i < 8; ++i) score = fma(max(sums[sg][(lane / 16 * 8 + i) * 20 + lane % 16], 0.0), weight[i], score);
+        subgroupBarrier();
+        sums[sg][lane] = score;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        if (lane < 16) parts[sg][16 * t + lane] = sums[sg][lane] + sums[sg][16 + lane];
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+    barrier();
+    [[unroll]] for (uint i = 0; i < 2; ++i) {
+        const uint j = 32 * i + lane;
+        if (j % PER == share && live && first + j < p.n) {
+            float score = 0.0;
+            [[unroll]] for (uint g = 0; g < PER; ++g) score += parts[sg - share + g][j];
+            scores[token * p.n + first + j] = first + j < seen ? score * times(-lift(peaks[j])) * p.scale : NONE;
+        }
+    }
+}

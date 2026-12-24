@@ -1,0 +1,46 @@
+#version 460
+// Whole matrices of EXL3 tiles: decode (DECODE) and rows_first (COPY). A workgroup takes tiles of one row of 16 inputs that follow
+// each other in the file: 4 to decode, 8 to copy.
+//
+// Dispatch (n / 64, k / 16, 1) for DECODE, (n / 128, k / 16, 1) for COPY. Codebook: ExLlamaV3's, see codebook.glsl.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+#include "codebook.glsl"
+layout(push_constant) uniform Push { uint n, k; } p;
+
+#ifdef COPY
+layout(set = 0, binding = 0) readonly buffer From { uvec4 from[]; };  // [k / 16][n / 16][RATE2]
+layout(set = 0, binding = 1) writeonly buffer To { uvec4 to[]; };     // [n / 16][k / 16][RATE2]
+void main() {
+    const uint id = gl_LocalInvocationIndex, tile = id / 16, c = gl_WorkGroupID.x * 8 + tile, a = gl_WorkGroupID.y;
+    if (id % 16 < RATE2) to[(c * (p.k / 16) + a) * RATE2 + id % 16] = from[(a * (p.n / 16) + c) * RATE2 + id % 16];
+}
+#endif
+
+#ifdef DECODE
+layout(set = 0, binding = 0) readonly buffer Trellis { uint trellis[]; };  // [k / 16][n / 16][TILE]
+layout(set = 0, binding = 1) writeonly buffer R { uvec4 r[]; };            // [k][n / 8], float16
+shared uvec2 words[4][TILE];  // a word and the one before it in the ring; at most 2,048 bytes
+
+uint half_of(uint tile, uint state) {
+    const uint end = (state + 1) * RATE2 / 2, s = (end - 1) % 32;
+    const uvec2 w = words[tile][(end - 1) / 32];
+    const uint u = floatBitsToUint(weight((w.x >> (31 - s) | w.y << 1 << s) & 0xffffu));
+    return u >> 16 & 0x8000u | (u & 0x7fffffffu) - 0x38000000u >> 13;  // a normal number
+}
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, own = id / 32, tiles = gl_WorkGroupID.y * (p.n / 16) + gl_WorkGroupID.x * 4;
+    [[unroll]] for (uint i = id % 32; i < TILE; i += 32)
+        words[own][i] = uvec2(trellis[(tiles + own) * TILE + i], trellis[(tiles + own) * TILE + (i + TILE - 1) % TILE]);
+    barrier();
+    // An invocation writes 8 neighbouring outputs of one input.
+    const uint i = id / 8, eight = id % 8;
+    uint h[8];
+    [[unroll]] for (uint o = 0; o < 8; ++o) h[o] = half_of(eight / 2, (o * 4 + i % 8 / 2) * 8 + eight % 2 * 4 + i / 8 * 2 + i % 2);
+    r[((gl_WorkGroupID.y * 16 + i) * p.n + gl_WorkGroupID.x * 64) / 8 + eight] =
+        uvec4(h[0] | h[1] << 16, h[2] | h[3] << 16, h[4] | h[5] << 16, h[6] | h[7] << 16);
+}
+#endif

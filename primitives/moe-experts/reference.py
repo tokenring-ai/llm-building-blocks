@@ -7,8 +7,12 @@ import numpy as np
 
 SOFTMAX, SIGMOID = 0, 1
 
-# The weights are GGUF blocks, decoded as in the block-quantized matrix product.
-decode = runpy.run_path(str(pathlib.Path(__file__).parents[1] / "quantized-matmul" / "reference.py"))["decode"]
+# `type`: ggml's numbers for GGUF blocks (../quantized-matmul), and these two
+BF16, NVFP4 = 30, 100
+
+# The weights are decoded, and activations rounded to NVFP4, as in the two matrix products beside this.
+beside = lambda name: runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1] / name / "reference.py"))
+decode, FLOAT_QUANT = beside("quantized-matmul")["decode"], beside("float-quant-matmul")
 
 
 def sigmoid(v):
@@ -40,19 +44,55 @@ def route(p, t):
     return {"idx": idx, "weight": weights(p, score, idx)}
 
 
+def matrix(p, t, name, e):
+    """The weights of expert `e`: [ffn][h] of `gate` and `up`, [h][ffn] of `down`. Nothing is rounded."""
+    rows, cols = (p["h"], p["ffn"]) if name == "down" else (p["ffn"], p["h"])
+    own = lambda tensor: tensor.reshape(p["n"], -1)[e]
+    w = own(t[name])
+    if p["type"] == BF16:  # the upper half of a float32
+        return (w.astype("<u4") << 16).view("<f4").reshape(rows, cols).astype(np.float64)
+    if p["type"] == NVFP4:
+        parts = {"W": w, "scale": own(t[name + "_scale"]), "global_scale": own(t[name + "_global"])}
+        return FLOAT_QUANT["decode"]({"n": rows, "k": cols, "format": FLOAT_QUANT["NVFP4"]}, parts)
+    return decode(p["type"], w, rows, cols)
+
+
 def experts(p, t):
     x, idx, weight = t["x"], t["idx"], t["weight"]
-    h, ffn = p["h"], p["ffn"]
-    matrix = lambda name, e, rows, cols: decode(p["type"], t[name].reshape(p["n"], -1)[e], rows, cols)
-    y = np.zeros((p["m"], h))
+    y = np.zeros((p["m"], p["h"]))
     for e in range(p["n"]):
         token, pick = np.nonzero(idx == e)  # an idx that is no expert is never equal to one: it adds nothing
         if len(token):
-            gate = x[token] @ matrix("gate", e, ffn, h).T
-            up = x[token] @ matrix("up", e, ffn, h).T
-            down = (gate * sigmoid(gate) * up) @ matrix("down", e, h, ffn).T
+            gate = x[token] @ matrix(p, t, "gate", e).T
+            up = x[token] @ matrix(p, t, "up", e).T
+            down = (gate * sigmoid(gate) * up) @ matrix(p, t, "down", e).T
             np.add.at(y, token, weight[token, pick][:, None] * down)
     return {"y": y}
 
 
-OPS = {"route": route, "experts": experts}
+def bf16(v):
+    """The nearest bfloat16, halves to the even mantissa; subnormal ones included."""
+    return FLOAT_QUANT["nearest"](v, 7, -126, np.inf)
+
+
+def nvfp4(v, scale):
+    """Rows of activations rounded to NVFP4 under a static scale, exactly as `mul_quant` does."""
+    return FLOAT_QUANT["quantize_activations"]({"k": v.shape[1], "format": FLOAT_QUANT["NVFP4"]}, {"x": v, "x_scale": [scale]})
+
+
+def experts_quant(p, t):
+    x, idx, weight = t["x"], t["idx"], t["weight"]
+    y = np.zeros((p["m"], p["h"]))
+    for e in range(p["n"]):
+        token, pick = np.nonzero(idx == e)
+        if len(token):
+            q = nvfp4(x[token], t["x_scale"][e])
+            gate = bf16(q @ matrix(p, t, "gate", e).T)
+            up = bf16(q @ matrix(p, t, "up", e).T)
+            f = bf16(gate * sigmoid(gate) * up)
+            down = bf16(nvfp4(f, t["f_scale"][e]) @ matrix(p, t, "down", e).T)
+            np.add.at(y, token, weight[token, pick][:, None] * down)
+    return {"y": y}
+
+
+OPS = {"route": route, "experts": experts, "experts_quant": experts_quant}

@@ -1,0 +1,15 @@
+{
+  "name": "rocm-tr-infer",
+  "summary": "tr-infer's CUDA method on AMD's waves: a block encodes a plane that it keeps in its registers; attention rotates the query, sums straight from the codes of a tile at a time, and splits long caches among blocks",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf", "the KVarN authors (Huawei Technologies Switzerland AG)"],
+  "license": "Apache-2.0",
+  "license_file": "LICENSE",
+  "origin": "ported from this repository's cuda-tr-infer (Apache-2.0), which came from tr-infer's CUDA kernels and derives from KVarN (https://github.com/huawei-csl/KVarN at 7586257f, Apache-2.0); tr-infer has no ROCm kernels for this cache (looked at af2e2fc55). Attention is that implementation's, with exchanges between lanes that do not go through the shared memory and other sizes of blocks. Changed in encode: the waves of a block keep the plane in their registers, and deviations are taken around the mean itself in two passes; in decode: a wave takes eight tokens",
+  "ops": {
+    "encode": {"dim": {"values": [32, 64, 128, 256]}},
+    "decode": {"dim": {"values": [32, 64, 128, 256]}},
+    "attend": {"dim": {"values": [32, 64, 128, 256]}}
+  }
+}

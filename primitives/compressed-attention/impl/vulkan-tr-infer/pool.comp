@@ -1,0 +1,84 @@
+#version 460
+// `pool` of compressed attention (../../SPEC.md). A workgroup makes one compressed row, an invocation one or two pairs of its
+// columns.
+//
+// The rows of a block are read once, eight at a time: the sums are kept relative to the largest gate so far. Gates may be
+// thousands, so the largest is subtracted before anything is multiplied.
+//
+// Vulkan 1.1, any size of subgroups. Dispatch (x, y, 1) with x * y at least `blocks`.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint DIM = 512;  // at most 1,024
+layout(push_constant) uniform Push {
+    uint blocks, ratio, overlap, before, rot;
+    float eps;
+} p;
+layout(set = 0, binding = 0) readonly buffer V { float v[]; };        // [(before + blocks) * ratio][DIM * (1 + overlap)]
+layout(set = 0, binding = 1) readonly buffer G { float g[]; };        // the same
+layout(set = 0, binding = 2) readonly buffer Norm { float norm[]; };  // [DIM]
+layout(set = 0, binding = 3) readonly buffer Turn { vec2 turn[]; };   // [blocks][rot / 2]: cos, sin
+layout(set = 0, binding = 4) writeonly buffer C { float c[]; };       // [blocks][DIM]
+
+const uint EACH = (DIM + 511) / 512, BATCH = 8;  // pairs of columns of an invocation, rows at a time
+const float NONE = -1.0 / 0.0;
+shared float squares[256];  // at most: a subgroup each
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, b = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (b >= p.blocks) return;
+    const uint width = DIM * (1 + p.overlap), own = (p.before + b) * p.ratio;
+    // With overlap: the first columns of the block before, if there is one, then the last columns of this one.
+    const uint back = p.overlap != 0 && p.before + b > 0 ? p.ratio : 0, rows = back + p.ratio;
+    vec2 x[EACH];
+    float sum = 0.0;
+    [[unroll]] for (uint e = 0; e < EACH; ++e) {
+        const uint d = 2 * (id + 256 * e);
+        vec2 top = vec2(NONE), acc = vec2(0.0), total = vec2(0.0);
+        if (d < DIM) {
+            const uint d1 = min(d + 1, DIM - 1);
+            for (uint r = 0; r < rows; r += BATCH) {
+                vec2 vs[BATCH], gs[BATCH];
+                [[unroll]] for (uint i = 0; i < BATCH; ++i) {
+                    const uint at = min(r + i, rows - 1), row = (own - back + at) * width + (p.overlap != 0 && at >= back ? DIM : 0);
+                    vs[i] = vec2(v[row + d], v[row + d1]);
+                    gs[i] = vec2(g[row + d], g[row + d1]);
+                }
+                vec2 most = top;
+                [[unroll]] for (uint i = 0; i < BATCH; ++i) most = max(most, gs[i]);
+                const vec2 fade = exp(max(top - most, vec2(-200.0)));
+                top = most;
+                vec2 add = vec2(0.0), weights = vec2(0.0);
+                [[unroll]] for (uint i = 0; i < BATCH; ++i) {
+                    const vec2 w = r + i < rows ? exp(max(gs[i] - top, vec2(-200.0))) : vec2(0.0);
+                    add = fma(w, vs[i], add);
+                    weights += w;
+                }
+                acc = fma(acc, fade, add);
+                total = fma(total, fade, weights);
+            }
+            acc /= total;
+        }
+        if (d + 1 >= DIM) acc.y = 0.0;
+        x[e] = acc;
+        sum += dot(acc, acc);
+    }
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) squares[gl_SubgroupID] = sum;
+    barrier();
+    sum = 0.0;
+    for (uint s = 0; s < gl_NumSubgroups; ++s) sum += squares[s];
+    const float size = sqrt(sum / float(DIM) + p.eps);
+    [[unroll]] for (uint e = 0; e < EACH; ++e) {
+        const uint d = 2 * (id + 256 * e);
+        if (d >= DIM) continue;
+        vec2 y = x[e] / size * vec2(norm[d], norm[min(d + 1, DIM - 1)]);
+        if (d >= DIM - p.rot) {
+            const vec2 t = turn[b * (p.rot / 2) + (d - (DIM - p.rot)) / 2];
+            y = vec2(y.x * t.x - y.y * t.y, y.x * t.y + y.y * t.x);
+        }
+        c[b * DIM + d] = y.x;
+        if (d + 1 < DIM) c[b * DIM + d + 1] = y.y;
+    }
+}

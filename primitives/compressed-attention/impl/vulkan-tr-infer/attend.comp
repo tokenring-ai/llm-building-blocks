@@ -1,0 +1,427 @@
+#version 460
+// `attend` and `attend_bf16` of compressed attention (../../SPEC.md) on float16 cooperative matrices with float32 sums.
+//
+// A workgroup takes one token, some of its query heads and a piece of the rows it reads (the window, then the picks), and walks
+// over the piece once: logits, exponentials and the weighted sum of the rows, STEP rows at a time. A row is key and value
+// in one and the same for all heads, so it is in shared memory once. attend_join.comp adds the pieces up.
+//
+// For `attend` the operands are exact or good to about float32's precision although they are float16: a query or a weight is
+// the sum of two float16 numbers, x = high + low, and so is a float32 row and a Q8_0 row (exactly, it has 19 bits); a
+// float16 or bfloat16 number is one. The products of the parts add up in the same sums. (Of two low parts the product is
+// left out; it is below 2^-22 of the whole.) Before it is split, a query is scaled by a power of two that brings its largest
+// channel near float16's largest; rows of the types that float16 cannot hold likewise, a step at a time.
+// For `attend_bf16` (ROUNDED) queries, rows and weights are rounded to bfloat16 as the operation says. Scaled like that a
+// float16 holds a bfloat16 number exactly, if it is not below 2^-28 of the largest one.
+//
+// The sums of a head have a power of two in front, at least as large as the largest exponential so far, and growing it is
+// exact. ROUNDED it is the largest exponential itself, tile by tile, because the operation rounds weights relative to that.
+//
+// A subgroup has 16 heads and 64 of their channels; WIDE subgroups have the same heads. Each computes its channels' part of
+// the logits, then the exponentials of its share of the rows, and then its channels of the sums.
+//
+// Needs subgroups of exactly 32, float16 cooperative matrices of 16 x 16 x 16 with float32 results, float16 numbers that keep
+// their subnormals, and buffer device addresses. Dispatch (m * ceil(heads / (16 * SUBGROUPS / WIDE)), 1, pieces).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);  // DenormPreserve
+
+const uint F32 = 0, F16 = 1, Q8_0 = 8, BF16 = 30;  // ggml's numbers
+layout(constant_id = 0) const uint TYPE = 0;       // of the rows
+layout(constant_id = 1) const uint DIM = 512;      // channels of a head, a multiple of 16 up to 512
+layout(constant_id = 2) const uint WIDE = 8;       // DIM / 64, rounded up to 1, 2, 4 or 8
+layout(constant_id = 3) const uint SUBGROUPS = 8;  // a multiple of WIDE
+layout(constant_id = 4) const uint STEP = 16;      // 16 or 32
+layout(constant_id = 6) const bool ROUNDED = false;  // attend_bf16
+layout(constant_id = 7) const uint ROW_PARTS = 2;    // of a row: 2 for `attend` with float32 or Q8_0, else 1
+layout(local_size_x_id = 5) in;                    // 32 * SUBGROUPS
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Rows { uvec4 w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+layout(push_constant) uniform Push {
+    uvec2 kv, ckv, kv_scales, ckv_scales;  // addresses of the cache [cap][DIM] and [blocks][DIM]; Q8_0: codes, and scales [..][DIM / 32]
+    uint m, k, heads, cap;
+    uint piece;      // rows in a piece, a multiple of STEP; not used by attend_bf16
+    uint pieces;
+    uint from_sink;  // 1: the only piece starts with the sink (attend_bf16 with parts = 0)
+    float scale;     // times log2(e) for `attend`: its logits count in powers of two
+} p;
+layout(set = 0, binding = 0) readonly buffer Query { float query[]; };  // [m][heads][DIM]
+layout(set = 0, binding = 1) readonly buffer Sink { float sink[]; };    // [heads]
+layout(set = 0, binding = 2) readonly buffer Span { ivec2 span[]; };    // [m]
+layout(set = 0, binding = 3) readonly buffer Picks { uint picks[]; };   // [m][k]
+layout(set = 0, binding = 4) readonly buffer Count { uint count[]; };   // [m]
+layout(set = 0, binding = 5) writeonly buffer Part { float part_[]; };  // [pieces][m][heads][DIM]
+layout(set = 0, binding = 6) writeonly buffer Heads { vec2 heads[]; };  // [pieces][m][heads]: exponent, sum of the weights
+
+const float NOTHING = -1e30;  // the exponent of a sum that has seen nothing yet
+const float HIDDEN = -3e30;   // the logit of a place without a row
+const float LOG2_E = 1.4426950408889634;
+
+const uint WIDTH = 64 * WIDE, GROUPS = SUBGROUPS / WIDE, HALF = STEP / 2;
+const uint OWN = HALF / WIDE > 2 ? HALF / WIDE : 2u;  // exponentials of a lane; with many subgroups some have none
+const uint PARTS = ROUNDED ? 1u : 2u;    // of a query and of a weight
+const bool LIFTED = ROUNDED || TYPE != F16;  // scaled to fit into float16
+const uint SUMS = ROUNDED && STEP == 32 ? 2u : 1u;                     // of a step: tiles have a maximum each
+const uint CHUNKS = HALF * WIDTH / 8;                                // of 2 rows and 8 channels
+const uint EACH = (CHUNKS + 32 * SUBGROUPS - 1) / (32 * SUBGROUPS);  // an invocation's
+// Rows are longer than their contents: shared memory has banks, and rows at multiples of 128 bytes would meet in them.
+const uint ROW = WIDTH / 2 + 4, LOGIT_ROW = STEP + 4, WEIGHT_ROW = STEP / 2 + 4;
+
+// The caller has to see that all this is within maxComputeSharedMemorySize: more hangs some GPUs without a word.
+shared uint rows[ROW_PARTS * STEP * ROW];              // [part][row][channel], pairs of float16
+shared uint weights[GROUPS * PARTS * 16 * WEIGHT_ROW];  // [heads][part][head][row], the same; first a part of the queries
+shared float logits[SUBGROUPS * 16 * LOGIT_ROW];       // [subgroup][head][row]
+shared uint peaks[SUBGROUPS * 32];
+shared float undo[ROUNDED ? SUBGROUPS * 32 : 1];       // what takes the weights of a tile back
+shared float number[256];
+
+#define MATRIX(T, USE) coopmat<T, gl_ScopeSubgroup, 16, 16, gl_MatrixUse##USE>
+const uint ELEMENTS = 8;  // of a matrix, that an invocation of 32 holds
+
+// Plain accesses of shared memory. GLSL makes each one available to or visible in the whole workgroup by itself, for which
+// AMD's compiler waits after every instruction; here `meet` does it once for all.
+spirv_instruction(id = 62) void put(spirv_by_reference uint to, uint x, spirv_literal int operands);
+spirv_instruction(id = 62) void put(spirv_by_reference float to, float x, spirv_literal int operands);
+spirv_instruction(id = 61) float get(spirv_by_reference float from, spirv_literal int operands);
+const int SHARED = 0x20;  // NonPrivatePointer
+void meet() {
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
+                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+}
+
+float from_half(uint h) {  // by hand: the built-in conversion may take subnormal numbers for zero
+    const uint a = h & 0x7fffu;
+    const float v = a < 0x400u ? float(a) / 16777216.0 : uintBitsToFloat((a << 13) + 0x38000000u);
+    return (h & 0x8000u) != 0 ? -v : v;
+}
+float power(float e) { return uintBitsToFloat(uint(int(max(e, -127.0)) + 127) << 23); }  // 2^e for e <= 127, 0 below 2^-126
+float times(int e) { return uintBitsToFloat(uint(e + 127) << 23); }
+// The power of two that brings a peak into [2^14, 2^15), as an exponent, within what a float32 can be.
+int lift(uint peak) { return clamp(14 - (int(peak >> 23 & 255) - 127), -126, 126); }
+// x at 11 significant bits, which a float16 holds. By hand: compilers take float(float16_t(x)) for x and lose the rest.
+float upper(float x) { return uintBitsToFloat((floatBitsToUint(x) + 0x1000u) & 0xffffe000u); }
+vec2 upper(vec2 x) { return uintBitsToFloat((floatBitsToUint(x) + 0x1000u) & 0xffffe000u); }
+vec4 upper(vec4 x) { return uintBitsToFloat((floatBitsToUint(x) + 0x1000u) & 0xffffe000u); }
+// To bfloat16, halves to even.
+vec2 nearest(vec2 x) { const uvec2 u = floatBitsToUint(x); return uintBitsToFloat((u + 0x7fffu + (u >> 16 & 1u)) & 0xffff0000u); }
+vec4 nearest(vec4 x) { const uvec4 u = floatBitsToUint(x); return uintBitsToFloat((u + 0x7fffu + (u >> 16 & 1u)) & 0xffff0000u); }
+
+struct Raw { uint w[8], scale; };  // eight channels of a row as they are stored
+
+// Two buffers without a branch: the address is chosen, not the load.
+Raw fetch(bool window, uint row, uint channel) {
+    Raw r;
+    const uint at = row * DIM + channel;
+    const uvec2 from = window ? p.kv : p.ckv;
+    if (TYPE == Q8_0) {
+        r.w[0] = Words(from).w[at / 4];
+        r.w[1] = Words(from).w[at / 4 + 1];
+        r.scale = Words(window ? p.kv_scales : p.ckv_scales).w[at / 64] >> (at / 32 % 2 * 16) & 0xffffu;
+    } else {
+        const uvec4 a = Rows(from).w[TYPE == F32 ? at / 4 : at / 8];
+        uvec4 b = uvec4(0);
+        if (TYPE == F32) b = Rows(from).w[at / 4 + 1];
+        [[unroll]] for (uint i = 0; i < 4; ++i) { r.w[i] = a[i]; r.w[4 + i] = b[i]; }
+    }
+    return r;
+}
+// A bound of their magnitudes, as the bits of a float32.
+uint peak_of(Raw r) {
+    if (TYPE == Q8_0) return floatBitsToUint(from_half(r.scale & 0x7fffu) * 128.0);
+    uint peak = 0;
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        if (TYPE == F32) peak = max(peak, r.w[i] & 0x7fffffffu);
+        else if (i < 4 && TYPE == BF16) peak = max(peak, max(r.w[i] & 0x7fff0000u, r.w[i] << 16 & 0x7fff0000u));
+        else if (i < 4) peak = max(peak, floatBitsToUint(from_half(max(r.w[i] >> 16 & 0x7fffu, r.w[i] & 0x7fffu))));
+    }
+    return peak;
+}
+// Channels i and i + 1.
+vec2 pair_of_channels(Raw r, uint i) {
+    if (TYPE == F32) return uintBitsToFloat(uvec2(r.w[i], r.w[i + 1]));
+    if (TYPE == F16) return vec2(from_half(r.w[i / 2] & 0xffffu), from_half(r.w[i / 2] >> 16));
+    if (TYPE == BF16) return uintBitsToFloat(uvec2(r.w[i / 2] << 16, r.w[i / 2] & 0xffff0000u));
+    const int w = int(r.w[i / 4]), at = int(i % 4 * 8);
+    return from_half(r.scale) * vec2(bitfieldExtract(w, at, 8), bitfieldExtract(w, at + 8, 8));
+}
+
+Raw raw[2 * EACH];
+uint row_of[2 * EACH];  // rows to fetch next
+bool in_window[2 * EACH];
+
+void look_up(uint id, uint token, uint j, uint end, int first, uint window) {
+    [[unroll]] for (uint i = 0; i < EACH; ++i) {
+        const uint at = (id + 32 * SUBGROUPS * i) % HALF * 2;
+        [[unroll]] for (uint h = 0; h < 2; ++h) {
+            const uint r = min(j + at + h, end - 1);  // past the end the last one once more: its weight will be zero
+            in_window[2 * i + h] = r < window;
+            const uint pick = picks[token * p.k + (r < window ? 0 : r - window)];
+            row_of[2 * i + h] = r < window ? (uint(first) + r) % p.cap : pick;
+        }
+    }
+}
+// The loads of the next step are on their way while this one is computed. For that there is no condition around them or
+// between them and the end of the step: AMD's compiler would wait for them early, or put them off until the end.
+void fetch_step(uint id) {
+    [[unroll]] for (uint i = 0; i < EACH; ++i) {
+        const uint channel = min((id + 32 * SUBGROUPS * i) / HALF * 8, DIM - 8);
+        [[unroll]] for (uint h = 0; h < 2; ++h) raw[2 * i + h] = fetch(in_window[2 * i + h], row_of[2 * i + h], channel);
+    }
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, id = sg * 32 + lane;
+    const uint r = lane / 2, second = lane % 2, set = sg / WIDE, share = sg % WIDE;
+    const uint tiles = gl_NumWorkGroups.x / p.m, token = gl_WorkGroupID.x / tiles, r0 = gl_WorkGroupID.x % tiles * 16 * GROUPS;
+    const uint mine = r0 + set * 16 + r;
+    const bool live = mine < p.heads;
+    const int first = span[token].x;
+    const uint window = uint(max(span[token].y - first + 1, 0));  // rows of it
+    const uint all = window + count[token];
+    // attend_bf16 cuts each token's own number of tiles into `pieces` parts.
+    const uint piece = ROUNDED ? max(((all + 15) / 16 + p.pieces - 1) / p.pieces, 1) * 16 : p.piece;
+    const uint begin = gl_WorkGroupID.z * piece, end = min(begin + piece, all);
+
+    // Which elements of a matrix an invocation holds is not specified: ask, with a matrix of the elements' numbers.
+    [[unroll]] for (uint i = 0; i < 8; ++i)
+        if (sg == i % SUBGROUPS) put(number[i * 32 + lane], float(i * 32 + lane), SHARED);
+    meet();
+    MATRIX(float, Accumulator) numbers;
+    coopMatLoad(numbers, number, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    uint er[ELEMENTS], ec[ELEMENTS];
+    [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) {
+        er[e] = uint(numbers[e]) / 16;
+        ec[e] = uint(numbers[e]) % 16;
+    }
+
+    // The queries in parts
+    MATRIX(float16_t, A) q[4][PARTS];
+    float down;  // what undoes the scaling
+    {
+        vec4 x[8];
+        const uint row = (token * p.heads + min(mine, p.heads - 1)) * DIM;
+        uint peak = 0;
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            const uint c = share * 64 + second * 32 + 4 * i, at = row + min(c, DIM - 4);
+            x[i] = vec4(query[at], query[at + 1], query[at + 2], query[at + 3]);
+            if (!live || c >= DIM) x[i] = vec4(0.0);
+            if (ROUNDED) x[i] = nearest(x[i] * p.scale);
+            const vec4 a = abs(x[i]);
+            peak = max(peak, floatBitsToUint(max(max(a.x, a.y), max(a.z, a.w))));
+        }
+        put(peaks[id], peak, SHARED);
+        meet();
+        [[unroll]] for (uint i = 0; i < 2 * WIDE; ++i)  // over all channels: the subgroups' logits are added up
+            peak = max(peak, peaks[(set * WIDE + i / 2) * 32 + 2 * r + i % 2]);
+        const int e = lift(peak);
+        down = times(-e);
+        [[unroll]] for (uint c = 0; c < 4; ++c)
+            [[unroll]] for (uint part = 0; part < PARTS; ++part) {
+                if (c / 2 == second)
+                    [[unroll]] for (uint i = 0; i < 4; ++i) {
+                        const vec4 v = x[c % 2 * 4 + i] * times(e);
+                        const f16vec4 h = f16vec4(ROUNDED ? v : part == 0 ? upper(v) : v - upper(v));
+                        put(logits[sg * 128 + r * 8 + 2 * i], uintBitsToFloat(packFloat2x16(h.xy)), SHARED);
+                        put(logits[sg * 128 + r * 8 + 2 * i + 1], uintBitsToFloat(packFloat2x16(h.zw)), SHARED);
+                    }
+                meet();
+                coopMatLoad(q[c][part], logits, sg * 128, 8, gl_CooperativeMatrixLayoutRowMajor);
+                meet();
+            }
+    }
+
+    float sums[4][ELEMENTS];
+    [[unroll]] for (uint c = 0; c < 4; ++c)
+        [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) sums[c][e] = 0.0;
+    float exponent = NOTHING, total = 0.0;
+    if (p.from_sink != 0) {
+        const float s = sink[min(mine, p.heads - 1)];
+        if (live && s > NOTHING) {
+            exponent = s;
+            total = lane % 2 == 0 && share == 0 ? 1.0 : 0.0;
+        }
+    }
+
+    if (begin < end) {
+        look_up(id, token, begin, end, first, window);
+        fetch_step(id);
+        look_up(id, token, begin + STEP, end, first, window);
+    }
+
+    for (uint j = begin; j < end; j += STEP) {
+        float up = 1.0, down_rows = 1.0;
+        if (LIFTED) {
+            uint a = 0;
+            [[unroll]] for (uint i = 0; i < 2 * EACH; ++i) a = max(a, peak_of(raw[i]));
+            a = subgroupMax(a);
+            if (lane == 0) put(peaks[sg], a, SHARED);
+        }
+        meet();
+        if (LIFTED) {
+            uint a = 0;
+            [[unroll]] for (uint i = 0; i < SUBGROUPS; ++i) a = max(a, peaks[i]);
+            up = times(lift(a));
+            down_rows = times(-lift(a));
+        }
+        [[unroll]] for (uint i = 0; i < EACH; ++i) {
+            // From lane to lane the row changes first: then a subgroup writes to different banks of the shared memory.
+            const uint chunk = id + 32 * SUBGROUPS * i, at = chunk % HALF * 2, channel = chunk / HALF * 8;
+            if (chunk < CHUNKS)
+                [[unroll]] for (uint h = 0; h < 2; ++h)
+                    [[unroll]] for (uint c = 0; c < 8; c += 2) {
+                        const uint to = (at + h) * ROW + channel / 2 + c / 2;
+                        if (!LIFTED) {
+                            put(rows[to], raw[2 * i + h].w[c / 2], SHARED);
+                            continue;
+                        }
+                        vec2 x = pair_of_channels(raw[2 * i + h], c);
+                        if (ROUNDED) x = nearest(x);
+                        x = channel < DIM ? x * up : vec2(0.0);
+                        put(rows[to], packFloat2x16(f16vec2(ROW_PARTS == 2 ? upper(x) : x)), SHARED);
+                        if (ROW_PARTS == 2) put(rows[(ROW_PARTS - 1) * STEP * ROW + to], packFloat2x16(f16vec2(x - upper(x))), SHARED);
+                    }
+        }
+        meet();
+        fetch_step(id);  // arrives while this step is computed
+        look_up(id, token, j + 2 * STEP, end, first, window);
+
+        // This subgroup's part of the logits. What a matrix unit adds to a large sum it may cut off: 16 channels at a time.
+        [[unroll]] for (uint t = 0; t < STEP / 16; ++t) {
+            MATRIX(float, Accumulator) s = MATRIX(float, Accumulator)(0.0);
+            [[unroll]] for (uint c = 0; c < 4; ++c) {
+                const uint channel = share * 64 + 16 * c;
+                if (DIM == WIDTH || channel < DIM) {
+                    MATRIX(float, Accumulator) some = MATRIX(float, Accumulator)(0.0);
+                    MATRIX(float16_t, B) k;
+                    if (ROW_PARTS == 2) {
+                        coopMatLoad(k, rows, ((ROW_PARTS - 1) * STEP + 16 * t) * ROW + channel / 2, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+                        some = coopMatMulAdd(q[c][0], k, some);
+                    }
+                    coopMatLoad(k, rows, 16 * t * ROW + channel / 2, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+                    if (PARTS == 2) some = coopMatMulAdd(q[c][PARTS - 1], k, some);
+                    s = s + coopMatMulAdd(q[c][0], k, some);
+                }
+            }
+            coopMatStore(s, logits, sg * 16 * LOGIT_ROW + 16 * t, LOGIT_ROW, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        meet();
+
+        // Exponentials, as (pairs of) float16 times 2^15
+        {
+            float logit[HALF], most = NOTHING;  // those whose exponentials it computes come first
+            [[unroll]] for (uint i = 0; i < HALF; ++i) logit[i] = 0.0;
+            [[unroll]] for (uint w = 0; w < WIDE; ++w)  // all subgroups in the same order: they must agree to the bit
+                [[unroll]] for (uint i = 0; i < HALF; ++i)
+                    logit[i] += get(logits[((set * WIDE + w) * 16 + r) * LOGIT_ROW + second * HALF + (i + share * OWN) % HALF], SHARED);
+            [[unroll]] for (uint i = 0; i < HALF; ++i) {
+                const uint at = j + second * HALF + (i + share * OWN) % HALF;
+                logit[i] = live && at < end ? logit[i] * down * down_rows : HIDDEN;
+                if (!ROUNDED) logit[i] *= p.scale;
+                most = max(most, logit[i]);
+            }
+            const float other = subgroupShuffleXor(most, 1);
+            const float tile = STEP == 16 ? max(most, other) : most;  // the largest logit of this lane's tile
+            float shrink, later = 1.0;  // `later`: from the exponent of this lane's rows to that of the whole step
+            if (!ROUNDED) {
+                most = max(exponent, ceil(max(most, other)));
+                shrink = power(exponent - most);
+                exponent = most;
+            } else if (STEP == 16) {
+                most = max(exponent, max(most, other));
+                shrink = exp(max(exponent - most, -100.0));
+                exponent = most;
+            } else {  // a lane has a tile of its own
+                const float one = max(exponent, second == 0 ? most : other), two = max(one, second == 0 ? other : most);
+                shrink = exp(max((second == 0 ? exponent : one) - (second == 0 ? one : two), -100.0));
+                total *= exp(max(exponent - two, -100.0));
+                later = exp(max((second == 0 ? one : two) - two, -100.0));
+                most = second == 0 ? one : two;
+                exponent = two;
+            }
+            // Where the sink or an earlier row takes nearly all, a tile's weights may all be too small for a float16: they get
+            // a power of two of their own.
+            float up_weights = 32768.0;
+            if (ROUNDED) {
+                const int far = int(clamp(floor((most - tile) * LOG2_E), 0.0, 100.0));
+                up_weights = times(15 + far);
+                put(undo[id], times(-15 - far), SHARED);
+            }
+            float add = 0.0;
+            if (share * OWN < HALF)
+                [[unroll]] for (uint i = 0; i < OWN; i += 2) {
+                    const vec2 l = vec2(logit[i], logit[i + 1]) - most;
+                    vec2 w = ROUNDED ? exp(max(l, -100.0)) : exp2(max(l, -200.0));
+                    w = mix(w, vec2(0.0), lessThan(l, vec2(-1e29)));
+                    add += w.x + w.y;
+                    if (ROUNDED) w = nearest(w);
+                    w *= up_weights;
+                    const uint to = second * (HALF / 2) + (share * OWN + i) / 2;
+                    put(weights[(set * PARTS * 16 + r) * WEIGHT_ROW + to], packFloat2x16(f16vec2(ROUNDED ? w : upper(w))), SHARED);
+                    if (PARTS == 2) put(weights[(set * PARTS * 16 + 16 + r) * WEIGHT_ROW + to], packFloat2x16(f16vec2(w - upper(w))), SHARED);
+                }
+            total = ROUNDED && STEP == 32 ? fma(add, later, total) : fma(total, shrink, add);
+            put(peaks[id], floatBitsToUint(shrink), SHARED);
+        }
+        meet();
+
+        // Weights times rows, a new sum for each step
+        {
+            MATRIX(float16_t, A) w[PARTS][STEP / 16];
+            [[unroll]] for (uint part = 0; part < PARTS; ++part)
+                [[unroll]] for (uint t = 0; t < STEP / 16; ++t)
+                    coopMatLoad(w[part][t], weights, (set * PARTS + part) * 16 * WEIGHT_ROW + 8 * t, WEIGHT_ROW, gl_CooperativeMatrixLayoutRowMajor);
+            float shrink[SUMS][ELEMENTS];
+            [[unroll]] for (uint n = 0; n < SUMS; ++n)
+                [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) shrink[n][e] = uintBitsToFloat(peaks[sg * 32 + 2 * er[e] + n]);
+            float down_weights[SUMS][ELEMENTS];
+            [[unroll]] for (uint n = 0; n < SUMS; ++n)
+                [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) down_weights[n][e] = ROUNDED ? undo[sg * 32 + 2 * er[e] + n] : 1.0 / 32768.0;
+            [[unroll]] for (uint c = 0; c < 4; ++c) {
+                const uint channel = share * 64 + 16 * c;
+                if (DIM == WIDTH || channel < DIM) {
+                    MATRIX(float, Accumulator) s = MATRIX(float, Accumulator)(0.0);
+                    [[unroll]] for (uint t = 0; t < STEP / 16; ++t) {
+                        MATRIX(float16_t, B) v;
+                        if (ROW_PARTS == 2) {
+                            coopMatLoad(v, rows, ((ROW_PARTS - 1) * STEP + 16 * t) * ROW + channel / 2, ROW, gl_CooperativeMatrixLayoutRowMajor);
+                            s = coopMatMulAdd(w[0][t], v, s);
+                        }
+                        coopMatLoad(v, rows, 16 * t * ROW + channel / 2, ROW, gl_CooperativeMatrixLayoutRowMajor);
+                        if (PARTS == 2) s = coopMatMulAdd(w[PARTS - 1][t], v, s);
+                        s = coopMatMulAdd(w[0][t], v, s);
+                        if (SUMS == 2 || t == STEP / 16 - 1) {
+                            [[unroll]] for (uint e = 0; e < ELEMENTS; ++e)
+                                sums[c][e] = fma(sums[c][e], shrink[SUMS == 2 ? t : 0][e], s[e] * down_weights[SUMS == 2 ? t : 0][e] * down_rows);
+                            s = MATRIX(float, Accumulator)(0.0);
+                        }
+                    }
+                }
+            }
+        }
+        if (LIFTED) meet();  // `peaks` has the shrinks until here
+    }
+
+    const uint row0 = (gl_WorkGroupID.z * p.m + token) * p.heads;
+    [[unroll]] for (uint c = 0; c < 4; ++c)
+        [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) {
+            const uint head = r0 + set * 16 + er[e], channel = share * 64 + 16 * c + ec[e];
+            if (head < p.heads && channel < DIM) part_[(row0 + head) * DIM + channel] = sums[c][e];
+        }
+    total += subgroupShuffleXor(total, 1);
+    meet();
+    if (second == 0) put(logits[sg * 16 + r], total, SHARED);
+    meet();
+    if (share == 0 && second == 0 && live) {
+        float whole = 0.0;
+        [[unroll]] for (uint w = 0; w < WIDE; ++w) whole += logits[(sg + w) * 16 + r];
+        heads[row0 + mine] = vec2(exponent, whole);
+    }
+}

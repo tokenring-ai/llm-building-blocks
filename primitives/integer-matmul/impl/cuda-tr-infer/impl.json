@@ -1,0 +1,17 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "From strips of 16 rows: float32 or 8-bit digits with dp4a for a few tokens; tensor cores in bfloat16, float16 or int8 for batches",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-model/src/cuda/projection_fp.cu (the integer-group kinds) with projection_fp.h, q8_act.cuh, pdl.cuh and cuda_common.cuh, and for the strips crates/tr-kernels/src/code_strips.rs, all at af2e2fc55 (MIT): fp_gemv_strip, ig_gemv_q8, fp_f16_rows, fp_tile, fp_q8_quantize, fp_gather_columns and sum_splits with the rules that share out the work, for one matrix a call and with the scratch memory given by the caller; mul for a few tokens and mul_f16 give the original's bits. Changed: with 8-bit digits, the zero point is taken from each step's integer sum before it is scaled, for the original loses digits where one column is far larger than the others; more loads in flight for one token and fewer for several in float32, codes read as the strips hold them, the limit from which mul uses the tensor cores. New here: tile_f32, mul for batches, because the original's tile (fp_mma) holds each activation as two bfloat16 numbers and is not exact to float32; it has fp_tile's shape and takes three. And mul_a8. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"k": {"multiple_of": 32}, "m": {"max": 65528}},
+    "mul_q8x1_offset": {"k": {"multiple_of": 32}, "m": {"max": 65528}},
+    "mul_q8x2": {"k": {"multiple_of": 32}, "m": {"max": 65528}},
+    "mul_f16": {"k": {"multiple_of": 32}, "m": {"max": 65528}},
+    "mul_a8": {"k": {"multiple_of": 32, "max": 65536}, "format": {"values": [3]}, "zeros": {"values": [0]}, "m": {"max": 65528}}
+  }
+}

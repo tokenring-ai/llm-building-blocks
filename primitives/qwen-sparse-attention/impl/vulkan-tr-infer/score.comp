@@ -1,0 +1,102 @@
+#version 460
+// `score` and `score_bf16` of Qwen's sparse attention (../../SPEC.md) for a few tokens, or for a number of heads the other
+// two forms do not take. Vulkan 1.1 and subgroups of exactly 32.
+//
+// Workgroup (b, t) scores token t against 128 keys. An invocation multiplies HI heads by 8 keys, so that each value it reads
+// from shared memory is used 8 times or HI times. Queries and keys pass through shared memory 16 channels at a time: with
+// all channels there, few workgroups would fit side by side.
+//
+// Dispatch (ceil(blocks / 128), m, 1).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint HI = 1;          // ceil(heads / 8), at most 16
+layout(constant_id = 1) const bool ROUNDED = false;  // score_bf16
+layout(push_constant) uniform Push { uint m, blocks, ratio, heads, dim; } p;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };             // [m][heads][dim]
+layout(set = 0, binding = 1) readonly buffer Keys { float keys[]; };       // [blocks][dim]
+layout(set = 0, binding = 2) readonly buffer Visible { int visible[]; };   // [m]
+layout(set = 0, binding = 3) writeonly buffer Scores { float scores[]; };  // [m][blocks]
+
+const uint TILE = 128;
+// 512 HI + 2,048 bytes
+shared vec4 sq[4][HI * 8];  // [channel / 4][head]
+shared vec4 sk[4][TILE];    // [channel / 4][key]
+const float NONE = -1.0 / 0.0;
+
+vec4 number(vec4 x) {
+    if (!ROUNDED) return x;
+    const uvec4 u = floatBitsToUint(x);
+    return uintBitsToFloat((u + 0x7fffu + (u >> 16 & 1u)) & 0xffff0000u);  // halves to even
+}
+
+// Loads are at clamped indices, not behind conditions: a branch around each would make every load wait for the one before.
+vec4 query(uint t, uint h, uint d) {
+    vec4 v;
+    [[unroll]] for (uint i = 0; i < 4; ++i) v[i] = q[(t * p.heads + min(h, p.heads - 1)) * p.dim + min(d + i, p.dim - 1)];
+    return h < p.heads ? number(v) : vec4(0);  // channels past dim are cleared in the keys
+}
+vec4 key(uint b, uint d) {
+    vec4 v;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const float x = keys[min(b, p.blocks - 1) * p.dim + min(d + i, p.dim - 1)];
+        v[i] = d + i < p.dim ? x : 0.0;
+    }
+    return number(v);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, id = gl_SubgroupID * 32 + lane;
+    const uint t = gl_WorkGroupID.y, first = gl_WorkGroupID.x * TILE, whole = uint(visible[t]) / p.ratio;
+    if (first >= whole) {
+        if (first + id < p.blocks) scores[t * p.blocks + first + id] = NONE;
+        return;
+    }
+    const uint head = lane & 7, key0 = id & ~7u;  // heads head + 8 i, keys key0 .. key0 + 7
+    float dot_[HI][8];
+    [[unroll]] for (uint i = 0; i < HI; ++i)
+        [[unroll]] for (uint j = 0; j < 8; ++j) dot_[i][j] = 0.0;
+    for (uint d = 0; d < p.dim; d += 16) {
+        // eight lanes on 32 neighbouring values
+        [[unroll]] for (uint i = 0; i < (HI + 3) / 4; ++i) {
+            const uint e = 128 * i + id;
+            if (e < HI * 32) sq[e & 3][e >> 2] = query(t, e >> 2, d + 4 * (e & 3));
+        }
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const uint e = 128 * i + id;
+            sk[e & 3][e >> 2] = key(first + (e >> 2), d + 4 * (e & 3));
+        }
+        barrier();
+        [[unroll]] for (uint s = 0; s < 4; ++s) {
+            vec4 k[8];
+            [[unroll]] for (uint j = 0; j < 8; ++j) k[j] = sk[s][key0 + j];
+            [[unroll]] for (uint i = 0; i < HI; ++i) {
+                const vec4 v = sq[s][head + 8 * i];
+                // Of rounded numbers the products are exact: four of them add up to nearly their exact sum. max() changes nothing, but
+                // keeps AMD's compiler from putting the products back into one chain; `precise` gets lost when loops are unrolled.
+                [[unroll]] for (uint j = 0; j < 8; ++j) {
+                    const float four = fma(v.w, k[j].w, fma(v.z, k[j].z, fma(v.y, k[j].y, ROUNDED ? v.x * k[j].x : fma(v.x, k[j].x, dot_[i][j]))));
+                    dot_[i][j] = ROUNDED ? dot_[i][j] + max(four, -3e38) : four;
+                }
+            }
+        }
+        barrier();
+    }
+    float s[8];
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        s[j] = 0.0;
+        [[unroll]] for (uint i = 0; i < HI; ++i) s[j] += max(dot_[i][j], 0.0);
+    }
+    // The sums over the 8 lanes that share these keys, all at once: each round halves the number a lane still
+    // works on, and the lane of number j ends with key j.
+#define ROUND(COUNT, STRIDE)                                                                     \
+    [[unroll]] for (uint j = 0; j < COUNT; ++j) {                                                \
+        const bool odd = (lane & STRIDE) != 0;                                                   \
+        const float a = s[2 * j], b = s[2 * j + 1];                                              \
+        s[j] = (odd ? b : a) + subgroupShuffleXor(odd ? a : b, STRIDE);                          \
+    }
+    ROUND(4, 1u) ROUND(2, 2u) ROUND(1, 4u)
+    const uint at = first + id;
+    if (at < p.blocks) scores[t * p.blocks + at] = at < whole ? s[0] : NONE;
+}

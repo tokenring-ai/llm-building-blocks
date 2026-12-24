@@ -1,0 +1,438 @@
+{
+ "implementation": "cpu-tr-infer",
+ "source_sha256": "1bab9e19ddf380267c700b981d0f01ac774e9fef629e38a5d90f5e2d7779cf5e",
+ "date": "2026-12-24",
+ "hardware": {
+  "cpu": "Intel(R) Xeon(R) CPU Max 9470"
+ },
+ "largest_error": {
+  "experts": {
+   "y": 9.994668002082189e-07
+  },
+  "experts_quant": {
+   "y": 1.2114555719161648e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 12
+   },
+   "calls_per_batch": 8,
+   "median_us": 2775.855,
+   "min_us": 2632.433,
+   "max_us": 3007.152
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 12
+   },
+   "calls_per_batch": 1,
+   "median_us": 26312.663,
+   "min_us": 26216.053,
+   "max_us": 31579.277
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 12
+   },
+   "calls_per_batch": 1,
+   "median_us": 149187.768,
+   "min_us": 148542.536,
+   "max_us": 183926.916
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 8
+   },
+   "calls_per_batch": 8,
+   "median_us": 2611.137,
+   "min_us": 2602.128,
+   "max_us": 2903.613
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 8
+   },
+   "calls_per_batch": 1,
+   "median_us": 34312.437,
+   "min_us": 34119.08,
+   "max_us": 35276.457
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 8
+   },
+   "calls_per_batch": 1,
+   "median_us": 162356.875,
+   "min_us": 162148.486,
+   "max_us": 162664.786
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 12
+   },
+   "calls_per_batch": 1,
+   "median_us": 27368.854,
+   "min_us": 27296.777,
+   "max_us": 27522.005
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 2,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 12
+   },
+   "calls_per_batch": 1,
+   "median_us": 43151.401,
+   "min_us": 42921.161,
+   "max_us": 45515.46
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 32,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 12
+   },
+   "calls_per_batch": 1,
+   "median_us": 201235.237,
+   "min_us": 201035.258,
+   "max_us": 201924.979
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 16,
+   "median_us": 2225.681,
+   "min_us": 2224.462,
+   "max_us": 2240.884
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 1,
+   "median_us": 25176.709,
+   "min_us": 25156.486,
+   "max_us": 25327.141
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 1,
+   "median_us": 143235.755,
+   "min_us": 143088.11,
+   "max_us": 146944.892
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 30
+   },
+   "calls_per_batch": 8,
+   "median_us": 3990.032,
+   "min_us": 3921.994,
+   "max_us": 4153.712
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 30
+   },
+   "calls_per_batch": 1,
+   "median_us": 44553.413,
+   "min_us": 44394.046,
+   "max_us": 44716.571
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 30
+   },
+   "calls_per_batch": 1,
+   "median_us": 198387.232,
+   "min_us": 198168.839,
+   "max_us": 202422.531
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 14
+   },
+   "calls_per_batch": 8,
+   "median_us": 2873.93,
+   "min_us": 2858.298,
+   "max_us": 2902.057
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 14
+   },
+   "calls_per_batch": 1,
+   "median_us": 29139.95,
+   "min_us": 28967.131,
+   "max_us": 29430.803
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 14
+   },
+   "calls_per_batch": 1,
+   "median_us": 155027.971,
+   "min_us": 154315.31,
+   "max_us": 156151.279
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 2
+   },
+   "calls_per_batch": 8,
+   "median_us": 2827.115,
+   "min_us": 2793.37,
+   "max_us": 2851.598
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 2
+   },
+   "calls_per_batch": 1,
+   "median_us": 25688.771,
+   "min_us": 25604.557,
+   "max_us": 25821.815
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 2
+   },
+   "calls_per_batch": 1,
+   "median_us": 147003.912,
+   "min_us": 146896.755,
+   "max_us": 147268.998
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 32,
+   "median_us": 1158.177,
+   "min_us": 1106.074,
+   "max_us": 1170.909
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 4,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 4,
+   "median_us": 5856.065,
+   "min_us": 5797.596,
+   "max_us": 5925.032
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 2,
+   "median_us": 18888.663,
+   "min_us": 18800.359,
+   "max_us": 18964.995
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 1,
+   "median_us": 110921.647,
+   "min_us": 110651.128,
+   "max_us": 111425.928
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 2048,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 1,
+   "median_us": 695385.268,
+   "min_us": 693456.394,
+   "max_us": 708931.91
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 1,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 100
+   },
+   "calls_per_batch": 2,
+   "median_us": 12346.789,
+   "min_us": 12270.295,
+   "max_us": 12582.851
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 32,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 100
+   },
+   "calls_per_batch": 1,
+   "median_us": 149538.756,
+   "min_us": 149197.28,
+   "max_us": 152713.591
+  }
+ ]
+}

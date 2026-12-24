@@ -1,0 +1,16 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "One thread, from strips of 16 rows: 8-bit activation digits with VNNI, on AMX tiles from 16 tokens; mul with float32 activations",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, DQ, VL and VNNI (Intel from Ice Lake, AMD from Zen 4); AMX-INT8 is used where there is one",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-kernels/src/code_strips.rs, code_strips_gemm.rs, int_groups.rs, quant.rs, dp.rs and amx.rs and crates/tr-format/src/intq.rs at af2e2fc55 (MIT), translated from Rust to C++ with the same arithmetic: the strips, the rounding to one or two digits, the kernels for one token (two strips at a time), for a few (all widths) and the AMX tiles. Changed: the zero point is taken from each block's integer sum, in place of a second float32 sum, which lost digits where one column is far larger than the others. Left out: the original's substitute for VNNI, and the other formats its strips hold. New here: mul with float32 activations, mul_a8, reading zero points of 2, 3, 5 and 6 bits 16 at a time, 8-bit tiles loaded straight from the strip, and one code for all widths with one token. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"k": {"multiple_of": 32}},
+    "mul_q8x1": {"k": {"multiple_of": 32}},
+    "mul_q8x2_own": {"k": {"multiple_of": 32}},
+    "mul_a8": {"k": {"multiple_of": 32, "max": 65536}, "format": {"values": [3]}, "zeros": {"values": [0]}}
+  }
+}

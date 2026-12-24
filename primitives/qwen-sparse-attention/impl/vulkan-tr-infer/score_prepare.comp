@@ -1,0 +1,49 @@
+#version 460
+// Rounds rows to bfloat16 and stores them as float16 for score_matrix.comp: each row times a power of two that brings its
+// largest channel to between 2^14 and 2^15. A bfloat16 number has 8 significant bits and float16 11, so nothing more is
+// rounded unless it is 2^-28 of the largest or less, and then it loses at most 2^-39 of the largest.
+//
+// Dispatch ceil(rows / 2) workgroups, x by y. DIM is a multiple of 2 up to 256.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint DIM = 128;
+layout(push_constant) uniform Push { uint rows; } p;
+layout(set = 0, binding = 0) readonly buffer From { float from[]; };  // [rows][DIM]
+layout(set = 0, binding = 1) writeonly buffer To { uint to[]; };      // [rows][DIM / 2], two float16
+layout(set = 0, binding = 2) writeonly buffer Undo { float undo[]; };  // [rows]: what takes them back
+shared uint peaks[128];
+const uint EACH = (2 * DIM + 255) / 256;
+
+float times(int e) { return uintBitsToFloat(uint(e + 127) << 23); }
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, row0 = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 2;
+    uvec2 u[EACH];
+    uint peak[2] = {0, 0};
+    [[unroll]] for (uint i = 0; i < EACH; ++i) {
+        const uint e = (128 * i + id) * 2, row = min(row0 + e / DIM, p.rows - 1);
+        u[i] = floatBitsToUint(vec2(from[row * DIM + e % DIM], from[row * DIM + e % DIM + 1]));
+        u[i] = (u[i] + 0x7fffu + (u[i] >> 16 & 1u)) & 0xffff0000u;
+        const uint a = max(u[i].x & 0x7fffffffu, u[i].y & 0x7fffffffu);
+        [[unroll]] for (uint r = 0; r < 2; ++r)
+            if (e < 2 * DIM && e / DIM == r) peak[r] = max(peak[r], a);
+    }
+    [[unroll]] for (uint r = 0; r < 2; ++r) peak[r] = subgroupMax(peak[r]);
+    if (subgroupElect()) {
+        peaks[2 * gl_SubgroupID] = peak[0];
+        peaks[2 * gl_SubgroupID + 1] = peak[1];
+    }
+    barrier();
+    int lift[2];
+    [[unroll]] for (uint r = 0; r < 2; ++r) {
+        for (uint s = 0; s < gl_NumSubgroups; ++s) peak[r] = max(peak[r], peaks[2 * s + r]);
+        lift[r] = clamp(14 - (int(peak[r] >> 23) - 127), -126, 126);
+        if (id == r && row0 + r < p.rows) undo[row0 + r] = times(-lift[r]);
+    }
+    [[unroll]] for (uint i = 0; i < EACH; ++i) {
+        const uint e = (128 * i + id) * 2, r = e / DIM;
+        if (e < 2 * DIM && row0 + r < p.rows) to[((row0 + r) * DIM + e % DIM) / 2] = packHalf2x16(uintBitsToFloat(u[i]) * times(lift[min(r, 1)]));
+    }
+}

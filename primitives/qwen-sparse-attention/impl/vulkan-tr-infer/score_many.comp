@@ -1,0 +1,81 @@
+#version 460
+// `score` and `score_bf16` of Qwen's sparse attention (../../SPEC.md) for many tokens, in float32. Vulkan 1.1.
+//
+// A workgroup takes 64 keys and the queries of 16 * TOKENS tokens. An invocation multiplies all heads of TOKENS tokens by 4
+// keys and keeps the products in its registers, so that nothing has to be added up across invocations.
+//
+// Dispatch (ceil(blocks / 64), ceil(m / (16 * TOKENS)), 1).
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint HEADS = 4;        // at most 16
+layout(constant_id = 1) const bool ROUNDED = false;  // score_bf16
+layout(constant_id = 2) const uint TOKENS = 2;       // of an invocation
+layout(push_constant) uniform Push { uint m, blocks, ratio, heads, dim; } p;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };             // [m][heads][dim]
+layout(set = 0, binding = 1) readonly buffer Keys { float keys[]; };       // [blocks][dim]
+layout(set = 0, binding = 2) readonly buffer Visible { int visible[]; };   // [m]
+layout(set = 0, binding = 3) writeonly buffer Scores { float scores[]; };  // [m][blocks]
+
+const uint KEYS = 64, ROWS = 16 * TOKENS * HEADS, PIECE = 4;  // vec4 of a row in shared memory at a time
+const uint QS = (ROWS * PIECE + 255) / 256;                   // of them that an invocation loads
+// 64 (ROWS + KEYS) bytes: 20 KB for 16 heads
+shared vec4 qs[PIECE][ROWS], ks[PIECE][KEYS];
+const float NONE = -1.0 / 0.0;
+
+vec4 number(vec4 x) {
+    if (!ROUNDED) return x;
+    const uvec4 u = floatBitsToUint(x);
+    return uintBitsToFloat((u + 0x7fffu + (u >> 16 & 1u)) & 0xffff0000u);  // halves to even
+}
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, x = id % 16, y = id / 16;
+    const uint t0 = gl_WorkGroupID.y * 16 * TOKENS, b0 = gl_WorkGroupID.x * KEYS;
+    float sum[TOKENS][HEADS][4];
+    [[unroll]] for (uint i = 0; i < TOKENS; ++i)
+        [[unroll]] for (uint h = 0; h < HEADS; ++h)
+            [[unroll]] for (uint j = 0; j < 4; ++j) sum[i][h][j] = 0.0;
+    for (uint c0 = 0; c0 < p.dim; c0 += 4 * PIECE) {
+        [[unroll]] for (uint i = 0; i < QS; ++i) {
+            const uint e = 256 * i + id, row = e / PIECE, c = c0 + e % PIECE * 4;
+            vec4 v;
+            [[unroll]] for (uint j = 0; j < 4; ++j) v[j] = q[min(t0 * HEADS + row, p.m * HEADS - 1) * p.dim + min(c + j, p.dim - 1)];
+            if (e < ROWS * PIECE) qs[e % PIECE][row] = number(v);
+        }
+        {
+            const uint row = id / PIECE, c = c0 + id % PIECE * 4;
+            vec4 v;
+            [[unroll]] for (uint j = 0; j < 4; ++j) {
+                const float k = keys[min(b0 + row, p.blocks - 1) * p.dim + min(c + j, p.dim - 1)];
+                v[j] = c + j < p.dim ? k : 0.0;
+            }
+            ks[id % PIECE][row] = number(v);
+        }
+        barrier();
+        [[unroll]] for (uint c = 0; c < PIECE; ++c) {
+            vec4 k[4];
+            [[unroll]] for (uint j = 0; j < 4; ++j) k[j] = ks[c][x + 16 * j];
+            [[unroll]] for (uint i = 0; i < TOKENS; ++i)
+                [[unroll]] for (uint h = 0; h < HEADS; ++h) {
+                    const vec4 v = qs[c][(y + 16 * i) * HEADS + h];
+                    // Of rounded numbers the products are exact: four of them add up to nearly their exact sum. max() changes nothing, but
+                    // keeps AMD's compiler from putting the products back into one chain; `precise` gets lost when loops are unrolled.
+                    [[unroll]] for (uint j = 0; j < 4; ++j) {
+                        const float four = fma(v.w, k[j].w, fma(v.z, k[j].z, fma(v.y, k[j].y, ROUNDED ? v.x * k[j].x : fma(v.x, k[j].x, sum[i][h][j]))));
+                        sum[i][h][j] = ROUNDED ? sum[i][h][j] + max(four, -3e38) : four;
+                    }
+                }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0; i < TOKENS; ++i) {
+        const uint t = t0 + y + 16 * i;
+        const uint whole = uint(visible[min(t, p.m - 1)]) / p.ratio;
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            const uint b = b0 + x + 16 * j;
+            float score = 0.0;
+            [[unroll]] for (uint h = 0; h < HEADS; ++h) score += max(sum[i][h][j], 0.0);
+            if (t < p.m && b < p.blocks) scores[t * p.blocks + b] = b < whole ? score : NONE;
+        }
+    }
+}

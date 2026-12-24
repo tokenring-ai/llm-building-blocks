@@ -1,0 +1,36 @@
+{
+  "name": "vulkan-tr-infer",
+  "summary": "Tiles of 64 keys by 32 tokens for the scores, on cooperative matrices when they are rounded; a radix select in one workgroup a token; one walk over a list for all heads that share a cache, on float16 cooperative matrices, where queries and weights are pairs of float16 numbers unless the operation rounds them",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3 and subgroups of 32 (NVIDIA, AMD from RDNA). attend_f16 also needs float16 cooperative matrices of 16 x 16 with float32 results (VK_KHR_cooperative_matrix) and float16 numbers that keep their subnormals; attend and score_bf16 use them if they are there",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Based on tr-infer's Vulkan shaders at af2e2fc55 (MIT), crates/tr-model/src/vulkan, and on this repository's sparse-attention-index/vulkan-radix and kv-attention/vulkan-cooperative (MIT, the same copyright holder), which some of them come from or lead to. score.comp and select.comp: index_score.comp and index_select.comp, themselves adapted from vulkan-radix; without head weights, with the rule for a list in part, and with positions of blocks as the result. select_staged.comp: the radix select in shared memory of indexer_topk.comp, with subgroup sums instead of a loop over the counts, and fill = 0, the rule of the published model. attend.comp and attend_plain.comp: vulkan-cooperative's, which follow fattn_cm.comp and fattn.comp; they walk over a list of positions instead of the cache. attend_f16 rounds queries and weights as fattn_cm.comp does, but relative to the largest logit of a tile of 16. score_many.comp follows k_score_many of this primitive's cuda-tr-infer (MIT). score_prepare.comp and score_matrix.comp were written for this repository. qsa.comp, tr-infer's shader for this mechanism, scores with a workgroup a key and ranks every block by comparing it with all others; nothing is left of it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "score": {
+      "heads": {
+        "max": 128
+      }
+    },
+    "score_bf16": {
+      "heads": {
+        "max": 128
+      }
+    },
+    "select": {},
+    "attend": {
+      "dim": {
+        "max": 512
+      }
+    },
+    "attend_f16": {
+      "dim": {
+        "max": 256,
+        "multiple_of": 8
+      }
+    }
+  }
+}

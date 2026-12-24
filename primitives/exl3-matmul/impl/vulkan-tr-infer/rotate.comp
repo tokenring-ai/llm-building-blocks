@@ -1,0 +1,113 @@
+#version 460
+// The rotations of the EXL3 product: activations times suh, times the Hadamard matrix (IN), and the sums of the parts
+// times the Hadamard matrix, times svh (OUT). A subgroup takes one token's 128 channels of a block, an invocation four of them.
+// The butterflies between lanes are shuffles; no shared memory is used.
+//
+// Needs subgroups of exactly 32. Dispatch (x, y, 1) with x * y at least ceil(m * blocks / 8), blocks = channels / 128.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push {
+    uint m, channels, parts;
+    uint rows;  // tokens there is room for in Z16, a multiple of 16
+} p;
+const float SCALE = 11863283.0 / 134217728.0;  // 1 / sqrt(128) as a float32, 0x3DB504F3
+layout(set = 0, binding = 0) readonly buffer Scale { uint scale[]; };  // [channels], float16
+
+float from_half(uint h) {  // by hand: the built-in conversion may take subnormal numbers for zero
+    const uint a = h & 0x7fffu;
+    const float v = a < 0x400u ? float(a) / 16777216.0 : uintBitsToFloat((a << 13) + 0x38000000u);
+    return (h & 0x8000u) != 0 ? -v : v;
+}
+// Every sum is rounded, in the order of `mul_f16`'s definition.
+vec4 hadamard(vec4 x) {
+    precise vec4 v = x;
+    const uint lane = gl_SubgroupInvocationID;
+#define BETWEEN_LANES(H) { precise const vec4 other = subgroupShuffleXor(v, H); v = (lane & H) != 0 ? other - v : v + other; }
+    BETWEEN_LANES(1)
+    BETWEEN_LANES(2)
+    BETWEEN_LANES(4)
+    BETWEEN_LANES(8)
+    BETWEEN_LANES(16)
+    v = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = vec4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+    return v;
+}
+
+#ifdef IN
+const uint PLAIN = 0, PAIRS = 1, ROUNDED = 2, ROUNDED_PLAIN = 3;
+layout(constant_id = 0) const uint FORM = PLAIN;
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };           // [m][channels]
+layout(set = 0, binding = 2) writeonly buffer Z { float z[]; };          // [m][channels]: PLAIN, ROUNDED_PLAIN
+layout(set = 0, binding = 2) writeonly buffer Z16 { uvec2 z16[]; };      // [high, low][rows][channels / 4], float16: PAIRS, ROUNDED
+layout(set = 0, binding = 3) writeonly buffer Down { float down[]; };    // [m][blocks]: what undoes the scaling of z16
+
+vec4 rounded(vec4 v) {  // to float16, halves to even
+    const uvec4 u = floatBitsToUint(v);
+    const vec4 normal = uintBitsToFloat((u + 0xfffu + (u >> 13 & 1u)) & 0xffffe000u);
+    return mix(normal, roundEven(v * 16777216.0) / 16777216.0, lessThan(abs(v), vec4(1.0 / 16384.0)));
+}
+float times(int e) { return uintBitsToFloat(uint(e + 127) << 23); }
+
+void main() {
+    const uint blocks = p.channels / 128, lane = gl_SubgroupInvocationID;
+    const uint item = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 8 + gl_SubgroupID;
+    if (item >= p.m * blocks) return;
+    const uint token = item / blocks, at = item % blocks * 128 + lane, row = token * p.channels + at;
+    precise vec4 v;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const uint c = at + 32 * i;
+        v[i] = x[row + 32 * i] * from_half(scale[c / 2] >> (c % 2 * 16) & 0xffffu);
+    }
+    v = hadamard(v);
+    v *= SCALE;
+    if (FORM == ROUNDED || FORM == ROUNDED_PLAIN) v = rounded(v);
+    if (FORM == PLAIN || FORM == ROUNDED_PLAIN) {
+        [[unroll]] for (uint i = 0; i < 4; ++i) z[row + 32 * i] = v[i];
+        return;
+    }
+    // Times the power of two that brings the largest of the 128 channels near float16's largest: exact, and no other becomes smaller.
+    const uvec4 a = floatBitsToUint(abs(v));
+    const uint peak = subgroupMax(max(max(a.x, a.y), max(a.z, a.w)));
+    const int e = clamp(14 - (int(peak >> 23) - 127), FORM == ROUNDED ? 0 : -126, 126);
+    v *= times(e);
+    if (subgroupElect()) down[item] = times(-e);
+    // Four neighbouring lanes' numbers are written by one of them each.
+    vec4 y[4];
+    y[0] = v;
+    [[unroll]] for (uint i = 1; i < 4; ++i) y[i] = subgroupShuffleXor(v, i);
+    const uint own = lane % 4;
+    vec4 four;
+    [[unroll]] for (uint i = 0; i < 4; ++i) four[i ^ own] = y[i][own];
+    const uint to = row - lane + (lane & ~3u) + 32 * own;
+    const vec4 high = FORM == ROUNDED ? four : uintBitsToFloat((floatBitsToUint(four) + 0x1000u) & 0xffffe000u);
+    z16[to / 4] = uvec2(packHalf2x16(high.xy), packHalf2x16(high.zw));
+    if (FORM == PAIRS) z16[(p.rows * p.channels + to) / 4] = uvec2(packHalf2x16((four - high).xy), packHalf2x16((four - high).zw));
+}
+#endif
+
+#ifdef OUT
+layout(set = 0, binding = 1) readonly buffer Sums { float sums[]; };  // [parts][m][channels]
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };       // [m][channels]
+
+void main() {
+    const uint blocks = p.channels / 128, lane = gl_SubgroupInvocationID;
+    const uint item = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 8 + gl_SubgroupID;
+    if (item >= p.m * blocks) return;
+    const uint at = item % blocks * 128 + lane, row = item / blocks * p.channels + at;
+    vec4 v = vec4(0.0);
+    for (uint s = 0; s < p.parts; s += 4) {  // four loads under way at once
+        vec4 part[4];
+        [[unroll]] for (uint j = 0; j < 4; ++j)
+            [[unroll]] for (uint i = 0; i < 4; ++i) part[j][i] = sums[min(s + j, p.parts - 1) * p.m * p.channels + row + 32 * i];
+        [[unroll]] for (uint j = 0; j < 4; ++j) v += s + j < p.parts ? part[j] : vec4(0.0);
+    }
+    v = hadamard(v);
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const uint c = at + 32 * i;
+        y[row + 32 * i] = v[i] * SCALE * from_half(scale[c / 2] >> (c % 2 * 16) & 0xffffu);
+    }
+}
+#endif

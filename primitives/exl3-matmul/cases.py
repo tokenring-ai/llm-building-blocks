@@ -27,6 +27,9 @@ def tensors(op, p, rng):
     out["suh"] = (sign(k) * 0.015 * np.exp(rng.normal(0, 0.5, k))).astype(np.float16).view(np.uint16)
     svh = sign(n) * np.exp(rng.normal(0, 0.3, n))
     svh[rng.integers(0, n)] = 0
+    if p.get("tiny"):  # scales that are subnormal in float16: they count at their value, not as zero
+        out["suh"] = (sign(k) * 1.5e-5 * np.exp(rng.normal(0, 0.5, k))).astype(np.float16).view(np.uint16)
+        svh *= 1e-5
     out["svh"] = svh.astype(np.float16).view(np.uint16)
     m = p["m"]
     x = rng.normal(0.1, 1, (m, k)) * np.exp(rng.normal(0, 1, (m, 1)))
@@ -62,6 +65,8 @@ TESTS = (
     # what random cases found hardest: long sums, and activations that are nearly all subnormal in float16
     + [case(op, 6, 384, 16256, 19, 1e3) for op in PRODUCTS]
     + [case("mul_f16", 1.5, 256, 512, 2, 30.0, 1e-6), case("mul_f16", 5, 3072, 1152, 53, 1e3, 1e-6), case("mul", 8, 128, 5760, 20, 30.0, 1e-20)]
+    # scales that are subnormal in float16
+    + [(op, {**case(op, 4, 256, 640, m)[1], "tiny": 1}) for op in PRODUCTS for m in (1, 3, 20, 130)]
     # sizes of real models, tall and wide
     + [case(op, b, *s) for op in PRODUCTS for b, *s in (
         (2, 2560, 640, 1), (2, 2560, 640, 16), (5, 4096, 8192, 1), (4, 12288, 2560, 2), (6, 66048, 128, 3), (3, 1024, 4096, 256),

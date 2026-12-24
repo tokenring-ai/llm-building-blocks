@@ -1,0 +1,69 @@
+#version 460
+// Rotated activations times the rotated weights of an EXL3 matrix, in float32, for a few tokens.
+//
+// A subgroup has 16 outputs, which is one tile at a time. An invocation decodes 8 of its 256 states in registers, once for
+// all TOKENS tokens; they belong to 4 inputs and 2 outputs. Neither tiles nor activations go through shared memory. Where
+// a matrix has too few outputs to fill the GPU, its inputs are shared out in parts, which rotate.comp adds up.
+//
+// Needs subgroups of exactly 32. Dispatch (n / 128, ceil(m / TOKENS), parts). Codebook: ExLlamaV3's, see codebook.glsl.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "codebook.glsl"
+layout(constant_id = 1) const uint TOKENS = 1;
+layout(push_constant) uniform Push {
+    uint n, k, m;
+    uint chunk;  // tiles of a part
+} p;
+layout(set = 0, binding = 0) readonly buffer Tiles { uint tiles[]; };    // [n / 16][k / 16][TILE]
+layout(set = 0, binding = 1) readonly buffer Z { vec2 z[]; };            // [m][k / 2]
+layout(set = 0, binding = 2) writeonly buffer Sums { float sums[]; };    // [parts][m][n]
+
+uint word[LANE_WORDS];  // of this lane
+uvec3 words;
+vec4 next[TOKENS];  // inputs 2 (lane % 4) + 0, 1, 8, 9
+
+void fetch(uint tile, uint column) {
+    [[unroll]] for (uint i = 0; i < LANE_WORDS; ++i) words[i] = tiles[tile + word[i]];
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+        const uint at = (min(gl_WorkGroupID.y * TOKENS + t, p.m - 1) * p.k + column * 16) / 2 + gl_SubgroupInvocationID % 4;
+        next[t] = vec4(z[at], z[at + 4]);
+    }
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, row = gl_WorkGroupID.x * 8 + gl_SubgroupID, down = p.k / 16;
+    const uint first = gl_WorkGroupID.z * p.chunk, end = min(first + p.chunk, down);
+    [[unroll]] for (uint i = 0; i < LANE_WORDS; ++i) word[i] = lane_word(lane, i);
+    words = uvec3(0);
+    vec2 sum[TOKENS];  // outputs lane / 4 and lane / 4 + 8
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) sum[t] = vec2(0.0);
+    vec4 x[TOKENS];
+    if (first < end) fetch((row * down + first) * TILE, first);
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) x[t] = next[t];
+    for (uint c = first; c < end; ++c) {
+        const uvec3 w = lane_align(lane, words);
+        fetch((row * down + min(c + 1, end - 1)) * TILE, min(c + 1, end - 1));  // arrives while this tile is computed
+        vec2 u[4];
+        [[unroll]] for (uint j = 0; j < 4; ++j) u[j] = vec2(weight(lane_state(w, j)), weight(lane_state(w, j + 4)));
+        [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+            vec2 s = u[0] * x[t].x;
+            s = fma(u[1], x[t].yy, s);
+            s = fma(u[2], x[t].zz, s);
+            s = fma(u[3], x[t].ww, s);
+            sum[t] += s;
+            x[t] = next[t];
+        }
+    }
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+        const vec2 s = subgroupClusteredAdd(sum[t], 4);
+        const uint token = gl_WorkGroupID.y * TOKENS + t, to = (gl_WorkGroupID.z * p.m + token) * p.n + row * 16 + lane / 4;
+        if (lane % 4 == 0 && token < p.m) {
+            sums[to] = s.x;
+            sums[to + 8] = s.y;
+        }
+    }
+}

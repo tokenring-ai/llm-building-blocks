@@ -1,0 +1,248 @@
+#version 460
+// `encode` of the variance-normalised cache. A workgroup packs the keys (z = 0) or the values (z = 1) of one head of one tile.
+//
+// The plane is in registers twice: a subgroup has four of its rows, spread over the lanes by channels, and DIM / 32 of its
+// columns, spread by tokens. So every deviation is a sum within a subgroup, taken around the exact mean, and shared memory only
+// passes the scales from the rows to the columns and back. It holds the plane once, when it is turned.
+//
+// Copyright 2026 Huawei Technologies Switzerland AG
+// Copyright contributors to the vLLM project
+// Copyright 2026 Mark Dierolf
+// SPDX-License-Identifier: Apache-2.0
+//
+// MODIFIED FILE. The variance normalisation, the quantization and the packing derive from KVarN
+// (https://github.com/huawei-csl/KVarN at 7586257f, Apache-2.0), by way of tr-infer's CUDA kernels and k_encode of this
+// primitive's cuda-tr-infer. Changed here: rewritten in GLSL, the plane in registers instead of shared memory, two passes
+// for a deviation, and scales as products with limits instead of sums of logarithms.
+//
+// Needs subgroups of exactly 32 and workgroups of 1,024. Dispatch (tiles, kv_heads, 2).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 1024) in;
+#include "kvarn.glsl"
+layout(push_constant) uniform Push {
+    uint kv_heads;
+    uint stride;  // words from one record to the next
+    float norm;   // 1 / sqrt(DIM), rounded to float16
+} p;
+layout(set = 0, binding = 0) readonly buffer Keys { uint k[]; };      // [tiles][T][kv_heads][DIM], float16
+layout(set = 0, binding = 1) readonly buffer Values { uint v[]; };    // the same
+layout(set = 0, binding = 2) writeonly buffer Records { uint records[]; };  // [tiles][kv_heads][stride]
+
+const uint ITERATIONS = 8;
+const uint TURN = DIM < 128 ? DIM : 128, ROW = T / 2 + 2;  // channels that are turned at a time; rows longer than their contents, for the banks
+// 4 (128 * 66 + 128 + 512 + 128 + 1,152) = 41,472 bytes at most
+shared uint turned[TURN * ROW];                  // [channel][token], pairs of float16
+shared float by_token[T], by_channel[DIM];       // the reciprocals of the scales
+shared vec4 ends[32];                            // of the deviations: the subgroups' largest and smallest
+shared float params[2 * DIM + T > DIM + 2 * T ? 2 * DIM + T : DIM + 2 * T];
+
+// The plane, [.][four tokens]: row_x of channels lane + 32 j, column_x of tokens 4 lane .. As float16 numbers, which they are, where
+// the registers would not be enough.
+const bool HALVES = R > 8;
+vec4 row_whole[HALVES ? 1 : R], column_whole[HALVES ? 1 : R];
+uvec2 row_half[HALVES ? R : 1], column_half[HALVES ? R : 1];
+uvec2 packed(vec4 x) { return uvec2(to_half(x.x) | to_half(x.y) << 16, to_half(x.z) | to_half(x.w) << 16); }
+vec4 unpacked(uvec2 h) { return vec4(from_half(h.x & 0xffffu), from_half(h.x >> 16), from_half(h.y & 0xffffu), from_half(h.y >> 16)); }
+vec4 row_x(uint j) { return HALVES ? unpacked(row_half[HALVES ? j : 0]) : row_whole[HALVES ? 0 : j]; }
+vec4 column_x(uint j) { return HALVES ? unpacked(column_half[HALVES ? j : 0]) : column_whole[HALVES ? 0 : j]; }
+vec4 token, best_token;      // the scales of this subgroup's rows
+float channel[R], best_channel[R];  // and columns
+vec4 lane_token;                    // the reciprocals of the scales that go with column_x
+float lane_channel[R];              // and row_x
+vec4 token_sd;
+float channel_sd[R];
+vec2 channel_ends;  // the largest and smallest of these
+
+vec4 inverse_of(vec4 x) { const vec4 r = 1.0 / x; return fma(r, fma(-r, x, vec4(1.0)), r); }  // one more step: Vulkan's division is not exact enough
+vec4 root(vec4 x) {  // likewise
+    const vec4 r = sqrt(x);
+    return fma(fma(-r, r, x), 0.5 / max(r, 1e-18), r);
+}
+float quotient(float a, float b) { const float q = a / b; return q + fma(-q, b, a) / b; }
+
+void measure_tokens() {
+    const vec4 own = inverse_of(token);
+    vec4 z[HALVES ? 1 : R], s = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0);  // computed twice rather than kept if registers are short
+    [[unroll]] for (uint j = 0; j < R; ++j) {
+        const vec4 x = row_x(j) * own * lane_channel[j];
+        if (!HALVES) z[HALVES ? 0 : j] = x;
+        s += x;
+    }
+    const vec4 mean = subgroupAdd(s) / float(DIM);
+    [[unroll]] for (uint j = 0; j < R; ++j) {
+        const vec4 e = (HALVES ? row_x(j) * own * lane_channel[j] : z[HALVES ? 0 : j]) - mean;
+        s1 += e;
+        s2 = fma(e, e, s2);
+    }
+    s1 = subgroupAdd(s1);
+    token_sd = root(max(subgroupAdd(s2) - s1 * s1 / float(DIM), 0.0) / float(DIM - 1));
+}
+void measure_channels() {
+    channel_ends = vec2(0.0, 1e38);
+    [[unroll]] for (uint j = 0; j < R; ++j) {
+        const vec4 z = column_x(j) * lane_token * inverse_of(vec4(channel[j]));
+        const float mean = subgroupAdd(z.x + z.y + (z.z + z.w)) / float(T);
+        const vec4 e = z - mean;
+        const vec2 s = subgroupAdd(vec2(e.x + e.y + (e.z + e.w), dot(e, e)));
+        channel_sd[j] = root(vec4(max(s.y - s.x * s.x / float(T), 0.0) / float(T - 1))).x;
+        channel_ends = vec2(max(channel_ends.x, channel_sd[j]), min(channel_ends.y, channel_sd[j]));
+    }
+}
+// exp(clip(ln s + ln clip(sd, 1e-3, 1e3), -0.3, 10))
+vec4 updated(vec4 s, vec4 sd) { return clamp(s * clamp(sd, 1e-3, 1e3), 0.74081822068171786607, 22026.465794806716517); }
+
+// After these a barrier, and then the lanes read what the other subgroups wrote.
+void tell_tokens() {
+    const uint lane = gl_SubgroupInvocationID;
+    const vec4 r = inverse_of(token);
+    if (lane < 4) by_token[gl_SubgroupID * 4 + lane] = r[lane];
+}
+void tell_channels() {
+    const uint lane = gl_SubgroupInvocationID;
+    if (lane < R) by_channel[gl_SubgroupID * R + lane] = inverse_of(vec4(channel[min(lane, R - 1)])).x;
+}
+void hear_tokens() { [[unroll]] for (uint i = 0; i < 4; ++i) lane_token[i] = by_token[gl_SubgroupInvocationID * 4 + i]; }
+void hear_channels() { [[unroll]] for (uint j = 0; j < R; ++j) lane_channel[j] = by_channel[gl_SubgroupInvocationID + 32 * j]; }
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, id = sg * 32 + lane, head = gl_WorkGroupID.y;
+    const bool keys = gl_WorkGroupID.z == 0;
+
+    [[unroll]] for (uint j = 0; j < R; ++j) {
+        if (HALVES) row_half[HALVES ? j : 0] = uvec2(0);
+        else row_whole[HALVES ? 0 : j] = vec4(0.0);
+    }
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const uint row = ((gl_WorkGroupID.x * T + sg * 4 + i) * p.kv_heads + head) * DIM + lane;
+        float x[R];
+        [[unroll]] for (uint j = 0; j < R; ++j) {
+            const uint at = row + 32 * j;
+            x[j] = from_half((keys ? k[at / 2] : v[at / 2]) >> (at % 2 * 16) & 0xffffu);
+        }
+        butterflies(x);
+        [[unroll]] for (uint j = 0; j < R; ++j) {
+            precise const float y = x[j] * p.norm;
+            const uint h = to_half(y);
+            if (HALVES) row_half[HALVES ? j : 0][i / 2] |= h << (i % 2 * 16);
+            else row_whole[HALVES ? 0 : j][i] = from_half(h);
+        }
+    }
+    [[unroll]] for (uint part = 0; part < DIM / TURN; ++part) {
+        [[unroll]] for (uint j = 0; j < TURN / 32; ++j) {
+            const uvec2 h = HALVES ? row_half[HALVES ? part * 4 + j : 0] : packed(row_whole[HALVES ? 0 : part * 4 + j]);
+            turned[(lane + 32 * j) * ROW + sg * 2] = h.x;
+            turned[(lane + 32 * j) * ROW + sg * 2 + 1] = h.y;
+        }
+        barrier();
+        [[unroll]] for (uint j = 0; j < R; ++j) {
+            const uint c = sg * R + j;
+            if (c / TURN == part) {
+                const uvec2 h = uvec2(turned[c % TURN * ROW + lane * 2], turned[c % TURN * ROW + lane * 2 + 1]);
+                if (HALVES) column_half[HALVES ? j : 0] = h;
+                else column_whole[HALVES ? 0 : j] = unpacked(h);
+            }
+        }
+        barrier();
+    }
+
+    token = best_token = lane_token = vec4(1.0);
+    [[unroll]] for (uint j = 0; j < R; ++j) channel[j] = best_channel[j] = lane_channel[j] = 1.0;
+    float best = 0.0;
+    for (uint iteration = 0; iteration <= ITERATIONS; ++iteration) {
+        measure_tokens();
+        measure_channels();
+        if (lane == 0) {
+            const vec4 t = token_sd;
+            ends[sg] = vec4(max(max(t.x, t.y), max(t.z, t.w)), min(min(t.x, t.y), min(t.z, t.w)), channel_ends);
+        }
+        barrier();
+        const vec4 e = ends[lane];
+        const vec2 high = subgroupMax(e.xz), low = max(subgroupMin(e.yw), 1e-8);
+        const float unevenness = quotient(high.x, low.x) + quotient(high.y, low.y);  // to the bit the same in all subgroups
+        barrier();
+        const bool better = iteration == 0 || unevenness <= best;
+        best = mix(best, unevenness, better);
+        best_token = mix(best_token, token, bvec4(better));
+        [[unroll]] for (uint j = 0; j < R; ++j) best_channel[j] = mix(best_channel[j], channel[j], better);
+        if (iteration == ITERATIONS) break;
+        if (keys) {
+            token = updated(token, token_sd);
+            tell_tokens();
+            barrier();
+            hear_tokens();
+            measure_channels();
+        }
+        [[unroll]] for (uint j = 0; j < R; ++j) channel[j] = updated(vec4(channel[j]), vec4(channel_sd[j])).x;
+        tell_channels();
+        barrier();
+        hear_channels();
+        if (!keys) {
+            measure_tokens();
+            token = updated(token, token_sd);
+            tell_tokens();
+            barrier();
+            hear_tokens();
+        }
+        barrier();
+    }
+    token = best_token;
+    [[unroll]] for (uint j = 0; j < R; ++j) channel[j] = best_channel[j];
+    tell_tokens();
+    tell_channels();
+    barrier();
+    hear_tokens();
+    hear_channels();
+
+    const uint record = (gl_WorkGroupID.x * p.kv_heads + head) * p.stride;
+    if (keys) {
+        [[unroll]] for (uint j = 0; j < R; ++j) {  // a channel's codes, along the tokens
+            const uint c = sg * R + j;
+            const vec4 z = column_x(j) * lane_token * inverse_of(vec4(channel[j]));
+            const float lo = subgroupMin(min(min(z.x, z.y), min(z.z, z.w))), hi = subgroupMax(max(max(z.x, z.y), max(z.z, z.w)));
+            const float step_ = max(quotient(hi - lo, 15.0), 1e-10);
+            uint codes = 0;
+            [[unroll]] for (uint i = 0; i < 4; ++i) codes |= uint(clamp(roundEven(quotient(z[i] - lo, step_)), 0.0, 15.0)) << 4 * i;
+            const uint word = codes | subgroupShuffleXor(codes, 1) << 16;
+            if (lane % 2 == 0) records[record + K_CODES + c * (T / 8) + lane / 2] = word;
+            if (lane == j) {
+                params[c] = step_ * channel[j];
+                params[DIM + c] = lo * channel[j];
+            }
+        }
+        if (lane < 4) params[2 * DIM + sg * 4 + lane] = token[lane];
+    } else {
+        [[unroll]] for (uint i = 0; i < 4; ++i) {  // a token's codes, along the channels
+            const uint t = sg * 4 + i;
+            const float own = inverse_of(token)[i];
+            float z[R], lo = 1e38, hi = -1e38;
+            [[unroll]] for (uint j = 0; j < R; ++j) {
+                z[j] = row_x(j)[i] * lane_channel[j] * own;
+                lo = min(lo, z[j]);
+                hi = max(hi, z[j]);
+            }
+            lo = subgroupMin(lo);
+            hi = subgroupMax(hi);
+            const float step_ = max(quotient(hi - lo, 3.0), 1e-10);
+            [[unroll]] for (uint j = 0; j < R; ++j) {
+                const uint code = uint(clamp(roundEven(quotient(z[j] - lo, step_)), 0.0, 3.0));
+                const uint word = subgroupClusteredOr(code << 2 * (lane % 16), 16);
+                if (lane % 16 == 0) records[record + V_CODES + (t * DIM + 32 * j + lane) / 16] = word;
+            }
+            if (lane == i) {
+                params[DIM + t] = step_ * token[i];
+                params[DIM + T + t] = lo * token[i];
+            }
+        }
+        if (lane < R) params[sg * R + lane] = channel[min(lane, R - 1)];
+    }
+    barrier();
+    const uint count = (keys ? 2 * DIM + T : DIM + 2 * T) / 2;
+    if (id < count) records[record + (keys ? K_STEP : V_CHANNEL) + id] = to_half(params[2 * id]) | to_half(params[2 * id + 1]) << 16;
+    if (!keys)
+        for (uint i = USED + id; i < p.stride; i += 1024) records[record + i] = 0;
+}
