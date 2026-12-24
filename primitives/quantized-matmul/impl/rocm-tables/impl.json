@@ -1,0 +1,44 @@
+{
+  "name": "rocm-tables",
+  "summary": "Straight from the GGUF bytes of the IQ formats, tables looked up in shared memory: the four-way byte dot product for one token, matrix instructions for more, on integers small enough that no sum rounds",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The tile is based on tr-infer's ROCm kernel ggml_mmq (crates/tr-model/src/hip/ggml_rows.hip at f79563350, MIT): a wave takes 16 rows, the two lanes of a row decode 32 columns each straight into the matrix operand and exchange them through a shuffle, the next blocks are read while these are multiplied, and the outputs of a lane are its own row's. Changed: the activations are exact enough for mul (24-bit integers by 32 columns as two digits in float16; the 8-bit digits there are another operation) or rounded as ggml does (mul_q8), three more formats, splitting the columns. The one-token kernel does with a row what tr-infer's ggml_gemv_work_q8 does (ggml_iq_decode and ggml_iq_apply in the same file): signed bytes, putting the signs on four table bytes at once with an exclusive or and an addition, and the four-way dot product; new are three digits for each activation. How it shares out rows and columns is from quantized-matmul/rocm-wmma; the digits, the split of the columns and the launch code are from there and from cuda-tables (this repository, MIT). The block layouts, the tables in iq_tables.h and the rounding of mul_q8 follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {
+      "type": {
+        "values": [
+          16,
+          17,
+          18,
+          21,
+          22,
+          23
+        ]
+      },
+      "k": {
+        "multiple_of": 256
+      }
+    },
+    "mul_q8": {
+      "type": {
+        "values": [
+          16,
+          17,
+          18,
+          21,
+          22,
+          23
+        ]
+      },
+      "k": {
+        "multiple_of": 256
+      }
+    }
+  }
+}

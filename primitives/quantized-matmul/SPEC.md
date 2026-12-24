@@ -1,9 +1,10 @@
 # Block-quantized matrix product
 
 A weight matrix in one of GGUF's block formats, multiplied by float32 activations: every linear
-layer of a model that runs from a GGUF file. The formats here are `Q8_0`, `Q4_K`, which most
-matrices of a `Q4_K_M` file have, and the `IQ` formats of two to four bits, whose codes stand for
-entries of a table. An implementation may handle some of them only: see `type` in its `impl.json`.
+layer of a model that runs from a GGUF file. The formats here are the `K` formats of two to six bits
+(most matrices of a `Q4_K_M` file are `Q4_K`, the rest `Q6_K`), the older `Q4_0`, `Q4_1`, `Q5_0`,
+`Q5_1` and `Q8_0`, and the `IQ` formats of one to four bits, whose codes stand for entries of a table.
+An implementation may handle some of them only: see `type` in its `impl.json`.
 
 The formats are defined by [ggml](https://github.com/ggml-org/llama.cpp) (`ggml/src/ggml-common.h`,
 `ggml/src/ggml-quants.c`) and described in the
@@ -27,14 +28,25 @@ Parameters: `m`, `n`, `k`, and `type`, ggml's number of the format:
 
 | `type` | Format | Columns a block | Bytes a block |
 |---|---|---|---|
+| 2 | `Q4_0` | 32 | 18 |
+| 3 | `Q4_1` | 32 | 20 |
+| 6 | `Q5_0` | 32 | 22 |
+| 7 | `Q5_1` | 32 | 24 |
 | 8 | `Q8_0` | 32 | 34 |
+| 10 | `Q2_K` | 256 | 84 |
+| 11 | `Q3_K` | 256 | 110 |
 | 12 | `Q4_K` | 256 | 144 |
+| 13 | `Q5_K` | 256 | 176 |
+| 14 | `Q6_K` | 256 | 210 |
 | 16 | `IQ2_XXS` | 256 | 66 |
 | 17 | `IQ2_XS` | 256 | 74 |
 | 18 | `IQ3_XXS` | 256 | 98 |
+| 19 | `IQ1_S` | 256 | 50 |
+| 20 | `IQ4_NL` | 32 | 18 |
 | 21 | `IQ3_S` | 256 | 110 |
 | 22 | `IQ2_S` | 256 | 82 |
 | 23 | `IQ4_XS` | 256 | 136 |
+| 29 | `IQ1_M` | 256 | 56 |
 
 `k` must be a multiple of the block's columns. (The parameters `spread` and `peak` only shape the
 test data.)
@@ -74,7 +86,79 @@ w[32 i + j] = d * sc[i] * q - dmin * mn[i]
 
 The minimum is subtracted.
 
-### The IQ formats
+**`Q5_K`**: as `Q4_K`, with a fifth bit for each code.
+
+| Bytes | |
+|---|---|
+| 0-15 | `d`, `dmin` and `s` as in `Q4_K` |
+| 16-47 | `h[0..31]`: bit `i` of `h[j]` is the fifth bit of column `j` of sub-block `i` |
+| 48-175 | the low 4 bits, placed as the codes of `Q4_K` |
+
+```
+q = (c & 15 if i is even, c >> 4 if i is odd) + 16 * (h[j] >> i & 1)       c = the byte 48 + 32 * (i / 2) + j
+w[32 i + j] = d * sc[i] * q - dmin * mn[i]
+```
+
+In `Q6_K`, `Q3_K` and `Q2_K` a scale belongs to 16 columns, and the codes to quarters: column `c` of the
+block is column `j = c % 32` of quarter `p = c / 32 % 4` of half `a = c / 128`, and its scale has the
+number `u = c / 16`.
+
+**`Q6_K`**
+
+| Bytes | |
+|---|---|
+| 0-127 | the low 4 bits |
+| 128-191 | the high 2 bits |
+| 192-207 | `sc[0..15]`, int8 |
+| 208-209 | `d`, f16 |
+
+```
+q = (byte 64 a + 32 (p % 2) + j) >> 4 (p / 2) & 15  |  ((byte 128 + 32 a + j) >> 2 p & 3) << 4
+w[c] = d * sc[u] * (q - 32)
+```
+
+**`Q3_K`**
+
+| Bytes | |
+|---|---|
+| 0-31 | the third bit of each code |
+| 32-95 | the low 2 bits |
+| 96-107 | `s[0..11]`: sixteen 6-bit scales |
+| 108-109 | `d`, f16 |
+
+```
+q  = (byte 32 + 32 a + j) >> 2 p & 3  |  ((byte j) >> (4 a + p) & 1) << 2
+lo = s[u] & 15 if u < 8, s[u - 8] >> 4 otherwise
+sc = (lo | (s[8 + u % 4] >> 2 (u / 4) & 3) << 4) - 32
+w[c] = d * sc * (q - 4)
+```
+
+**`Q2_K`**
+
+| Bytes | |
+|---|---|
+| 0-15 | `s[0..15]`: a 4-bit scale (low) and a 4-bit minimum (high) |
+| 16-79 | the 2-bit codes |
+| 80-81 | `d`, f16 |
+| 82-83 | `dmin`, f16 |
+
+```
+q = (byte 16 + 32 a + j) >> 2 p & 3
+w[c] = d * (s[u] & 15) * q - dmin * (s[u] >> 4)
+```
+
+**`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`**: 32 columns. The 16 bytes of codes hold column `b` in the low half and column
+`b + 16` in the high half of byte `b`. The fifth bit of column `j` is bit `j` of a u32.
+
+| | `d`, f16 | `e`, f16 | fifth bits | codes | `w[j]` |
+|---|---|---|---|---|---|
+| `Q4_0` | 0-1 | | | 2-17 | `d * (q - 8)` |
+| `Q4_1` | 0-1 | 2-3 | | 4-19 | `d * q + e` |
+| `Q5_0` | 0-1 | | 2-5 | 6-21 | `d * (q - 16)` |
+| `Q5_1` | 0-1 | 2-3 | 4-7 | 8-23 | `d * q + e` |
+| `IQ4_NL` | 0-1 | | | 2-17 | `d * v[q]`, with the 16 values `v` of `IQ4_XS` below |
+
+### The IQ formats of 256 columns
 
 A block has 256 columns: 8 groups `i` of 32. In each of them
 
@@ -173,6 +257,27 @@ scale = e - 32                                    -32 .. 31, zero included
 sign[j] * g[j] = one of -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 ```
 
+**`IQ1_S` and `IQ1_M`** have no signs apart either. An index `x` of 11 bits stands for 8 columns `8 l .. 8 l + 7`
+with values -1, 0 and 1: `t[b]` is the 2-bit code `b` of entry `x` of the table `IQ1`, minus 1 (3 does not occur). One more
+bit moves all eight by an eighth, up when it is 0 and down when it is 1:
+
+```
+w[32 i + 8 l + b] = d * (2 e + 1) * (t[b] + 1/8)      or   ... (t[b] - 1/8)
+                  = d * (2 e + 1) / 8 * (8 t[b] + 1)       ... (8 t[b] - 1)
+```
+
+| `IQ1_S` bytes | |
+|---|---|
+| 0-1 | `d` |
+| 2 + 4 i + l | the low 8 bits of the index |
+| 34 + 2 i, two bytes | u16: bits 8-10 of the index of `l` are its bits `3 l .. 3 l + 2`; `e` is bits 12-14; bit 15 is the eighth's |
+
+| `IQ1_M` bytes | |
+|---|---|
+| 4 i + l | the low 8 bits of the index |
+| 32 + 2 i + l / 2 | four bits for each `l`, the low ones for even `l`: bits 8-10 of the index, then the eighth's bit |
+| 48-55 | four u16 `z`: `e` of columns `16 u .. 16 u + 15` is bits `3 (u % 4)` to `3 (u % 4) + 2` of `z[u / 4]`; the upper 4 bits of `z[0]`, `z[1]`, `z[2]`, `z[3]` are bits 0-3, 4-7, 8-11, 12-15 of `d` |
+
 ## Operations
 
 ### `mul`: `W, x` -> `y`
@@ -195,7 +300,7 @@ The same product with the activations first rounded to 8 bits, as llama.cpp does
 **another, less accurate operation**, not a faster way to compute `mul`. On random data as in the test
 cases (96 rows, 16 tokens, up to 2048 columns) the worst token's results differ by 1% (`Q8_0`), 4%
 (`Q4_K`) and 2% to 4% (the IQ formats), and by 2% to 7% when a token has one activation 300 times the
-usual size. Use it to reproduce llama.cpp's arithmetic or where that loss is known to be acceptable.
+usual size; for the formats described after those, 1% to 5% and 2% to 8%. Use it to reproduce llama.cpp's arithmetic or where that loss is known to be acceptable.
 
 ```
 y[t][r] = sum over j of w[r][j] * e * p[j]
@@ -204,7 +309,7 @@ y[t][r] = sum over j of w[r][j] * e * p[j]
 The codes `p` and the scale `e` are float32 arithmetic by definition, with a rounding after each
 operation, so that every implementation gets the same integers. The format of `W` decides which:
 
-**`Q8_0`**, by 32 columns (ggml's `quantize_row_q8_0_ref`):
+**`Q8_0` and the other formats of 32 columns**, by 32 columns (ggml's `quantize_row_q8_0_ref`):
 
 ```
 a = max |x[j]| / 127
@@ -212,7 +317,7 @@ p[j] = round(x[j] * (1 / a))     halves away from zero
 e = a rounded to f16
 ```
 
-**`Q4_K` and the IQ formats**, by 256 columns (ggml's `quantize_row_q8_K_ref`):
+**The formats of 256 columns**, by 256 columns (ggml's `quantize_row_q8_K_ref`):
 
 ```
 v = the first x[j] of the largest magnitude, with its sign
@@ -222,8 +327,65 @@ e = 1 / u
 ```
 
 Where all of a group is zero, `p` and `e` are zero. `x` must be finite; for `Q8_0` below 8.3e6 in
-magnitude, or `e` overflows. llama.cpp's own x86 code for `Q8_0` computes `127 / max |x[j]|` and
+magnitude (the formats of 32 columns), or `e` overflows. For `Q4_1` and `Q5_1`, llama.cpp also stores the sum
+of `a * p` as f16 and multiplies the block's `e` by that: one more rounding, which this operation leaves out. On random
+matrices it moved a token's results by 6e-4 (`Q4_1`) and 1e-4 (`Q5_1`). llama.cpp's own x86 code for `Q8_0` computes `127 / max |x[j]|` and
 rounds halves to even, which changes a code now and then. Its GPU back ends round differently again.
+
+### `mul_q8x1` and `mul_q8x2`: `W, x` -> `y`
+
+The product with the activations rounded to one or two 8-bit digits, by 32 columns for every format:
+
+```
+a  = max |x[j]|                      over the 32 columns
+s  = a / 127
+u  = 127 / a                         0 where a is 0
+q1 = round(x[j] * u)                 halves to even, then held to -127 .. 127
+r  = x[j] - q1 * s                   one rounding: a fused multiply-add
+q2 = round(r * (256 * u))            halves to even, then held to -128 .. 127
+
+mul_q8x1:  y[t][r] = sum over j of w[r][j] * s * q1[j]
+mul_q8x2:  y[t][r] = sum over j of w[r][j] * s * (q1[j] + q2[j] / 256)
+```
+
+`s`, `u`, `x[j] * u`, `256 * u` and `r * (256 * u)` are float32, each rounded once; the integers are by
+definition, as in `mul_q8`. `x` must be finite, and a group's largest value zero or between 1e-33 and 1e36.
+
+Both are less accurate than `mul`. On the data of the last section's figures, `mul_q8x1` is off by 1% to 2%, and 2% to 7%
+with the one large activation: like `mul_q8`, but better for the formats of 256 columns, where that takes one scale for
+all 256. `mul_q8x2`, with about 15 bits, is off by 3e-5 to 2e-4.
+
+### `mul_f16`: `W, x` -> `y`
+
+The product of weights and activations rounded to float16, which is what a GPU's float16 tensor cores multiply. Each weight
+is an integer code times a scale, plus an offset, both the same for at least 16 columns:
+
+```
+W' = f16(f16(s) * q + f16(o))        the product and the sum exact, then one rounding
+
+p  = the integer with 2^13 <= 2^-p * max |x[t][j]| < 2^14, over all k columns of the token
+X' = f16(2^-p * x[t][j])
+
+y[t][r] = 2^p * sum over j of W' * X'
+```
+
+`f16` rounds to the nearest float16, halves to even, subnormals included. A token of zeros gives zeros. `s`, `q` and `o` are:
+
+| Format | `s` | `q` | `o` |
+|---|---|---|---|
+| `Q8_0` | `d` | `q` | 0 |
+| `Q4_0`, `Q5_0` | `d` | `q - 8`, `q - 16` | 0 |
+| `Q4_1`, `Q5_1` | `d` | `q` | `e` |
+| `IQ4_NL` | `d` | `v[q]` | 0 |
+| `Q4_K`, `Q5_K` | `d * sc[i]` | `q` | `-dmin * mn[i]` |
+| `Q6_K`, `Q3_K` | `d * sc` | `q - 32`, `q - 4` | 0 |
+| `Q2_K` | `d * (s[u] & 15)` | `q` | `-dmin * (s[u] >> 4)` |
+| `IQ2`, `IQ3`, `IQ4_XS` | `d * scale` | `sign[j] * g[j]` | 0 |
+| `IQ1_S`, `IQ1_M` | `d * (2 e + 1) / 8` | `8 t[b] + 1` or `8 t[b] - 1` | 0 |
+
+`s` and `o` are exact in float32. Every `W'` must be finite (below 65504), and the largest activation zero or between 1e-33 and
+3e38. The result is off from `mul`'s by 4e-4 to 9e-4 on the same data, whether or not one activation is large. That is for scales
+near 1e-4 and above: float16 has 11 bits down to 6e-5 and fewer below, and scales smaller than that are rounded more.
 
 ## Accuracy
 

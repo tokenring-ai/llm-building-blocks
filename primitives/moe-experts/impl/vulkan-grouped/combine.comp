@@ -1,0 +1,20 @@
+#version 460
+// Adds up each token's experts in the order of its picks. Dispatch (ceil(h / 256), m).
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const bool SLOTS = false;  // a pick's result is where slot_of says, or else in its own place
+layout(push_constant) uniform Push { uint h, k, n; } p;
+layout(set = 0, binding = 0) readonly buffer Part { float part[]; };      // [slots or picks][h]
+layout(set = 0, binding = 1) readonly buffer SlotOf { int slot_of[]; };   // [m][k]
+layout(set = 0, binding = 2) readonly buffer Index { int idx[]; };        // [m][k]
+layout(set = 0, binding = 3) readonly buffer Weight { float weight[]; };  // [m][k]
+layout(set = 0, binding = 4) writeonly buffer Y { float y[]; };           // [m][h]
+
+void main() {
+    const uint j = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (j >= p.h) return;
+    float s = 0.0;
+    for (uint i = t * p.k; i < (t + 1) * p.k; ++i)
+        if (idx[i] >= 0 && idx[i] < int(p.n)) s = fma(weight[i], part[(SLOTS ? uint(slot_of[i]) : i) * p.h + j], s);
+    y[t * p.h + j] = s;
+}

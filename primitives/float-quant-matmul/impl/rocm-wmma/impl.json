@@ -1,0 +1,34 @@
+{
+  "name": "rocm-wmma",
+  "summary": "Straight from the checkpoint's bytes: float32 for one token; for more, matrix instructions on the weights widened to float16, with activations as two float16 each for mul and one for mul_quant",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository from the specification. The rounding of the activations and their two float16 parts are from cuda-tensor-core beside it, the one-token kernel, the shape of a tile and the launch code from this repository's quantized-matmul/rocm-wmma and rocm-tables (all MIT, same author). tr-infer's ROCm kernels for these formats (crates/tr-model/src/hip/kernels.hip at f79563350, MIT) were read and no code is from them: gemv_fp8_block_v8 also sums a block's products before it applies the block's scale; for batches FP8 is widened to float32 there, and for NVFP4 the activations are rounded to 8 bits, which is another operation. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {
+      "format": {
+        "values": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    "mul_quant": {
+      "format": {
+        "values": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    }
+  }
+}

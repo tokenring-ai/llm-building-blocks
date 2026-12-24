@@ -1,0 +1,58 @@
+#version 460
+// The activations of a slot as integers, for expert_tile.comp: each 32 columns become 24-bit integers X with
+// x = X * scale. The scale is a power of two, so the largest |X| is above 2^21. X = 65536 a + 256 b + c, digits in -128 .. 127.
+//
+//   without DOWN   the hidden state of the slot's token, for gate and up
+//   -DDOWN         silu(gate) * up of the slot
+//
+// Needs subgroups of exactly 32. A workgroup takes 256 columns of a slot. Dispatch (ceil(cols / 256), slots, 1).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "math.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint cols; } p;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };          // [m][cols], or DOWN: [slots][gate, up][cols]
+layout(set = 0, binding = 1) readonly buffer TokenOf { int token_of[]; };
+layout(set = 0, binding = 2) writeonly buffer Digits { uint digits[]; };  // [slots / 16][cols / 32][3][16 slots][32 columns], bytes
+layout(set = 0, binding = 3) writeonly buffer Scales { float scales[]; };  // [slots / 16][cols / 32][2][16 slots]: scale, and scale * sum of X
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, slot = gl_WorkGroupID.y, j = gl_WorkGroupID.x * 256 + gl_SubgroupID * 32 + lane;
+    if (token_of[slot] < 0 || j >= p.cols) return;  // whole subgroups
+#ifdef DOWN
+    const uint row = slot * 2 * p.cols;
+    const float v = silu(x[row + j]) * x[row + p.cols + j];
+#else
+    const float v = x[uint(token_of[slot]) * p.cols + j];
+#endif
+    float peak = abs(v);
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) peak = max(peak, subgroupShuffleXor(peak, o));
+    int e = min(126, 22 - (int(floatBitsToUint(peak) >> 23) - 127));
+    if (roundEven(peak * uintBitsToFloat(uint(e + 127) << 23)) > 8355711.0) --e;  // 0x7f7f7f, the most three digits hold
+    int X = int(roundEven(v * uintBitsToFloat(uint(e + 127) << 23)));
+    float scale = uintBitsToFloat(uint(127 - e) << 23);
+    // max() may drop a NaN, so ask every value
+    uint wrong = (floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u ? 1 : 0;
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) wrong |= subgroupShuffleXor(wrong, o);
+    if (wrong != 0) {
+        X = 0;
+        scale = uintBitsToFloat(0x7fc00000u);
+    }
+    int sum = X;
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) sum += subgroupShuffleXor(sum, o);
+    const uint at = slot / 16 * (p.cols / 32) + j / 32;
+    [[unroll]] for (uint d = 3; d-- > 0;) {
+        const int digit = bitfieldExtract(X, 0, 8);
+        X = (X - digit) >> 8;
+        uint word = (uint(digit) & 255u) << (lane % 4 * 8);
+        word |= subgroupShuffleXor(word, 1);
+        word |= subgroupShuffleXor(word, 2);
+        if (lane % 4 == 0) digits[(at * 3 + d) * 128 + slot % 16 * 8 + lane / 4] = word;
+    }
+    if (lane == 0) {
+        scales[at * 32 + slot % 16] = scale;
+        scales[at * 32 + 16 + slot % 16] = scale * float(sum);
+    }
+}

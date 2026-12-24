@@ -1,0 +1,151 @@
+#version 460
+// Multi-head latent attention (../../SPEC.md) in float32: for widths that attend.comp does not take, and for GPUs without
+// cooperative matrices.
+//
+// A workgroup takes QUERIES queries and a piece of the rows, and walks over the piece once, 32 rows at a time. First an
+// invocation has a row and an eighth of the channels: its part of each query's logit. Then a subgroup has a query, an
+// invocation a row: exponentials. Then an invocation has a few channels and some of the rows: the weighted sums. As in
+// attend.comp, the sums of a query have a power of two in front.
+//
+// Needs subgroups of exactly 32. Dispatch (ceil(queries / QUERIES), pieces, m for lists or else 1).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "cache.glsl"
+layout(local_size_x = 256) in;
+
+layout(constant_id = 4) const uint QUERIES = 8;  // at most 8
+layout(constant_id = 5) const uint COPIES = 2;   // groups of invocations that share the rows of the sums: a power of two up to 32
+const uint STEP = 32, SLICES = 8;
+const uint AT_ONCE = (LATENT | ROPE) % 4 == 0 ? 4 : 1;            // channels of a load
+const uint LOADS = (LATENT + ROPE) / AT_ONCE;                      // of a row, latent and then rotary
+const uint SLICE = (LOADS + SLICES - 1) / SLICES;                  // of an invocation, for the logits
+const uint LANES = 256 / COPIES, OWN = (LATENT / AT_ONCE + LANES - 1) / LANES;  // and for the sums
+const uint SHARE = STEP / COPIES;                                    // rows it sums
+
+// Together within maxComputeSharedMemorySize, please: more hangs some GPUs without a word.
+shared vec4 qs[QUERIES][(LATENT + ROPE + 3) / 4];
+shared float part[QUERIES][SLICES][STEP];
+shared float weights[QUERIES][STEP + 1];
+shared float shrinks[QUERIES], totals[QUERIES];
+shared vec4 ys[QUERIES * COPIES][LANES];
+
+float from_half(uint h) {  // by hand: the built-in conversion may take subnormal numbers for zero
+    const uint a = h & 0x7fffu;
+    const float v = a < 0x400u ? float(a) / 16777216.0 : uintBitsToFloat((a << 13) + 0x38000000u);
+    return (h & 0x8000u) != 0 ? -v : v;
+}
+uint word(bool latent, uint i) { return latent ? latent_words[i] : rope_words[i]; }
+// AT_ONCE channels, the first being element `at`.
+vec4 load(bool latent, uint at) {
+    if (AT_ONCE == 1) {
+        const uint w = word(latent, CACHE == F32 ? at : at / 2);
+        return vec4(CACHE == F32 ? uintBitsToFloat(w) : CACHE == F16 ? from_half(w >> (at % 2 * 16) & 0xffffu)
+                                                                       : uintBitsToFloat(at % 2 != 0 ? w & 0xffff0000u : w << 16), 0.0, 0.0, 0.0);
+    }
+    if (CACHE == F32) return uintBitsToFloat(latent ? latents[at / 4] : ropes[at / 4]);
+    const uint a = word(latent, at / 2), b = word(latent, at / 2 + 1);
+    if (CACHE == BF16) return uintBitsToFloat(uvec4(a << 16, a & 0xffff0000u, b << 16, b & 0xffff0000u));
+    return vec4(from_half(a & 0xffffu), from_half(a >> 16), from_half(b & 0xffffu), from_half(b >> 16));
+}
+
+uint first_row;  // of a list's step: stands in for rows past the end
+uint row_at(uint i, uint end) {
+    if (!LISTS) return min(i, end - 1);
+    const int row = i < end ? entry(i) : -1;
+    return row < 0 ? first_row : uint(row);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, id = sg * 32 + lane;
+    const uint r0 = gl_WorkGroupID.x * QUERIES, all = queries();
+    const uint begin = gl_WorkGroupID.y * p.piece, end = min(begin + p.piece, rows_of(min(r0 + QUERIES, all) - 1));
+    const uint mine = min(r0 + sg, all - 1);
+    const bool live = sg < QUERIES && r0 + sg < all;
+
+    if (sg < QUERIES)
+        for (uint c = lane; c < LATENT + ROPE; c += 32)
+            qs[sg][c / 4][c % 4] = c < LATENT ? ql[output_of(mine) * LATENT + c] : qr[output_of(mine) * ROPE + c - LATENT];
+    vec4 sum[QUERIES][OWN];
+    [[unroll]] for (uint h = 0; h < QUERIES; ++h)
+        [[unroll]] for (uint c = 0; c < OWN; ++c) sum[h][c] = vec4(0.0);
+    float exponent = NOTHING, total = 0.0;
+
+    for (uint j = begin; j < end; j += STEP) {
+        if (LISTS) {
+            if (entry(j) < 0) break;  // the lists have no gaps
+            first_row = uint(entry(j));
+        }
+        barrier();
+        const uint row = row_at(j + lane, end);
+        float s[QUERIES];
+        [[unroll]] for (uint h = 0; h < QUERIES; ++h) s[h] = 0.0;
+        for (uint i = 0; i < SLICE; ++i) {
+            const uint l = sg * SLICE + i, c = l * AT_ONCE;
+            if (l >= LOADS) break;
+            const vec4 k = c < LATENT ? load(true, row * LATENT + c) : load(false, row * ROPE + c - LATENT);
+            [[unroll]] for (uint h = 0; h < QUERIES; ++h) {
+                const vec4 q = qs[h][c / 4];
+                if (AT_ONCE == 4) {
+                    s[h] = fma(k.x, q.x, s[h]);
+                    s[h] = fma(k.y, q.y, s[h]);
+                    s[h] = fma(k.z, q.z, s[h]);
+                    s[h] = fma(k.w, q.w, s[h]);
+                } else {
+                    s[h] = fma(k.x, q[c % 4], s[h]);
+                }
+            }
+        }
+        [[unroll]] for (uint h = 0; h < QUERIES; ++h) part[h][sg][lane] = s[h];
+        barrier();
+
+        if (sg < QUERIES) {
+            float logit = 0.0;
+            [[unroll]] for (uint i = 0; i < SLICES; ++i) logit += part[sg][i][lane];
+            const uint at = j + lane;
+            const bool read = live && at < end && (LISTS ? entry(min(at, end - 1)) >= 0 : at < rows_of(mine));
+            logit = read ? logit * p.scale : HIDDEN;
+            const float most = max(exponent, ceil(subgroupMax(logit))), shrink = power(exponent - most);
+            exponent = most;
+            const float w = exp2(max(logit - exponent, -200.0));
+            total = fma(total, shrink, w);
+            weights[sg][lane] = w;
+            if (lane == 0) shrinks[sg] = shrink;
+        }
+        barrier();
+
+        [[unroll]] for (uint c = 0; c < OWN; ++c) {
+            const uint channel = min((id % LANES + c * LANES) * AT_ONCE, LATENT - AT_ONCE);
+            vec4 v[SHARE];
+            [[unroll]] for (uint i = 0; i < SHARE; ++i) v[i] = load(true, row_at(j + id / LANES * SHARE + i, end) * LATENT + channel);
+            [[unroll]] for (uint h = 0; h < QUERIES; ++h) {
+                vec4 add = vec4(0.0);
+                [[unroll]] for (uint i = 0; i < SHARE; ++i) add = fma(vec4(weights[h][id / LANES * SHARE + i]), v[i], add);
+                sum[h][c] = fma(sum[h][c], vec4(shrinks[h]), add);
+            }
+        }
+    }
+
+    barrier();
+    if (sg < QUERIES) {
+        total = subgroupAdd(total);
+        if (lane == 0) totals[sg] = total;
+    }
+    const uint piece = p.pieces == 1 ? 0 : gl_WorkGroupID.y * p.m * p.heads;
+    [[unroll]] for (uint c = 0; c < OWN; ++c) {
+        barrier();
+        [[unroll]] for (uint h = 0; h < QUERIES; ++h) ys[h * COPIES + id / LANES][id % LANES] = sum[h][c];
+        barrier();
+        const uint channel = (id % LANES + c * LANES) * AT_ONCE;
+        [[unroll]] for (uint h = 0; h < QUERIES; ++h)
+            if (h % COPIES == id / LANES && r0 + h < all && channel < LATENT) {
+                vec4 y = vec4(0.0);
+                [[unroll]] for (uint i = 0; i < COPIES; ++i) y += ys[h * COPIES + i][id % LANES];
+                if (p.pieces == 1) y = totals[h] > 0.0 ? y / totals[h] : vec4(0.0);
+                const uint at = (piece + output_of(r0 + h)) * LATENT + channel;
+                [[unroll]] for (uint i = 0; i < AT_ONCE; ++i) result[at + i] = y[i];
+            }
+    }
+    if (p.pieces > 1 && lane == 0 && live) heads[piece + output_of(mine)] = vec2(exponent, total);
+}

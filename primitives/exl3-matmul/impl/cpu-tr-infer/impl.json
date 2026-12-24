@@ -1,0 +1,15 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "One thread, AVX-512; tiles are decoded into registers and multiplied at once, or decoded 16 at a time for a batch",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, AVX-512BW, FMA and F16C",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-kernels/src/exl3.rs and hadamard.rs at f79563350 (MIT), translated from Rust to C++ with the same arithmetic: the tables of word indices and shifts, the codebook, the permuted activations, the partial sums and the transform; rows_first is transpose_trellis_input_to_output_into of crates/tr-format/src/exl3.rs. New here: decoding 16 tiles at a time for a batch and holding three tokens' sums in registers, the half-integer rates, converting suh and svh 16 at a time, the last step of decode (float16 rows instead of a scatter of float32), and 1 / sqrt(128) correctly rounded (the original has the next larger float32). Those files derive in part from ExLlamaV3 (MIT, copyright Turboderp): the codebook, the reading of the states and the order in a tile; notice in LICENSE. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128}},
+    "decode": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128}},
+    "rows_first": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128}}
+  }
+}

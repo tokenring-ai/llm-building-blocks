@@ -1,0 +1,14 @@
+{
+  "name": "metal-grouped",
+  "summary": "Straight from the GGUF bytes: each pick by itself in float32 for a few tokens; for a batch, picks grouped by expert on the GPU and tiles of up to 32 tokens on the M5's tensor operations, with float32 activations",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After tr-infer at f79563350 (MIT): the grouping of a batch by expert into tiles of up to 32 tokens, gate and up in one kernel and the final sum are the design of its moe_sort, gemm_mpp_moe and moe_combine (crates/tr-model/src/metal/legacy.metal, tensor_ops.metal), the lanes that share all picks' columns that of its moe_down, and the choice one pick at a time that of moe_route_scored (expert_routing.metal). Rewritten for this repository: activations stay float32 where tr-infer rounds them and the weights to float16, the grouping has a fixed order, and the products are from quantized-matmul/metal-tensor-ops of this repository. The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "route": {"score": {"values": [0, 1]}, "n": {"max": 1024}},
+    "experts": {"type": {"values": [8, 12]}, "h": {"multiple_of": 32}, "ffn": {"multiple_of": 32}, "n": {"max": 1024}}
+  }
+}

@@ -1,0 +1,72 @@
+#version 460
+// One token times a GGUF matrix in one of the IQ formats (../../SPEC.md), on the four-way dot product of bytes; -DFORMAT as in
+// blocks.glsl, -DDIGITS=3 for `mul` or 1 for `mul_q8`, as in matmul_digits.comp, which makes the activations' digits first.
+//
+// The products of a scale's columns add up exactly in int32; then the digits' sums are put together and scaled in float32.
+//
+// A workgroup takes 64 rows, a subgroup 8 of them, so that it reads whole cache lines; an invocation has every 32nd group of
+// 32 columns. The activations pass through shared memory, COLUMNS at a time, because all rows use them.
+//
+// Needs subgroups of exactly 32. Dispatch (ceil(n / 64), m).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "blocks.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint n, k; } p;
+layout(set = 0, binding = 2) readonly buffer Digits { uint digits[]; };  // [m / 16][k / 32][DIGITS][16 tokens][32 columns], bytes
+layout(set = 0, binding = 3) readonly buffer Scales { float scales[]; };  // [m / 16][k / 32][16 tokens]
+layout(set = 0, binding = 4) writeonly buffer Y { float y[]; };          // [m][n]
+
+const uint ROWS = 8, COLUMNS = 8192;  // rows of a subgroup
+
+shared uint xs[DIGITS][COLUMNS / 4];
+shared float of_x[COLUMNS / 32];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, id = gl_SubgroupID * 32 + lane, i = lane & 7, t = gl_WorkGroupID.y;
+    const uint r0 = (gl_WorkGroupID.x * 8 + gl_SubgroupID) * ROWS, stride = p.k / 256 * BLOCK, group = t / 16 * (p.k / 32);
+    copy_table(id, 256);
+    float sum[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) sum[r] = 0.0;
+    for (uint c0 = 0; c0 < p.k; c0 += COLUMNS) {
+        const uint columns = min(COLUMNS, p.k - c0);
+        barrier();
+        for (uint w = id; w < columns / 4; w += 256)
+            [[unroll]] for (uint d = 0; d < DIGITS; ++d) xs[d][w] = digits[((group + (c0 / 32 + w / 8)) * DIGITS + d) * 128 + t % 16 * 8 + w % 8];
+        if (id < columns / 32) of_x[id] = scales[(group + c0 / 32 + id) * 16 + t % 16];
+        barrier();
+        // Rows are often a power of two apart, so subgroups that read the same columns would all wait for one memory channel.
+        const uint steps = (columns + 1023) / 1024;
+        for (uint i0 = 0; i0 < steps; ++i0) {
+            const uint j0 = (i0 + gl_WorkGroupID.x * 8 + gl_SubgroupID) % steps * 1024;
+            const bool there = j0 + 32 * lane < columns;
+            const uint at = there ? j0 + 32 * lane : 0, from = (c0 + at) / 256 * BLOCK;
+            Raw raw[ROWS];
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) raw[r] = load(min(r0 + r, p.n - 1) * stride + from, i);
+            uint v[DIGITS][8];
+            [[unroll]] for (uint d = 0; d < DIGITS; ++d)
+                [[unroll]] for (uint w = 0; w < 8; ++w) v[d][w] = xs[d][at / 4 + w];
+            const float scale = there ? of_x[at / 32] : 0.0;
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                uint code[8];
+                vec2 f;
+                unpack(raw[r], min(r0 + r, p.n - 1) * stride + from, i, code, f);
+                [[unroll]] for (uint s = 0; s < SCALES; ++s) {
+                    int c[3] = {0, 0, 0};
+                    [[unroll]] for (uint d = 0; d < DIGITS; ++d)
+                        [[unroll]] for (uint w = 0; w < 8 / SCALES; ++w) c[d] += dotPacked4x8EXT(int(code[s * 4 + w]), int(v[d][s * 4 + w]));
+                    const float whole = DIGITS == 3 ? fma(float(c[0]), 65536.0, float(c[1] * 256 + c[2])) : float(c[0]);
+                    sum[r] = fma(whole, f[s] * scale, sum[r]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        const float s = subgroupAdd(sum[r]);
+        if (lane == 0 && r0 + r < p.n) y[t * p.n + r0 + r] = s;
+    }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "cuda-codes",
+  "summary": "Straight from the GGUF bytes of 17 formats: activations as one or two 8-bit digits multiplied with dp4a, or as float16 or 8-bit integers on the tensor cores for batches",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from 9.0",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (crates/tr-model/src/cuda/projection_q8.cuh, projection_q8*.cu, codes_decode.cuh, ggml_iq_grids.cuh and iq1_grid.cuh at f79563350, MIT, the same copyright holder; not public, contributed by its copyright holder). The kernels, the decoders and the rules that share out the work are its own, for one matrix a call and with the scratch memory given by the caller. Changed here: on the tensor cores a split of the columns may start inside a superblock, which shares them out more evenly; the operation is chosen by the caller, not by the number of tokens and a switch. Left out: formats that are not ggml's, groups of matrices, and padded blocks. The block layouts and the tables follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
+  "ops": {
+    "mul_q8x1": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 18, 19, 20, 21, 22, 23, 29]}, "k": {"multiple_of": 32}, "m": {"max": 65528}},
+    "mul_q8x2": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 18, 19, 20, 21, 22, 23, 29]}, "k": {"multiple_of": 32}, "m": {"max": 65528}},
+    "mul_f16": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 18, 19, 20, 21, 22, 23, 29]}, "k": {"multiple_of": 32}, "m": {"max": 65528}}
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "name": "cpu-vnni-rows",
+  "summary": "One thread, 12 GGUF formats: row by row straight from the file's bytes, 8-bit products with VNNI or decoded to float32; IQ1 also from strips of 16 rows, with VNNI or on AMX tiles",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, DQ, VL and VNNI, and BMI2 (Intel from Ice Lake, AMD from Zen 4); AMX-INT8 is used where there is one",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (crates/tr-kernels/src/quant_dot.rs, ggml_gemv.rs, ggml_vnni.rs, ggml_q8k.rs, iq1_strips.rs and quant.rs at f79563350, MIT, the same copyright holder; not public, contributed by its copyright holder), from Rust to C++. iq1_strips.cpp (mul_q8x1) is its kernel; changed: gathers from the table, tiles from 9 tokens and not 16, a partial sum every 1024 columns with tiles. rows_matmul.cpp has its row products: the same rounding, integers and order of blocks. Changed there: registers of 512 bits and scales as the second factor of vpdpwssd; a block is decoded once for up to 64 tokens in every format, where tr-infer did so for IQ formats only; vectors of float32 sums, not one; vector decoders for Q4_0, Q5_0, Q5_1 (loops over single codes in tr-infer) and for mul's float32 weights. Added for this repository: mul_q8 of Q4_1, IQ1_S and IQ1_M, and mul of the formats that tr-infer multiplies as integers only. The block layouts, the table of IQ1 and the rounding of mul_q8 follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
+  "ops": {
+    "mul": {
+      "type": {
+        "values": [
+          2,
+          3,
+          6,
+          7,
+          10,
+          11,
+          12,
+          13,
+          14,
+          19,
+          20,
+          29
+        ]
+      },
+      "k": {
+        "multiple_of": 32
+      }
+    },
+    "mul_q8": {
+      "type": {
+        "values": [
+          2,
+          3,
+          6,
+          7,
+          10,
+          11,
+          12,
+          13,
+          14,
+          19,
+          20,
+          29
+        ]
+      },
+      "k": {
+        "multiple_of": 32
+      }
+    },
+    "mul_q8x1": {
+      "type": {
+        "values": [
+          19,
+          29
+        ]
+      },
+      "k": {
+        "multiple_of": 256
+      }
+    }
+  }
+}

@@ -1,0 +1,257 @@
+{
+ "implementation": "vulkan-cooperative",
+ "source_sha256": "342ec604cbfe4abbbcd4ad5f2754464519639a9b1402a3f88d7235169d2e616b",
+ "date": "2026-12-23",
+ "hardware": {
+  "gpu": "NVIDIA GeForce RTX 4070",
+  "driver": "NVIDIA 615.71.10"
+ },
+ "largest_error": {
+  "attend": {
+   "y": 2.817532268157575e-07,
+   "long": 3.2200399091818876e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 1024,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 2048,
+   "median_us": 16.557,
+   "min_us": 16.343,
+   "max_us": 18.461
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 16384,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 0,
+    "v_type": 0
+   },
+   "calls_per_batch": 128,
+   "median_us": 293.156,
+   "min_us": 292.839,
+   "max_us": 293.675
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 16384,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 256,
+   "median_us": 151.934,
+   "min_us": 151.859,
+   "max_us": 152.03
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 16384,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 30,
+    "v_type": 30
+   },
+   "calls_per_batch": 128,
+   "median_us": 159.834,
+   "min_us": 159.431,
+   "max_us": 160.276
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 16384,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 8,
+    "v_type": 8
+   },
+   "calls_per_batch": 256,
+   "median_us": 93.654,
+   "min_us": 93.098,
+   "max_us": 94.088
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 131072,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 32,
+   "median_us": 1149.851,
+   "min_us": 1148.696,
+   "max_us": 1152.037
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 131072,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 8,
+    "v_type": 8
+   },
+   "calls_per_batch": 32,
+   "median_us": 674.386,
+   "min_us": 668.87,
+   "max_us": 716.742
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 16,
+    "n": 4096,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 256,
+   "median_us": 85.828,
+   "min_us": 85.369,
+   "max_us": 85.971
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 64,
+    "n": 2048,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 0,
+    "v_type": 0
+   },
+   "calls_per_batch": 128,
+   "median_us": 229.749,
+   "min_us": 228.563,
+   "max_us": 230.635
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 64,
+    "n": 2048,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 256,
+   "median_us": 129.718,
+   "min_us": 129.398,
+   "max_us": 129.877
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 64,
+    "n": 2048,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 30,
+    "v_type": 30
+   },
+   "calls_per_batch": 256,
+   "median_us": 141.36,
+   "min_us": 141.145,
+   "max_us": 141.93
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 64,
+    "n": 2048,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 8,
+    "v_type": 8
+   },
+   "calls_per_batch": 128,
+   "median_us": 175.679,
+   "min_us": 175.291,
+   "max_us": 176.756
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 256,
+    "n": 2048,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 64,
+   "median_us": 442.012,
+   "min_us": 441.167,
+   "max_us": 443.534
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 256,
+    "n": 2048,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 8,
+    "v_type": 8
+   },
+   "calls_per_batch": 64,
+   "median_us": 606.243,
+   "min_us": 604.003,
+   "max_us": 607.137
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 512,
+    "n": 512,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 128,
+   "median_us": 158.738,
+   "min_us": 158.231,
+   "max_us": 160.464
+  }
+ ]
+}

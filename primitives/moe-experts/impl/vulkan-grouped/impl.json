@@ -1,0 +1,42 @@
+{
+  "name": "vulkan-grouped",
+  "summary": "Routing with a subgroup for each token; experts by sorting the picks into tiles, on 8-bit cooperative matrices with the activations as 24-bit integers, or in float32 for experts that one or two tokens picked",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3 and subgroups of 32 (NVIDIA, AMD from RDNA). Signed 8-bit cooperative matrices of 16 x 16 or 16 x 32 with int32 results (VK_KHR_cooperative_matrix) are used if there are any; without them the experts run in float32, which is slow for many tokens",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "route is based on tr-infer's Vulkan kernel route.comp (crates/tr-model/src/vulkan/route.comp at f79563350, MIT): the picks one after another by a maximum over the subgroup, the lower expert on a tie, their scores added up with the rounding errors kept. Changed: a subgroup holds a whole token in registers, as in moe-experts/rocm-grouped, softmax is there too, and exp is computed here, because Vulkan's may be off by more the larger its argument is. The experts are written for this repository: the products are from quantized-matmul/vulkan-cooperative, the sorting into tiles follows moe-experts/cuda-grouped and moe-experts/rocm-grouped (MIT). tr-infer's own Vulkan experts (ggml_experts.comp) round the activations to 8 bits, which is another operation; no code is from there. The block layouts and the unpacking of Q4_K's scales follow ggml (llama.cpp: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "route": {
+      "score": {
+        "values": [
+          0,
+          1
+        ]
+      },
+      "n": {
+        "max": 1024
+      }
+    },
+    "experts": {
+      "type": {
+        "values": [
+          8,
+          12
+        ]
+      },
+      "h": {
+        "multiple_of": 32
+      },
+      "ffn": {
+        "multiple_of": 32
+      },
+      "n": {
+        "max": 1024
+      }
+    }
+  }
+}

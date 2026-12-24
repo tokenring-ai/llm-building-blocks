@@ -1,0 +1,17 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "16 rows at a time for 16 or 32 heads, a token's rows cut into parts when the tokens are few; the rounded forms on the tensor cores",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda/compressed_attention.cu at f79563350. From there: the kernels k_csa_emit and k_v41_pool_and_norm (here pool_block), k_v41_select_candidates (choose_groups), k_v41_index_score_tc (score_tiles), k_attn (attend_wide), k_v41_attn_warp and k_v41_attn_warp_splitk (attend_warp), k_v41_attn_tc_prefill and k_v41_attn_tc_splitk (attend_tiles) and k_v41_attn_combine (combine). The decoder of KVarN tiles in k_attn (Apache-2.0, Huawei) is left out. Changed: plain tensors in place of the engine's state; split and unsplit forms are one template; more parts for 2 to 64 tokens; the sums of weights keep their lost part; a head may have no sink; `pool` reads its rows twice, not three times; Q8_0 rows are read 4 bytes at a time. The arithmetic was checked against the code that DeepSeek publishes with V4-Flash, V4-Pro and V4.1-Flash (MIT); no code was taken from it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "pool": {"dim": {"min": 1, "max": 1024}},
+    "candidates": {},
+    "score_bf16": {"heads": {"min": 1, "max": 64}, "dim": {"multiple_of": 16, "max": 128}, "m": {"max": 65535}},
+    "attend": {"dim": {"multiple_of": 16, "max": 512}, "heads": {"max": 65535}},
+    "attend_bf16": {"dim": {"multiple_of": 16, "max": 512}, "heads": {"max": 65535}, "parts": {"min": 0, "max": 96}}
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "All in float32 on the M5's tensor operations: weights for 32 queries and 32 rows of the cache at a time, then the sums of the rows; chosen rows are copied once for all heads of a token",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. The passes are those of tr-infer (pl_attend and pl_attend_sum_rows in crates/tr-model/src/metal/latent_attention.metal at f79563350, MIT, by the same author): the logits of a query over its rows, their softmax kept in memory, and sums that read a cached row once for many heads. That code is a scalar loop for each head and none of it was left: tiles on the tensor operations, exponentials with their power of two apart as in cuda-tensor-core of this repository, and one copy of the chosen rows for all heads.",
+  "ops": {
+    "dense": {},
+    "indexed": {}
+  }
+}

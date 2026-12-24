@@ -1,0 +1,13 @@
+{
+  "name": "rocm-wmma",
+  "summary": "One walk over the cache in pieces that are merged, on float16 matrix instructions with float32 sums, where queries and weights are pairs of float16 numbers and nothing is rounded to float16 alone",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Based on tr-infer's ROCm attention kernel for prompts, attn_flash_wmma (crates/tr-model/src/hip/kernels.hip at f79563350, MIT): a block walks over one head of the cache, stages 32 positions in the LDS as float16, values transposed, and its waves compute logits, a running softmax in float32 and the sums, with its layout of the lanes. That kernel rounds queries and weights to float16 and so is another operation. Changed here: both are pairs of float16 numbers; caches of float32, bfloat16 and Q8_0; the running maximum is a power of two; waves share the channels of a query; pieces of the cache that are merged, as in tr-infer's attn_decode_split and this repository's kv-attention/cuda-tensor-core (MIT). How the matrix instruction's operands lie in the lanes is as in tr-infer's qsa3.hip, which was ported from work on llama.cpp (MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {"dim": {"min": 8, "max": 256, "multiple_of": 8}}
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "tr-infer's method: a block a plane encodes a tile; attention rotates the query, sums straight from the codes of a tile at a time, and splits long caches among blocks",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; dependent launch is used from compute capability 9.0",
+  "authors": ["Mark Dierolf", "the KVarN authors (Huawei Technologies Switzerland AG)"],
+  "license": "Apache-2.0",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-model/src/cuda/resident_dense_kvarn.cuh and hadamard.cuh at commit f79563350, without its position bias, sink and gate, and then reworked: encode takes deviations in one pass and with reciprocals, and one attention kernel that reads whole tiles replaces four that read a few rows at a time. They derive from KVarN (https://github.com/huawei-csl/KVarN at 7586257f, Apache-2.0). decode as a kernel of its own is new, put together from tr-infer's functions for one stored value",
+  "ops": {
+    "encode": {"dim": {"values": [32, 64, 128, 256]}},
+    "decode": {"dim": {"values": [32, 64, 128, 256]}},
+    "attend": {"dim": {"values": [32, 64, 128, 256]}}
+  }
+}

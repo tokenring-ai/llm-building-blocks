@@ -1,0 +1,15 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "8 heads for each reading of a row, all heads for each 64 rows, on one thread; the exact operations only",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, DQ and VL",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/ops/csa.rs (compress, pool_softmax, attend_keys, select_candidate_blocks) at f79563350. Kept from it: the arithmetic and its order, which is maxima first and then weights, one softmax a column in `pool`, and a group's best score before the choice; also the 8 queries that share a pass over the rows in crates/tr-kernels/src/attn.rs (attend_block) and the exponential of crates/tr-kernels/src/elem.rs (exp512). New here: the loops, in C++. The original reads all rows once for every head and takes exponentials one by one; here 8 heads share a row in registers and all heads share 64 rows in the L2 cache, exponentials are vectors, weights are added up in groups, and results below 2^-126 are flushed to 0. The arithmetic was checked against the code that DeepSeek publishes with V4-Flash, V4-Pro and V4.1-Flash (MIT); no code was taken from it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "pool": {},
+    "candidates": {},
+    "attend": {"dim": {"multiple_of": 16}}
+  }
+}

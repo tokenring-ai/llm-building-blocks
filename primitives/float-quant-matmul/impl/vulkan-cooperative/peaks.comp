@@ -1,0 +1,21 @@
+#version 460
+// The largest magnitude of each token. Dispatch (m). Needs subgroups of exactly 32.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint k; } p;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };        // [m][k]
+layout(set = 0, binding = 1) writeonly buffer Peak { float peak[]; };  // [m]
+shared float tops[8];
+
+void main() {
+    float v = 0.0;
+    for (uint j = gl_LocalInvocationIndex; j < p.k; j += 256) v = max(v, abs(x[gl_WorkGroupID.x * p.k + j]));
+    v = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0) tops[gl_SubgroupID] = v;
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        for (int i = 1; i < 8; ++i) v = max(v, tops[i]);
+        peak[gl_WorkGroupID.x] = v;
+    }
+}

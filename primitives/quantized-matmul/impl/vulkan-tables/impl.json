@@ -1,0 +1,44 @@
+{
+  "name": "vulkan-tables",
+  "summary": "Straight from the GGUF bytes of the IQ formats, tables looked up in shared memory: the four-way byte dot product for one token, cooperative matrices for more, on integers small enough that no sum rounds",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3, subgroups of 32 and the packed four-way dot product (NVIDIA, AMD from RDNA2). Cooperative matrices of 16 x 16 by 16 x 16 in float16, or signed 8-bit ones of 16 x 16 or 16 x 32 (VK_KHR_cooperative_matrix), are used if there are any; without them each token is multiplied by itself, which is slow for many",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The one-token kernel is based on tr-infer's Vulkan kernel iq_q8.comp (crates/tr-model/src/vulkan/iq_q8.comp at f79563350, MIT): the tables copied to shared memory, four table bytes at once negated with an exclusive or and an addition, the four-way dot product on them, 8 rows a workgroup's share. Changed: the activations are exact enough for mul (24-bit integers by 32 columns in three digits; the 8-bit rows there are another operation) or rounded as ggml does (mul_q8), whole words are read and shifted instead of single bytes, the signs need no table, and a subgroup takes 8 rows. The tile, the digits and the launch code are from this repository's quantized-matmul/vulkan-cooperative, the two float16 digits and the split of the columns from cuda-tables and rocm-tables (MIT). No code is from tr-infer's mm_cm.comp. The block layouts, the tables in iq_tables.h and the rounding of mul_q8 follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {
+      "type": {
+        "values": [
+          16,
+          17,
+          18,
+          21,
+          22,
+          23
+        ]
+      },
+      "k": {
+        "multiple_of": 256
+      }
+    },
+    "mul_q8": {
+      "type": {
+        "values": [
+          16,
+          17,
+          18,
+          21,
+          22,
+          23
+        ]
+      },
+      "k": {
+        "multiple_of": 256
+      }
+    }
+  }
+}

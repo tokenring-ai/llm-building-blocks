@@ -1,0 +1,14 @@
+#version 460
+// Adds up the splits of matmul_tile.comp. Dispatch (ceil(n / 256), m, 1).
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint n, m, splits; } p;
+layout(set = 0, binding = 0) readonly buffer Part { float part[]; };  // [splits][m][n]
+layout(set = 0, binding = 1) writeonly buffer Y { float y[]; };       // [m][n]
+
+void main() {
+    const uint at = gl_WorkGroupID.y * p.n + gl_GlobalInvocationID.x;
+    if (gl_GlobalInvocationID.x >= p.n) return;
+    float s = 0.0;
+    for (uint i = 0; i < p.splits; ++i) s += part[i * p.m * p.n + at];
+    y[at] = s;
+}

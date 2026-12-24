@@ -64,8 +64,8 @@ class Manifests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = pathlib.Path(tmp) / "sinkhorn" / "impl" / good.name
             d.mkdir(parents=True)
-            for f in ("reference.py", "cases.py"):
-                (d.parents[1] / f).write_text((good.dir.parents[1] / f).read_text())
+            for f in good.dir.parents[1].glob("*.py"):  # a reference may read tables from a file beside it
+                (d.parents[1] / f.name).write_text(f.read_text())
             for f in good.dir.iterdir():
                 (d / f.name).write_bytes(f.read_bytes())
             change(d)

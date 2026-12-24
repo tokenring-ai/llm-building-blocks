@@ -1,0 +1,15 @@
+{
+  "name": "cuda-rows",
+  "summary": "Straight from the GGUF bytes of 19 formats, weights decoded to float32 and multiplied in float32: row by row for a few tokens, tiles of 64 rows by 64 tokens for many",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from 9.0",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (crates/tr-model/src/cuda/ggml_rows.cu, ggml_rows.cuh, ggml_block_decode.cuh, ggml_iq_grids.cuh and iq1_grid.cuh at f79563350, MIT, the same copyright holder; not public, contributed by its copyright holder). Its decoders and its three kernels for float32 activations, with the type a template parameter and one matrix a call. Changed here: the formats without a superblock reader of their own also decode once for up to 8 tokens and share a row among warps (their kernel took one token at a time); the tile keeps a partial sum for every 64 columns, where one sum over all columns exceeded mul's bound; which kernel runs follows from the outputs and the card's size, not from 16 tokens. Left out: its lossy conversion of K formats to Q8_0 for batches, which is not mul. The block layouts, the tables and the order of decoding follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
+  "ops": {
+    "mul": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29]}, "k": {"multiple_of": 32}}
+  }
+}

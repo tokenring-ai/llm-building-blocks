@@ -1,0 +1,240 @@
+{
+ "implementation": "metal-tensor-ops",
+ "source_sha256": "1d35bbda5a56c9e429269b43c6e5358ec63d34be4baad4ffe249c02c66559a05",
+ "date": "2026-12-23",
+ "hardware": {
+  "gpu": "Apple M5 Ultra",
+  "driver": "macOS Version 27.0.1 (Build 26A434)"
+ },
+ "largest_error": {
+  "mul": {
+   "y": 5.638435472279874e-07
+  },
+  "mul_quant": {
+   "y": 2.7500434776440087e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "mul",
+   "params": {
+    "m": 1,
+    "format": 0,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 2048,
+   "median_us": 13.231,
+   "min_us": 12.852,
+   "max_us": 13.313
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 16,
+    "format": 0,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 512,
+   "median_us": 40.977,
+   "min_us": 40.722,
+   "max_us": 41.148
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 256,
+    "format": 0,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 64,
+   "median_us": 412.863,
+   "min_us": 409.381,
+   "max_us": 415.15
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 1,
+    "format": 3,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 2048,
+   "median_us": 15.36,
+   "min_us": 15.298,
+   "max_us": 15.495
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 16,
+    "format": 3,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 512,
+   "median_us": 42.282,
+   "min_us": 41.987,
+   "max_us": 42.97
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 256,
+    "format": 3,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 64,
+   "median_us": 432.469,
+   "min_us": 420.02,
+   "max_us": 456.523
+  },
+  {
+   "op": "mul_quant",
+   "params": {
+    "m": 1,
+    "format": 0,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 2048,
+   "median_us": 15.402,
+   "min_us": 15.311,
+   "max_us": 15.445
+  },
+  {
+   "op": "mul_quant",
+   "params": {
+    "m": 16,
+    "format": 0,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 32.868,
+   "min_us": 32.677,
+   "max_us": 33.116
+  },
+  {
+   "op": "mul_quant",
+   "params": {
+    "m": 256,
+    "format": 0,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 128,
+   "median_us": 188.664,
+   "min_us": 184.792,
+   "max_us": 195.618
+  },
+  {
+   "op": "mul_quant",
+   "params": {
+    "m": 1,
+    "format": 3,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 2048,
+   "median_us": 17.268,
+   "min_us": 17.237,
+   "max_us": 17.366
+  },
+  {
+   "op": "mul_quant",
+   "params": {
+    "m": 16,
+    "format": 3,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 33.315,
+   "min_us": 33.132,
+   "max_us": 33.671
+  },
+  {
+   "op": "mul_quant",
+   "params": {
+    "m": 256,
+    "format": 3,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 128,
+   "median_us": 205.251,
+   "min_us": 200.248,
+   "max_us": 213.399
+  },
+  {
+   "op": "mul_quant",
+   "params": {
+    "m": 16,
+    "format": 2,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 35.953,
+   "min_us": 35.736,
+   "max_us": 36.113
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 1,
+    "format": 0,
+    "n": 4096,
+    "k": 12288
+   },
+   "calls_per_batch": 1024,
+   "median_us": 32.149,
+   "min_us": 31.531,
+   "max_us": 34.344
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 256,
+    "format": 0,
+    "n": 4096,
+    "k": 12288
+   },
+   "calls_per_batch": 32,
+   "median_us": 1216.45,
+   "min_us": 1198.827,
+   "max_us": 1247.776
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 1,
+    "format": 0,
+    "n": 2048,
+    "k": 7168
+   },
+   "calls_per_batch": 2048,
+   "median_us": 14.185,
+   "min_us": 14.153,
+   "max_us": 14.378
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 16,
+    "format": 0,
+    "n": 2048,
+    "k": 7168
+   },
+   "calls_per_batch": 512,
+   "median_us": 46.192,
+   "min_us": 45.117,
+   "max_us": 49.099
+  }
+ ]
+}

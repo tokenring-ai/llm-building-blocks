@@ -1,0 +1,93 @@
+#version 460
+// Tokens, each by itself, times a matrix of NVFP4 (-DNVFP4) or FP8 weights (../../SPEC.md) in float32.
+//
+// A workgroup takes 64 rows, a subgroup 8 of them, so that it reads whole cache lines; an invocation has every 32nd group of
+// 32 columns. The activations pass through shared memory, COLUMNS at a time, because all rows use them.
+//
+// Needs subgroups of exactly 32. Dispatch (ceil(n / 64), m).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint FORMAT = 0;    // as in SPEC.md
+layout(constant_id = 1) const bool WHOLE = true;  // k is a multiple of 32
+layout(push_constant) uniform Push { uint n, k; float last; } p;  // last: what every output is multiplied with at the end
+#include "weights.glsl"
+layout(set = 0, binding = 2) readonly buffer X { float x[]; };   // [m][k]
+layout(set = 0, binding = 3) writeonly buffer Y { uint y[]; };  // [m][n]
+
+const uint ROWS = 8, COLUMNS = 8192;  // rows of a subgroup
+shared vec4 xs[COLUMNS / 4];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, id = gl_SubgroupID * 32 + lane, t = gl_WorkGroupID.y;
+    const uint r0 = (gl_WorkGroupID.x * 8 + gl_SubgroupID) * ROWS;
+    float sum[ROWS];
+    uint bad[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) sum[r] = 0.0, bad[r] = 0;
+    for (uint c0 = 0; c0 < p.k; c0 += COLUMNS) {
+        const uint columns = min(COLUMNS, p.k - c0);
+        barrier();
+        for (uint i = id; i < (columns + 31) / 32 * 8; i += 256) {
+            vec4 v = vec4(0.0);
+            [[unroll]] for (uint e = 0; e < 4; ++e)
+                if (4 * i + e < columns) v[e] = x[t * p.k + c0 + 4 * i + e];
+            xs[i] = v;
+        }
+        barrier();
+        // Rows are often a power of two apart, so subgroups that read the same columns would all wait for one memory channel.
+        const uint steps = (columns + 1023) / 1024;
+        for (uint i0 = 0; i0 < steps; ++i0) {
+            const uint j0 = (i0 + gl_WorkGroupID.x * 8 + gl_SubgroupID) % steps * 1024;
+            const bool there = j0 + 32 * lane < columns;
+            const uint at = there ? j0 + 32 * lane : 0, c = c0 + at;
+            Raw raw[ROWS];
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) raw[r] = load(min(r0 + r, p.n - 1) * p.k, c);
+            vec4 v[8];
+            [[unroll]] for (uint i = 0; i < 8; ++i) v[i] = xs[at / 4 + i];
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                const uint row = min(r0 + r, p.n - 1);
+                float s = 0.0;
+#ifdef NVFP4
+                [[unroll]] for (uint h = 0; h < 2; ++h) {
+                    float part = 0.0;
+                    [[unroll]] for (uint i = 0; i < 2; ++i)
+                        [[unroll]] for (uint e = 0; e < 4; ++e) {
+                            const f16vec2 w = pair(raw[r].q[2 * h + i], e);
+                            part = fma(float(w.x), v[4 * h + 2 * i][e], part);
+                            part = fma(float(w.y), v[4 * h + 2 * i + 1][e], part);
+                        }
+                    const uint code = raw[r].scale >> 8 * h & 127;
+                    const bool in_row = there && c + 16 * h < p.k;
+                    if (in_row && code == 127) bad[r] = 1;
+                    s = fma(part, in_row ? fp8_scale(code) * 16384.0 : 0.0, s);
+                }
+#else
+                uint nan = 0;
+                [[unroll]] for (uint i = 0; i < 8; ++i) {
+                    const uint q = four(raw[r], row * p.k, i);
+                    [[unroll]] for (uint e = 0; e < 2; ++e) {
+                        const f16vec2 w = pair(q, e);
+                        s = fma(float(w.x), v[i][e], s);
+                        s = fma(float(w.y), v[i][e + 2], s);
+                    }
+                    nan |= nans(WHOLE ? q : in_row(q, 4 * i + c));
+                }
+                if (there) bad[r] |= nan & NANS;
+                if (FORMAT == BLOCK) s *= uintBitsToFloat(scale_words[row / 128 * ((p.k + 127) / 128) + c / 128]);
+#endif
+                sum[r] += there ? s : 0.0;
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        const float s = subgroupAdd(sum[r]);
+        const bool nan = subgroupOr(bad[r]) != 0;
+        if (lane == 0 && r0 + r < p.n) {
+            const float to = FORMAT == TENSOR ? uintBitsToFloat(scale_words[0]) : FORMAT == ROW ? uintBitsToFloat(scale_words[r0 + r]) : p.last;
+            y[t * p.n + r0 + r] = nan ? 0x7fc00000u : floatBitsToUint(s * (FORMAT == 0 ? 1.0 : 256.0) * to);
+        }
+    }
+}

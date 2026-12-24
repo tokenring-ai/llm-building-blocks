@@ -1,0 +1,266 @@
+{
+ "implementation": "vulkan-cooperative",
+ "source_sha256": "5cae65834b08b2e37edcbf70f0311a06c46ad04cb997804a3fb3518ae1eb8acc",
+ "date": "2026-12-23",
+ "hardware": {
+  "gpu": "AMD Radeon Graphics (RADV GFX1151)",
+  "driver": "radv Mesa 25.0.7-2+deb13u1"
+ },
+ "largest_error": {
+  "dense": {
+   "y": 2.4040208156899135e-07
+  },
+  "indexed": {
+   "y": 2.687586286469653e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "dense",
+   "params": {
+    "m": 1,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 1
+   },
+   "calls_per_batch": 128,
+   "median_us": 132.321,
+   "min_us": 130.762,
+   "max_us": 169.484
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 16,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 1
+   },
+   "calls_per_batch": 8,
+   "median_us": 2023.838,
+   "min_us": 2008.121,
+   "max_us": 2598.501
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 64,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 1
+   },
+   "calls_per_batch": 4,
+   "median_us": 7526.846,
+   "min_us": 7479.316,
+   "max_us": 8125.381
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 1,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 1
+   },
+   "calls_per_batch": 16,
+   "median_us": 1088.696,
+   "min_us": 925.521,
+   "max_us": 1267.855
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 1,
+    "n": 131072,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 1
+   },
+   "calls_per_batch": 4,
+   "median_us": 4569.069,
+   "min_us": 4195.948,
+   "max_us": 4949.138
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 1,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 0
+   },
+   "calls_per_batch": 128,
+   "median_us": 204.897,
+   "min_us": 203.356,
+   "max_us": 223.264
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 16,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 0
+   },
+   "calls_per_batch": 8,
+   "median_us": 3210.54,
+   "min_us": 3203.764,
+   "max_us": 3824.41
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 1,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 2
+   },
+   "calls_per_batch": 128,
+   "median_us": 156.816,
+   "min_us": 155.089,
+   "max_us": 198.071
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 16,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 2
+   },
+   "calls_per_batch": 8,
+   "median_us": 2394.254,
+   "min_us": 2334.463,
+   "max_us": 3061.577
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 1,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 1
+   },
+   "calls_per_batch": 256,
+   "median_us": 83.486,
+   "min_us": 80.34,
+   "max_us": 102.561
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 16,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 1
+   },
+   "calls_per_batch": 16,
+   "median_us": 1184.759,
+   "min_us": 1144.998,
+   "max_us": 1515.559
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 64,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 1
+   },
+   "calls_per_batch": 4,
+   "median_us": 4744.241,
+   "min_us": 4493.379,
+   "max_us": 5901.686
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 1,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 0
+   },
+   "calls_per_batch": 128,
+   "median_us": 127.932,
+   "min_us": 121.506,
+   "max_us": 159.685
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 16,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 0
+   },
+   "calls_per_batch": 16,
+   "median_us": 1894.761,
+   "min_us": 1880.58,
+   "max_us": 1950.568
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 1,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 2
+   },
+   "calls_per_batch": 256,
+   "median_us": 94.757,
+   "min_us": 94.074,
+   "max_us": 108.743
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 16,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 2
+   },
+   "calls_per_batch": 16,
+   "median_us": 1361.284,
+   "min_us": 1347.582,
+   "max_us": 1600.382
+  }
+ ]
+}

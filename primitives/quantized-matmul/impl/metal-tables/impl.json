@@ -1,0 +1,14 @@
+{
+  "name": "metal-tables",
+  "summary": "Straight from the GGUF bytes of the IQ formats: blocks unpacked to whole numbers that float16 holds exactly, the M5's tensor operations for more than two tokens, float32 multiply-adds for fewer",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After tr-infer, crates/tr-model/src/metal/tensor_ops.metal and formats.metal at f79563350 (MIT): unpacking the rows of a tile from the file's blocks to float16 in threadgroup memory and multiplying them on the tensor operations is its gemm_mpp_q, and the unpacking by 32 columns after its unit decoders. Rewritten for this repository: tr-infer rounds each weight, d included, and by default the activations to float16; here float16 holds the whole numbers of a block, which it does exactly, d is applied to the sums, and the activations stay float32. The launch code and the split of the columns are from quantized-matmul/metal-tensor-ops, the packed tables in iq_tables.h from cuda-tables. The block layouts, the tables and the rounding of mul_q8 follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [16, 17, 18, 21, 22, 23]}, "k": {"multiple_of": 256}},
+    "mul_q8": {"type": {"values": [16, 17, 18, 21, 22, 23]}, "k": {"multiple_of": 256}}
+  }
+}

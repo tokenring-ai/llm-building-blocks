@@ -1,0 +1,34 @@
+{
+  "name": "vulkan-cooperative",
+  "summary": "Straight from the checkpoint's bytes: float32 for one token; for more, float16 cooperative matrices with float32 sums on the weights widened to float16, with activations as two float16 each for mul and one for mul_quant",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3, subgroups of 32 and float16 arithmetic that keeps subnormal numbers (NVIDIA, AMD from RDNA). Float16 cooperative matrices of 16 x 16 by 16 x 16 with float32 results (VK_KHR_cooperative_matrix) are used if there are any; without them each token is multiplied by itself, which is slow for many",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository from the specification, after float-quant-matmul/rocm-wmma (MIT, same author), whose moving of a code's bits to a float16, two parts of an activation and staggered tiles it has; the tile and the launch code are from quantized-matmul/vulkan-tables. The division that rounds correctly is new. tr-infer's Vulkan kernels (crates/tr-model/src/vulkan at f79563350, MIT) were looked at and no code is from them: fp4_q8.comp is for another 4-bit format, whose largest number is 5 and not 6, and iq_q8.comp's NVFP4 is multiplied with activations of 8 bits, which is another operation. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {
+      "format": {
+        "values": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    "mul_quant": {
+      "format": {
+        "values": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    }
+  }
+}

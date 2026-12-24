@@ -1,0 +1,233 @@
+{
+ "implementation": "vulkan-grouped",
+ "source_sha256": "68cbbb3acdd2894908a932911c7b23409aef82972b5b43539672f5ef30a958b1",
+ "date": "2026-12-23",
+ "hardware": {
+  "gpu": "AMD Radeon Graphics (RADV GFX1151)",
+  "driver": "radv Mesa 25.0.7-2+deb13u1"
+ },
+ "largest_error": {
+  "route": {
+   "idx": 9.618079586983006e-08,
+   "weight": 1.4791391136620978e-07
+  },
+  "experts": {
+   "y": 2.4065344505447375e-06
+  }
+ },
+ "timings": [
+  {
+   "op": "route",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "score": 0
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.634,
+   "min_us": 3.629,
+   "max_us": 3.829
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "score": 0
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.59,
+   "min_us": 3.587,
+   "max_us": 3.593
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "score": 0
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.251,
+   "min_us": 4.172,
+   "max_us": 4.351
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 1,
+    "n": 256,
+    "k": 8,
+    "score": 1
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.951,
+   "min_us": 4.897,
+   "max_us": 5.008
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 16,
+    "n": 256,
+    "k": 8,
+    "score": 1
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.902,
+   "min_us": 4.881,
+   "max_us": 4.914
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 256,
+    "n": 256,
+    "k": 8,
+    "score": 1
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.087,
+   "min_us": 5.028,
+   "max_us": 5.142
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 12
+   },
+   "calls_per_batch": 256,
+   "median_us": 72.319,
+   "min_us": 72.006,
+   "max_us": 76.382
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 12
+   },
+   "calls_per_batch": 32,
+   "median_us": 1059.365,
+   "min_us": 1056.347,
+   "max_us": 1065.641
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 12
+   },
+   "calls_per_batch": 2,
+   "median_us": 3951.37,
+   "min_us": 3811.666,
+   "max_us": 5165.419
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 8
+   },
+   "calls_per_batch": 128,
+   "median_us": 154.721,
+   "min_us": 154.261,
+   "max_us": 156.183
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 8
+   },
+   "calls_per_batch": 16,
+   "median_us": 1614.403,
+   "min_us": 1612.44,
+   "max_us": 1625.026
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 8
+   },
+   "calls_per_batch": 8,
+   "median_us": 4472.469,
+   "min_us": 4457.892,
+   "max_us": 4714.239
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 12
+   },
+   "calls_per_batch": 32,
+   "median_us": 920.071,
+   "min_us": 916.482,
+   "max_us": 929.047
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 2,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 12
+   },
+   "calls_per_batch": 16,
+   "median_us": 1490.943,
+   "min_us": 1474.885,
+   "max_us": 1528.977
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 32,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 12
+   },
+   "calls_per_batch": 4,
+   "median_us": 6254.943,
+   "min_us": 5488.847,
+   "max_us": 6407.836
+  }
+ ]
+}

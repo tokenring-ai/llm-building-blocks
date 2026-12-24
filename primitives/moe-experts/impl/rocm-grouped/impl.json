@@ -1,0 +1,14 @@
+{
+  "name": "rocm-grouped",
+  "summary": "Straight from the GGUF bytes: one token in float32; for a batch, picks grouped by expert on the GPU and tiles of up to 32 tokens on the matrix instructions, on integers small enough that no sum rounds",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "`route` is based on tr-infer's ROCm routing kernels, route_topk_m_wave and route_sigmoid_m_wave (crates/tr-model/src/hip/kernels.hip at f79563350, MIT): a wave a token, the logits in registers, each pick a maximum over the wave whose winner is masked out, the lower expert on a tie, the weights over a float64 sum. Changed: a softmax over all experts, up to 1024 experts and any k, the specification's eps in place of a floor under the sum. `experts` was written for this repository: tr-infer's own (experts_tiles in crates/tr-model/src/hip/ggml_experts.hip) also groups the picks by expert and multiplies tiles on the matrix instructions, but with activations rounded to 8 bits, which is another operation; no code is from there. The grouping on the GPU is from moe-experts/cuda-grouped, the products of blocks and activations from quantized-matmul/rocm-wmma, both in this repository (MIT). Which lane holds what of the matrix instruction's operands is from tr-infer's ggml_mmq (ggml_rows.hip beside it). The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "route": {"score": {"values": [0, 1]}, "n": {"max": 1024}},
+    "experts": {"type": {"values": [8, 12]}, "h": {"multiple_of": 32}, "ffn": {"multiple_of": 32}, "n": {"max": 1024}}
+  }
+}

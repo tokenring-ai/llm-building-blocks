@@ -1,0 +1,78 @@
+#version 460
+// `route` (../../SPEC.md): the k experts with the largest score + bias of each token, and their weights.
+//
+// A subgroup has a token, an invocation up to EACH of its logits, in registers. The picks come one after another, each the
+// largest of what is left, the lower expert on a tie. Their scores are added up with the rounding errors kept.
+//
+// Needs subgroups of exactly 32. Dispatch (ceil(m / 8), 1, 1).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "math.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint EACH = 8;  // at least n / 32
+layout(push_constant) uniform Push { uint m, n, k, sigmoid, norm; float eps, scale; } p;
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };   // [m][n]
+layout(set = 0, binding = 1) readonly buffer Bias { float bias[]; };       // [n]
+layout(set = 0, binding = 2) writeonly buffer Index { int idx[]; };        // [m][k]
+layout(set = 0, binding = 3) writeonly buffer Weight { float weight[]; };  // [m][k]
+
+shared float picked[8][EACH * 32];
+
+const float GONE = -3e38;  // the choice of an expert that is ruled out or taken: below every other
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, t = gl_WorkGroupID.x * 8 + sg;
+    const bool live = t < p.m;
+    const uint token = min(t, p.m - 1);
+    float score[EACH], choice[EACH], most = GONE;
+    [[unroll]] for (uint i = 0; i < EACH; ++i) {
+        const uint e = lane + 32 * i;
+        const float v = logits[token * p.n + min(e, p.n - 1)];
+        // Infinities by their bits: arithmetic with them need not be right.
+        choice[i] = e < p.n && floatBitsToUint(v) != 0xff800000u ? v : GONE;
+        most = max(most, choice[i]);
+    }
+    most = subgroupMax(most);
+    float sum = 0.0;
+    [[unroll]] for (uint i = 0; i < EACH; ++i) {
+        score[i] = choice[i] == GONE ? 0.0 : p.sigmoid != 0 ? sigmoid(choice[i]) : exp_exact(max(choice[i] - most, -200.0));
+        sum += score[i];
+    }
+    sum = subgroupAdd(sum);
+    [[unroll]] for (uint i = 0; i < EACH; ++i) {
+        if (p.sigmoid == 0) score[i] /= sum;
+        choice[i] = choice[i] == GONE ? GONE : score[i] + bias[min(lane + 32 * i, p.n - 1)];
+    }
+    precise float total = 0.0, lost = 0.0;
+    for (uint j = 0; j < p.k; ++j) {
+        float best = GONE;
+        uint at = 0xffffffffu;
+        [[unroll]] for (uint i = 0; i < EACH; ++i) {
+            const bool more = choice[i] > best;
+            best = more ? choice[i] : best;
+            at = more ? lane + 32 * i : at;
+        }
+        const float top = subgroupMax(best);
+        at = subgroupMin(best == top ? at : 0xffffffffu);
+        float its = 0.0;
+        [[unroll]] for (uint i = 0; i < EACH; ++i) {
+            const bool mine = at == lane + 32 * i;
+            its = mine ? score[i] : its;
+            choice[i] = mine ? GONE : choice[i];
+        }
+        its = subgroupMax(its);
+        if (lane == 0) {
+            picked[sg][j] = its;
+            if (live) idx[t * p.k + j] = int(at);
+        }
+        precise const float next = total + its, back = next - total;
+        lost += (total - (next - back)) + (its - back);
+        total = next;
+    }
+    barrier();
+    const float over = 1.0 / (total + (lost + p.eps));
+    if (live)
+        for (uint j = lane; j < p.k; j += 32) weight[t * p.k + j] = (p.norm != 0 ? picked[sg][j] * over : picked[sg][j]) * p.scale;
+}

@@ -1,0 +1,16 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "A radix select in one block a token; a warp a key and head of the cache for a few tokens, a warp a token and head of the cache with matrix instructions for many",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda at f79563350: attention_index_score_tiled, attention_select_idx and attention_sparse_warp of nvfp4_attention_sparse.cuh, and index_score_k, scores_k, values_g and values_s of nvfp4_attention_decode.cuh; attention_softmax_cap is from nvfp4_resident_attention.cuh before b8ade8d8e. Changed: lists end in -1 instead of having a count; plain caches with heads side by side and Q8_0 in two arrays; other numbers of channels and heads, any scale, no gate on the output; the select reads scores from global memory when they do not fit in shared memory; attend adds up values in pieces; attend_f16 adds up its logits and its tiles in float32 outside the tensor cores, which cut off what does not fit a sum. New: fill = 0, the rule of the published model. Not included: attention_sparse_tc and attention_group_union, which need the tensor cores of compute capability 11.0. The layout of attend_f16, one warp for a token and a head of the cache with 16 queries and tiles of 16 keys, follows the Triton kernel for sparse grouped-query attention in SGLang (Apache-2.0); no code was taken from it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "score": {"dim": {"multiple_of": 32, "max": 256}},
+    "select": {},
+    "attend": {"dim": {"max": 320}, "heads": {"max": 64}, "k": {"max": 12000}},
+    "attend_f16": {"dim": {"values": [64, 128, 192, 256]}}
+  }
+}

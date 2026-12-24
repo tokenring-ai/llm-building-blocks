@@ -1,0 +1,77 @@
+#version 460
+// Sorts the picks of a batch by expert, a counting sort. An expert with up to FEW picks is one small tile, for
+// expert_row.comp; the others' are cut into tiles of up to TILE, for expert_tile.comp. The latter come first, and so do
+// their slots, a multiple of 16 for each expert. One workgroup.
+//
+// Which of its expert's slots a pick gets is left to the order in which the invocations come. No result depends on it: all
+// picks of an expert go the same way.
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint TILE = 16;  // tokens: 16 or 32
+layout(constant_id = 1) const uint FEW = 0;
+layout(push_constant) uniform Push { uint picks, k, n, slots, h, ffn, high; } p;  // slots: that there is room for; high: rows of a tile
+layout(set = 0, binding = 0) readonly buffer Index { int idx[]; };          // [picks]
+layout(set = 0, binding = 1) writeonly buffer SlotOf { int slot_of[]; };    // [picks]: -1 for one that is no expert
+layout(set = 0, binding = 2) writeonly buffer TokenOf { int token_of[]; };  // [slots]: -1 for one without a pick
+layout(set = 0, binding = 3) writeonly buffer Tiles { uvec4 tiles[]; };     // expert, first slot, tokens, how many large tiles
+layout(set = 0, binding = 4) writeonly buffer Counts { uint counts[]; };    // workgroups for vkCmdDispatchIndirect, see the end
+
+const uint MOST = 1024, OWN = MOST / 256;  // experts; experts of an invocation
+shared uint count[MOST], next[MOST];  // of an expert: picks, the next one's slot
+shared uvec4 before[256];                                       // large tiles' slots, large tiles, small ones' slots, small ones
+
+uvec4 takes(uint c) { return c > FEW ? uvec4((c + 15) / 16 * 16, (c + TILE - 1) / TILE, 0, 0) : uvec4(0, 0, c, c > 0 ? 1 : 0); }
+
+void main() {
+    const uint id = gl_LocalInvocationIndex;
+    for (uint i = 0; i < OWN; ++i) count[id * OWN + i] = 0;
+    for (uint s = id; s < p.slots; s += 256) token_of[s] = -1;
+    barrier();
+    for (uint i = id; i < p.picks; i += 256) {
+        const int e = idx[i];
+        if (e >= 0 && e < int(p.n)) atomicAdd(count[e], 1);
+    }
+    barrier();
+    uvec4 own = uvec4(0);
+    for (uint i = 0; i < OWN; ++i) own += takes(count[id * OWN + i]);
+    before[id] = own;
+    // Sums of all before it, doubling the distance
+    uvec4 sum = own;
+    for (uint d = 1; d < 256; d *= 2) {
+        barrier();
+        const uvec4 add = id >= d ? before[id - d] : uvec4(0);
+        barrier();
+        sum += add;
+        before[id] = sum;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    const uvec4 all = before[255];
+    uvec4 at = sum - own;
+    for (uint i = 0; i < OWN; ++i) {
+        const uint e = id * OWN + i, c = count[e];
+        const uvec4 t = takes(c);
+        next[e] = c > FEW ? at.x : all.x + at.z;
+        for (uint j = 0; j < t.y; ++j) tiles[at.y + j] = uvec4(e, at.x + j * TILE, min(TILE, c - j * TILE), all.y);
+        if (t.w > 0) tiles[all.y + at.w] = uvec4(e, all.x + at.z, c, all.y);
+        at += t;
+    }
+    memoryBarrierBuffer();  // token_of, written above for every slot
+    barrier();
+    for (uint i = id; i < p.picks; i += 256) {
+        const int e = idx[i];
+        if (e >= 0 && e < int(p.n)) {
+            const uint s = atomicAdd(next[e], 1);
+            slot_of[i] = int(s);
+            token_of[s] = int(i / p.k);
+        } else {
+            slot_of[i] = -1;
+        }
+    }
+    if (id < 6) {  // activations of the first two matrices, of the third; large tiles of h columns, of ffn; small ones
+        const uint rows = id % 2 == 0 ? p.ffn : p.h, columns = id % 2 == 0 ? p.h : p.ffn;
+        const uvec2 n = id < 2 ? uvec2((columns + 255) / 256, all.x) : id < 4 ? uvec2((rows + p.high - 1) / p.high, all.y) : uvec2((rows + 7) / 8, all.w);
+        counts[3 * id] = n.x;
+        counts[3 * id + 1] = n.y;
+        counts[3 * id + 2] = 1;
+    }
+}

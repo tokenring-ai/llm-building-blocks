@@ -1,0 +1,16 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "Weights are decoded in registers: into float32 multiply-adds, or into the operands of the tensor cores for mul_f16",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; mul_f16 needs compute capability 8.0, dependent launch is used from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-model/src/cuda/exl3.cuh, exl3_project.cuh and hadamard.cuh at f79563350 (MIT): gemv_warp_exl3 (mul), gemm_mma_exl3 (mul_f16), exl3_had_in, exl3_had_in_f16, exl3_had_out, the choice of blocks and parts, and the codebook. Left out: stacks of experts, single blocks of outputs, and the mcg codebook. New here: the half-integer rates, decode and rows_first (tr-infer does both on the CPU), decoding a tile once for up to 16 tokens in mul (the original decodes it for every token), mul_f16 for fewer than 8 tokens (the original takes the other kernel there), smaller parts, dependent launch of the rotations, and 1 / sqrt(128) correctly rounded (the original has the next larger float32). Those files derive in part from ExLlamaV3 (MIT, copyright Turboderp): the codebook, the reading of the states and the order in a tile; notice in LICENSE. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128, "max": 1048448}},
+    "mul_f16": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128, "max": 1048448}},
+    "decode": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128, "max": 1048448}},
+    "rows_first": {"n": {"multiple_of": 128}, "k": {"multiple_of": 128, "max": 1048448}}
+  }
+}

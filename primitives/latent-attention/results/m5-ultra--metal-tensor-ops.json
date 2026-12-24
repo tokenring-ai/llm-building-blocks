@@ -1,0 +1,266 @@
+{
+ "implementation": "metal-tensor-ops",
+ "source_sha256": "6bffc76daf22514fe4abc838f039b4d8762967b0b5e35ee3e609b49a4051e4bd",
+ "date": "2026-12-23",
+ "hardware": {
+  "gpu": "Apple M5 Ultra",
+  "driver": "macOS Version 27.0.1 (Build 26A434)"
+ },
+ "largest_error": {
+  "dense": {
+   "y": 2.675037181050461e-07
+  },
+  "indexed": {
+   "y": 5.121455314333893e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "dense",
+   "params": {
+    "m": 1,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 1
+   },
+   "calls_per_batch": 256,
+   "median_us": 79.549,
+   "min_us": 79.205,
+   "max_us": 79.826
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 16,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 1
+   },
+   "calls_per_batch": 32,
+   "median_us": 741.855,
+   "min_us": 739.958,
+   "max_us": 749.332
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 64,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 1
+   },
+   "calls_per_batch": 8,
+   "median_us": 2698.766,
+   "min_us": 2672.323,
+   "max_us": 2813.969
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 1,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 1
+   },
+   "calls_per_batch": 64,
+   "median_us": 415.287,
+   "min_us": 414.367,
+   "max_us": 479.294
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 1,
+    "n": 131072,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 1
+   },
+   "calls_per_batch": 16,
+   "median_us": 1649.044,
+   "min_us": 1644.44,
+   "max_us": 1668.638
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 1,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 0
+   },
+   "calls_per_batch": 256,
+   "median_us": 83.4,
+   "min_us": 83.012,
+   "max_us": 86.417
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 16,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 0
+   },
+   "calls_per_batch": 32,
+   "median_us": 760.047,
+   "min_us": 756.37,
+   "max_us": 763.03
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 1,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 2
+   },
+   "calls_per_batch": 256,
+   "median_us": 79.954,
+   "min_us": 79.659,
+   "max_us": 80.164
+  },
+  {
+   "op": "dense",
+   "params": {
+    "m": 16,
+    "n": 4096,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "cache": 2
+   },
+   "calls_per_batch": 32,
+   "median_us": 749.306,
+   "min_us": 741.288,
+   "max_us": 780.676
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 1,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 1
+   },
+   "calls_per_batch": 512,
+   "median_us": 68.887,
+   "min_us": 67.889,
+   "max_us": 70.414
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 16,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 1
+   },
+   "calls_per_batch": 64,
+   "median_us": 427.736,
+   "min_us": 426.337,
+   "max_us": 441.152
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 64,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 1
+   },
+   "calls_per_batch": 16,
+   "median_us": 1681.87,
+   "min_us": 1672.854,
+   "max_us": 1705.898
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 1,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 0
+   },
+   "calls_per_batch": 512,
+   "median_us": 74.436,
+   "min_us": 74.153,
+   "max_us": 74.954
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 16,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 0
+   },
+   "calls_per_batch": 64,
+   "median_us": 546.277,
+   "min_us": 545.183,
+   "max_us": 547.09
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 1,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 2
+   },
+   "calls_per_batch": 512,
+   "median_us": 68.071,
+   "min_us": 67.838,
+   "max_us": 68.295
+  },
+  {
+   "op": "indexed",
+   "params": {
+    "m": 16,
+    "n": 32768,
+    "heads": 128,
+    "latent": 512,
+    "rope": 64,
+    "k": 2048,
+    "cache": 2
+   },
+   "calls_per_batch": 64,
+   "median_us": 438.73,
+   "min_us": 426.927,
+   "max_us": 465.751
+  }
+ ]
+}

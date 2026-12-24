@@ -1,0 +1,121 @@
+#version 460
+// The activations of a matrix product as tile.comp or rows.comp take them (../../SPEC.md).
+//
+//   -DPAIRS   for `mul`: x = (a + b / 2048) * scale, a and b float16. The scale is a power of two, which over 128 columns
+//              brings the largest a to 2^14 or more
+//   -DROUNDED  for `mul_quant`: the nearest FP4 or FP8 number, NVFP4's times its scale's FP8 part, as float16
+//   -DFLOATS   the same as float32, scale included, for rows.comp
+//
+// The rounding is defined to the bit, but a division in Vulkan is not: `divide` below is exact.
+//
+// A workgroup takes 256 columns of one token. Dispatch (ceil(k / 256), m; for tiles m rounded up to a multiple of 16).
+// Needs subgroups of exactly 32.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint FORMAT = 0;  // as in SPEC.md
+layout(push_constant) uniform Push { uint k, m; float x_scale; } p;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };           // [m][k]
+layout(set = 0, binding = 1) writeonly buffer Parts { uint parts[]; };  // [m / 16][k / 128][4][PARTS][16 tokens][32 columns], or floats [m][k]
+layout(set = 0, binding = 2) writeonly buffer Scales { float scales[]; };  // [m / 16][k / 128][16 tokens]
+layout(set = 0, binding = 3) readonly buffer Peak { float peak[]; };      // [m], for FP8 by rows
+
+shared float tops[8];
+
+float larger(float v, uint lanes) {
+    [[unroll]] for (uint o = 1; o < lanes; o *= 2) v = max(v, subgroupShuffleXor(v, o));
+    return v;
+}
+float segment_max(float v) {  // over the 128 columns
+    v = larger(v, 32);
+    if (gl_SubgroupInvocationID == 0) tops[gl_SubgroupID] = v;
+    barrier();
+    const uint s = gl_SubgroupID / 4 * 4;
+    return max(max(tops[s], tops[s + 1]), max(tops[s + 2], tops[s + 3]));
+}
+
+// a / b rounded to the nearest float32, halves to even, for a >= 0 and b > 0. Below the normal numbers it is zero, above them
+// the largest of them.
+float divide(float a, float b) {
+    const uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+    if (ua == 0) return 0.0;
+    uint ma = ua & 0x7fffff, mb = ub & 0x7fffff;
+    int ea = int(ua >> 23), eb = int(ub >> 23);
+    if (ea == 0) {
+        const int s = 23 - findMSB(ma);
+        ma <<= s;
+        ea = 1 - s;
+    } else ma |= 0x800000;
+    if (eb == 0) {
+        const int s = 23 - findMSB(mb);
+        mb <<= s;
+        eb = 1 - s;
+    } else mb |= 0x800000;
+    // An estimate of ma 2^bits / mb, off by a few; what is left of ma 2^bits is small, so 32 bits of it are enough.
+    const int bits = ma < mb ? 24 : 23;
+    uint q = uint(float(ma) / float(mb) * float(1 << bits));
+    int rest = int((ma << bits) - q * mb);
+    [[unroll]] for (int i = 0; i < 6; ++i) {
+        const int by = rest < 0 ? -1 : rest >= int(mb) ? 1 : 0;
+        q += by;
+        rest -= by * int(mb);
+    }
+    if (2 * rest > int(mb) || (2 * rest == int(mb) && (q & 1) == 1)) ++q;
+    const int e = ea - eb + 126 - (bits - 23);  // the leading bit of q adds one
+    return e < 0 ? 0.0 : e >= 254 ? 3.4028234e38 : uintBitsToFloat((uint(e) << 23) + q);
+}
+
+// v at the nearest number with so many bits of mantissa and the smallest normal number 2^lowest, halves to even
+float nearest(float v, int mantissa, int lowest) {
+    const int e = max(int(floatBitsToUint(v) >> 23) - 127, lowest) - mantissa;
+    return roundEven(v * uintBitsToFloat(uint(127 - e) << 23)) * uintBitsToFloat(uint(127 + e) << 23);
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.y, j = gl_GlobalInvocationID.x, lane = gl_SubgroupInvocationID, c = j % 128;
+    const float v = j < p.k && t < p.m ? x[t * p.k + j] : 0.0;
+    vec2 part = vec2(0.0);
+    float scale;
+#ifdef PAIRS
+    const uint PARTS = 2;
+    const float top = segment_max(abs(v));
+    const int e = clamp(14 - (int(floatBitsToUint(top) >> 23) - 127), -126, 126);
+    precise const float a = abs(v) * uintBitsToFloat(uint(e + 127) << 23), high = nearest(a, 10, -14), low = a - high;  // exact
+    part = vec2(high, low * 2048.0);
+    if (v < 0.0) part = -part;
+    scale = uintBitsToFloat(uint(127 - e) << 23);
+#else
+    const uint PARTS = 1;
+    const float a = abs(v);
+    float value = 0.0, scale8 = 1.0;
+    if (FORMAT == 0) {
+        scale8 = nearest(min(divide(larger(a, 16), 6.0) * p.x_scale, 448.0), 3, -6);
+        scale = divide(scale8, p.x_scale);
+        if (scale > 0.0) value = nearest(min(divide(a, scale), 6.0), 1, 0);
+    } else {
+        scale = FORMAT == 1 ? p.x_scale : divide(FORMAT == 2 ? peak[min(t, p.m - 1)] : segment_max(a), 448.0);
+        if (scale > 0.0) value = nearest(min(divide(a, scale), 448.0), 3, -6);
+    }
+#ifdef FLOATS
+    if (j < p.k) parts[t * p.k + j] = floatBitsToUint(value * scale) | (floatBitsToUint(v) & 0x80000000u);
+    return;
+#else
+    part.x = FORMAT == 0 ? value * scale8 : value;
+    if (v < 0.0) part.x = -part.x;
+    if (FORMAT == 0) scale = 1.0;
+#endif
+#endif
+#ifndef FLOATS
+    const uint segments = (p.k + 127) / 128;
+    if (j / 128 >= segments) return;  // whole subgroups
+    const uint at = t / 16 * segments + j / 128;
+    [[unroll]] for (uint d = 0; d < PARTS; ++d) {
+        const float other = FORMAT == 0 ? subgroupShuffleXor(part[d], 4) : subgroupShuffleXor(part[d], 2);
+        // the order of weights.glsl
+        const uint to = FORMAT == 0 ? lane / 8 * 4 + lane % 4 : lane / 4 * 2 + lane % 2;
+        if ((lane & (FORMAT == 0 ? 4 : 2)) == 0) parts[((at * 4 + c / 32) * PARTS + d) * 256 + t % 16 * 16 + to] = packHalf2x16(vec2(part[d], other));
+    }
+    if (c == 0) scales[at * 16 + t % 16] = scale;
+#endif
+}

@@ -1,0 +1,353 @@
+#version 460
+// Multi-head latent attention (../../SPEC.md) on float16 cooperative matrices with float32 sums.
+//
+// A workgroup takes 16 or 32 queries (heads of a token; in `dense` also of the next tokens) and a piece of the rows they
+// read, and walks over the piece once, 16 rows at a time: logits, a running softmax, the weighted sums. One row serves all
+// queries, so it is staged once. attend_merge.comp adds the pieces up; with a single piece the walk writes the output.
+//
+// The operands are exact or good to about float32's precision although they are float16: a query, a weight or a number of a
+// float32 cache is the sum of two float16 numbers, x = high + low, and a float16 or bfloat16 number of the cache is one. The
+// products of the parts add up in the same sums. (Of two low parts the product is left out; it is below 2^-22 of the
+// whole.) Before it is split, a query is scaled by a power of two that brings its largest channel near float16's largest, and
+// rows that float16 cannot hold likewise, a step at a time.
+//
+// The sums of a query have a power of two in front, at least as large as the largest exponential so far. Growing it is exact.
+//
+// A subgroup has 16 queries and a share of the channels. A step: it computes its channels' part of the logits, then the
+// exponentials of a few whole queries, and then its channels of the sums.
+//
+// Needs subgroups of exactly 32, float16 cooperative matrices of 16 x 16 x 16 with float32 results, and float16 numbers that
+// keep their subnormals. LATENT is a multiple of 8 up to 512, ROPE one up to 64.
+// Dispatch (ceil(queries / (16 * SETS)), pieces, m for lists or else 1).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
+#include "cache.glsl"
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);  // DenormPreserve
+
+layout(constant_id = 4) const uint SETS = 1;            // of 16 queries: 1 or 2
+layout(constant_id = 5) const uint TURNED_ROW = 8;      // words of a channel in `turned`: 8, or more to spread them over the banks
+layout(constant_id = 6) const uint SHARES = 8;          // subgroups that share the channels: 4 or 8
+layout(local_size_x_id = 7) in;                         // 32 * SHARES * SETS
+
+const uint STEP = 16, WIDE = 512 / SHARES, UNITS = WIDE / 16;  // rows; latent channels of a share, and matrices of them
+const uint OWNS = 8 / SHARES;                                   // pairs of queries whose softmax a subgroup computes
+const uint THREADS = 32 * SHARES * SETS, EACH = 512 / THREADS;  // an invocation stages EACH times two rows of 8 latent channels
+const uint PARTS = CACHE == F32 ? 2 : 1;
+const uint ROW = (512 + 64) / 2 + 4;                    // words of a staged row, with a gap: shared memory has banks
+const uint LOGIT_ROW = STEP * SHARES + 4, WEIGHT_ROW = STEP / 2 + 4;
+const bool BOTH = PARTS == 1;  // room for the rows and the turned rows at a time
+
+// The caller has to see that all this is within maxComputeSharedMemorySize: more hangs some GPUs without a word.
+shared uint staged[PARTS * STEP * ROW];                     // [part][row][channel], pairs of float16: latent, then rotary at 512
+shared uint turned[BOTH ? 512 * TURNED_ROW : 1];            // [channel][row]; if not BOTH, in `staged` when the logits are done
+shared float logits[SETS * 16 * LOGIT_ROW];                 // [set][query][row][share]
+shared uint weights[SETS * 2 * 16 * WEIGHT_ROW];            // [set][part][query][row], pairs of float16
+shared float shrinks[SETS * 16];
+shared float downs[SETS * SHARES * 16];                     // [subgroup][query]: undoes a query's scaling
+shared uint peaks[SETS * SHARES];
+
+#define MATRIX(T, USE) coopmat<T, gl_ScopeSubgroup, 16, 16, gl_MatrixUse##USE>
+const uint ELEMENTS = 8;  // of a matrix, that an invocation of 32 holds
+
+// Plain accesses of shared memory. GLSL makes each one available to or visible in the whole workgroup by itself, for which
+// AMD's compiler waits after every instruction; here `meet` does it once for all.
+spirv_instruction(id = 62) void put(spirv_by_reference uint to, uint x, spirv_literal int operands);
+spirv_instruction(id = 62) void put(spirv_by_reference float to, float x, spirv_literal int operands);
+spirv_instruction(id = 61) float get(spirv_by_reference float from, spirv_literal int operands);
+const int SHARED = 0x20;  // NonPrivatePointer
+void meet() {
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
+                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+}
+
+struct Raw { uvec4 a, b; };  // eight numbers of a row as they are stored
+Raw fetch_latent(uint row, uint channel) {
+    const uint at = row * LATENT + channel;
+    return CACHE == F32 ? Raw(latents[at / 4], latents[at / 4 + 1]) : Raw(latents[at / 8], uvec4(0));
+}
+Raw fetch_rope(uint row, uint channel) {
+    const uint at = row * ROPE + channel;
+    return CACHE == F32 ? Raw(ropes[at / 4], ropes[at / 4 + 1]) : Raw(ropes[at / 8], uvec4(0));
+}
+const Raw ZEROS = Raw(uvec4(0), uvec4(0));
+
+// The largest magnitude, as the bits of a float32.
+uint peak_of(Raw r) {
+    uvec4 x = CACHE == F32 ? max(r.a & 0x7fffffffu, r.b & 0x7fffffffu) : max(r.a & 0x7fff0000u, r.a << 16 & 0x7fff0000u);
+    return max(max(x.x, x.y), max(x.z, x.w));
+}
+// The power of two that brings a peak into [2^14, 2^15), as an exponent, within what a float32 can be.
+int lift(uint peak) { return clamp(14 - (int(peak >> 23 & 255) - 127), -126, 126); }
+float times(int e) { return uintBitsToFloat(uint(e + 127) << 23); }
+// x at 11 significant bits, which a float16 holds. By hand: compilers take float(float16_t(x)) for x and lose the rest.
+float upper(float x) { return uintBitsToFloat((floatBitsToUint(x) + 0x1000u) & 0xffffe000u); }
+vec4 upper(vec4 x) { return uintBitsToFloat((floatBitsToUint(x) + 0x1000u) & 0xffffe000u); }
+
+// Number i of them times `up` as a pair of float16: high, low.
+f16vec2 convert(Raw r, uint i, float up) {
+    if (CACHE == F16) return f16vec2(unpackFloat2x16(r.a[i / 2])[i % 2], 0.0);
+    if (CACHE == BF16) return f16vec2(float16_t(uintBitsToFloat(i % 2 != 0 ? r.a[i / 2] & 0xffff0000u : r.a[i / 2] << 16) * up), 0.0);
+    const float x = uintBitsToFloat(i < 4 ? r.a[i % 4] : r.b[i % 4]) * up;
+    return f16vec2(float16_t(upper(x)), float16_t(x - upper(x)));
+}
+
+Raw raw[2 * EACH], raw_rope;
+int ids[2], ids_rope, ids_own;  // entries of the lists for the next fetch; -1 past the end
+
+void stage(Raw from, uint row, uint word, float up) {
+    [[unroll]] for (uint c = 0; c < 8; c += 2) {
+        const f16vec2 a = convert(from, c, up), b = convert(from, c + 1, up);
+        [[unroll]] for (uint part = 0; part < PARTS; ++part)
+            put(staged[(part * STEP + row) * ROW + word + c / 2], packFloat2x16(f16vec2(a[part], b[part])), SHARED);
+    }
+}
+void turn(Raw first, Raw second, uint row, uint channel, float up) {
+    [[unroll]] for (uint c = 0; c < 8; ++c) {
+        const f16vec2 a = convert(first, c, up), b = convert(second, c, up);
+        if (BOTH) put(turned[(channel + c) * TURNED_ROW + row / 2], packFloat2x16(f16vec2(a.x, b.x)), SHARED);
+        else [[unroll]] for (uint part = 0; part < 2; ++part)
+            put(staged[(part * 512 + channel + c) * 8 + row / 2], packFloat2x16(f16vec2(a[part], b[part])), SHARED);
+    }
+}
+
+// Four channels from number c of matrix u of a share; zeros where there are none.
+vec4 query(uint u, uint share, uint c, uint row, bool live) {
+    c += u < UNITS ? share * WIDE + 16 * u : share * 16;
+    const uint width = u < UNITS ? LATENT : ROPE, at = row * width + c;
+    if (!live || c >= width) return vec4(0.0);
+    return u < UNITS ? vec4(ql[at], ql[at + 1], ql[at + 2], ql[at + 3]) : vec4(qr[at], qr[at + 1], qr[at + 2], qr[at + 3]);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, id = sg * 32 + lane;
+    const uint r = lane % 16, second = lane / 16, set = sg / SHARES, share = sg % SHARES;
+    const uint r0 = gl_WorkGroupID.x * 16 * SETS, all = queries(), own = r0 + set * 16 + 2 * share + second;  // and 2 * SHARES more
+    const uint begin = gl_WorkGroupID.y * p.piece, end = min(begin + p.piece, rows_of(min(r0 + 16 * SETS, all) - 1));
+
+    // Which elements of a matrix an invocation holds is not specified: ask, with a matrix of the elements' numbers.
+    if (sg == 0)
+        [[unroll]] for (uint i = 0; i < 8; ++i) put(logits[i * 32 + lane], float(i * 32 + lane), SHARED);
+    meet();
+    MATRIX(float, Accumulator) numbers;
+    coopMatLoad(numbers, logits, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    uint place[ELEMENTS];  // 16 * row + column
+    [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) place[e] = uint(numbers[e]);
+    meet();
+
+    // The queries in two parts, by way of the memory of the rows. Lanes r and r + 16 have eight channels each of a matrix.
+    MATRIX(float16_t, A) q[UNITS + 1][2];  // the last one: 16 rotary channels
+    {
+        const uint mine = r0 + set * 16 + r, from = output_of(min(mine, all - 1));
+        uint peak = 0;
+        [[unroll]] for (uint u = 0; u <= UNITS; ++u)
+            [[unroll]] for (uint i = 0; i < 2; ++i) {
+                const vec4 a = abs(query(u, share, second * 8 + 4 * i, from, mine < all));
+                peak = max(peak, floatBitsToUint(max(max(a.x, a.y), max(a.z, a.w))));
+            }
+        put(logits[id], uintBitsToFloat(peak), SHARED);
+        meet();
+        peak = max(peak, floatBitsToUint(logits[id ^ 16]));
+        const float up = times(lift(peak));
+        if (second == 0) put(downs[sg * 16 + r], times(-lift(peak)), SHARED);
+        [[unroll]] for (uint u = 0; u <= UNITS; ++u)
+            [[unroll]] for (uint part = 0; part < 2; ++part) {
+                [[unroll]] for (uint i = 0; i < 2; ++i) {
+                    const vec4 v = query(u, share, second * 8 + 4 * i, from, mine < all) * up;  // read again: held, they take too many registers
+                    const f16vec4 h = f16vec4(part == 0 ? upper(v) : v - upper(v));
+                    const uint to = sg * 128 + r * 8 + second * 4 + 2 * i;
+                    put(staged[to], packFloat2x16(h.xy), SHARED);
+                    put(staged[to + 1], packFloat2x16(h.zw), SHARED);
+                }
+                meet();
+                coopMatLoad(q[u][part], staged, sg * 128, 8, gl_CooperativeMatrixLayoutRowMajor);
+                meet();
+            }
+    }
+
+    float sums[UNITS][ELEMENTS];
+    [[unroll]] for (uint u = 0; u < UNITS; ++u)
+        [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) sums[u][e] = 0.0;
+    float exponent[OWNS], total[OWNS];  // of the queries whose softmax this half of the subgroup computes
+    [[unroll]] for (uint o = 0; o < OWNS; ++o) exponent[o] = NOTHING, total[o] = 0.0;
+
+    // What it stages: 8 channels of two rows, EACH times, and if id < 128 also 8 rotary channels of a row. Rows change first from
+    // lane to lane: so the turned rows go to different banks of the shared memory.
+    const uint pair = id % 8, chunk = id / 8, row_rope = id % STEP, chunk_rope = id / STEP;
+    const bool has_rope = id < 128 && chunk_rope * 8 < ROPE;
+    const uint last_chunk = LATENT / 8 - 1, last_rope = max(ROPE / 8, 1) - 1;
+    int head_id = 0;  // the first row of the step that the next fetch gets, or -1: no more
+
+#define FETCH_IDS(J)                                                                                                   \
+    {                                                                                                                  \
+        const uint j_ = (J);                                                                                           \
+        [[unroll]] for (uint i = 0; i < 2; ++i) {                                                                      \
+            const uint at = j_ + 2 * pair + i;                                                                         \
+            ids[i] = at < end ? entry(at) : -1;                                                                        \
+        }                                                                                                              \
+        ids_rope = j_ + row_rope < end ? entry(j_ + row_rope) : -1;                                                    \
+        ids_own = j_ + r < end ? entry(j_ + r) : -1;                                                                   \
+        head_id = j_ < end ? entry(j_) : -1;                                                                           \
+    }
+// The rows of the step at J. There is no condition around the loads: AMD's compiler would wait for them early. Past the end
+// it is the step's first or the last row once more: its weight will be zero, but what is read has to be finite.
+#define FETCH(J)                                                                                                       \
+    {                                                                                                                  \
+        const uint j_ = (J);                                                                                           \
+        [[unroll]] for (uint i = 0; i < 2 * EACH; ++i) {                                                               \
+            const uint row = LISTS ? uint(max(ids[i % 2] < 0 ? head_id : ids[i % 2], 0)) : min(j_ + 2 * pair + i % 2, end - 1);\
+            raw[i] = fetch_latent(row, min(chunk + i / 2 * (THREADS / 8), last_chunk) * 8);                            \
+        }                                                                                                              \
+        if (ROPE > 0) {                                                                                                \
+            const uint row = LISTS ? uint(max(ids_rope < 0 ? head_id : ids_rope, 0)) : min(j_ + row_rope, end - 1);    \
+            raw_rope = fetch_rope(row, min(chunk_rope, last_rope) * 8);                                                \
+        }                                                                                                              \
+    }
+    if (LISTS && begin < end) FETCH_IDS(begin)
+    bool more = begin < end && (!LISTS || head_id >= 0);
+    int own_id = ids_own;
+    if (more) FETCH(begin)
+    if (LISTS && more) FETCH_IDS(begin + STEP)
+
+    for (uint j = begin; more; j += STEP) {
+        if (LATENT < 512)
+            [[unroll]] for (uint i = 0; i < 2 * EACH; ++i)
+                if (chunk + i / 2 * (THREADS / 8) > last_chunk) raw[i] = ZEROS;
+        if (!has_rope) raw_rope = ZEROS;  // staged too: a matrix may be half beyond ROPE
+        float up = 1.0, down = 1.0;
+        if (CACHE != F16) {
+            uint peak = peak_of(raw_rope);
+            [[unroll]] for (uint i = 0; i < 2 * EACH; ++i) peak = max(peak, peak_of(raw[i]));
+            peak = subgroupMax(peak);
+            if (lane == 0) put(peaks[sg], peak, SHARED);
+        }
+        meet();
+        if (CACHE != F16) {
+            uint peak = 0;
+            [[unroll]] for (uint i = 0; i < SETS * SHARES; ++i) peak = max(peak, peaks[i]);
+            up = times(lift(peak));
+            down = times(-lift(peak));
+        }
+        [[unroll]] for (uint i = 0; i < 2 * EACH; ++i) stage(raw[i], 2 * pair + i % 2, (chunk + i / 2 * (THREADS / 8)) * 4, up);
+        if (id < 128) stage(raw_rope, row_rope, 256 + chunk_rope * 4, up);
+        if (BOTH) [[unroll]] for (uint i = 0; i < EACH; ++i) turn(raw[2 * i], raw[2 * i + 1], 2 * pair, (chunk + i * (THREADS / 8)) * 8, up);
+        meet();
+        const bool next = j + STEP < end && (!LISTS || head_id >= 0);
+        const int row_id = own_id;  // of row r of this step
+        if (BOTH) {                 // arrives while this step is computed
+            FETCH(j + STEP)
+            own_id = ids_own;
+            if (LISTS) FETCH_IDS(j + 2 * STEP)
+        }
+
+        // The share's part of the logits. A product rounds its sum up to 16 times. So the large ones start a new sum each time,
+        // and the small ones, those of a low part, have their own.
+        {
+            MATRIX(float, Accumulator) small = MATRIX(float, Accumulator)(0.0), large = small;
+            // No branches: AMD's compiler would keep what they use in twice the registers. A subgroup without rotary channels
+            // has zeros for them in its queries. (Addresses are written so that the compiler sees multiples of 16 bytes.)
+            [[unroll]] for (uint u = 0; u <= UNITS; ++u) {
+                const uint at = (u < UNITS ? share * UNITS + u : 32 + share % 4) * 8;
+                MATRIX(float16_t, B) k;
+                if (PARTS == 2) {
+                    coopMatLoad(k, staged, (PARTS - 1) * STEP * ROW + at, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+                    small = coopMatMulAdd(q[u][0], k, small);
+                }
+                coopMatLoad(k, staged, at, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+                small = coopMatMulAdd(q[u][1], k, small);
+                large += coopMatMulAdd(q[u][0], k, MATRIX(float, Accumulator)(0.0));
+            }
+            [[unroll]] for (uint e = 0; e < ELEMENTS; ++e)
+                put(logits[(set * 16 + place[e] / 16) * LOGIT_ROW + place[e] % 16 * SHARES + share],
+                    (large[e] + small[e]) * get(downs[sg * 16 + place[e] / 16], SHARED) * down, SHARED);
+        }
+        meet();
+
+        // The softmax of a query: the lane has row r. Exponentials relative to 2^exponent, as pairs of float16 times 2^15
+        [[unroll]] for (uint o = 0; o < OWNS; ++o) {
+            const uint query = own + o * 2 * SHARES;
+            float logit = 0.0;
+            [[unroll]] for (uint i = 0; i < SHARES; ++i) logit += get(logits[(query - r0) * LOGIT_ROW + r * SHARES + i], SHARED);
+            const bool reads = LISTS ? row_id >= 0 : j + r < rows_of(query);
+            logit = reads && query < all && j + r < end ? logit * p.scale : HIDDEN;
+            const float most = max(exponent[o], ceil(subgroupClusteredMax(logit, 16))), shrink = power(exponent[o] - most);
+            exponent[o] = most;
+            float w = exp2(max(logit - most, -200.0));
+            total[o] = fma(total[o], shrink, w);
+            w *= 32768.0;
+            // Two lanes have a word: the even one writes it.
+            const vec2 two = vec2(w, subgroupClusteredAdd(r % 2 == 0 ? 0.0 : w, 2));
+            if (r % 2 == 0) {
+                const f16vec2 high = f16vec2(upper(two.x), upper(two.y)), low = f16vec2(two.x - upper(two.x), two.y - upper(two.y));
+                const uint to = (set * 32 + 2 * (share + o * SHARES) + second) * WEIGHT_ROW + r / 2;
+                put(weights[to], packFloat2x16(high), SHARED);
+                put(weights[to + 16 * WEIGHT_ROW], packFloat2x16(low), SHARED);
+            }
+            if (r == 0) put(shrinks[query - r0], shrink, SHARED);
+        }
+        if (!BOTH) {
+            [[unroll]] for (uint i = 0; i < EACH; ++i) turn(raw[2 * i], raw[2 * i + 1], 2 * pair, (chunk + i * (THREADS / 8)) * 8, up);
+            FETCH(j + STEP)
+            own_id = ids_own;
+            if (LISTS) FETCH_IDS(j + 2 * STEP)
+        }
+        meet();
+
+        // Weights times rows, a new sum for each step
+        {
+            MATRIX(float16_t, A) high, low;
+            coopMatLoad(high, weights, set * 32 * WEIGHT_ROW, WEIGHT_ROW, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(low, weights, (set * 32 + 16) * WEIGHT_ROW, WEIGHT_ROW, gl_CooperativeMatrixLayoutRowMajor);
+            float shrink[ELEMENTS];
+            [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) shrink[e] = get(shrinks[set * 16 + place[e] / 16], SHARED);
+            [[unroll]] for (uint u = 0; u < UNITS; ++u) {
+                const uint channel = (share * UNITS + u) * 16;
+                {
+                    MATRIX(float, Accumulator) s = MATRIX(float, Accumulator)(0.0);
+                    MATRIX(float16_t, B) v;
+                    if (BOTH) {
+                        coopMatLoad(v, turned, channel * TURNED_ROW, TURNED_ROW, gl_CooperativeMatrixLayoutColumnMajor);
+                    } else {
+                        coopMatLoad(v, staged, (512 + channel) * 8, 8, gl_CooperativeMatrixLayoutColumnMajor);
+                        s = coopMatMulAdd(high, v, s);
+                        coopMatLoad(v, staged, channel * 8, 8, gl_CooperativeMatrixLayoutColumnMajor);
+                    }
+                    s = coopMatMulAdd(low, v, s);
+                    s = coopMatMulAdd(high, v, s);
+                    [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) sums[u][e] = fma(sums[u][e], shrink[e], s[e] / 32768.0 * down);
+                }
+            }
+        }
+        more = next;
+        if (!BOTH) meet();  // the rows of the next step go where these were
+    }
+
+    meet();
+    const uint piece = p.pieces == 1 ? 0 : gl_WorkGroupID.y * p.m * p.heads;
+    [[unroll]] for (uint o = 0; o < OWNS; ++o) {
+        const uint query = own + o * 2 * SHARES;
+        total[o] = subgroupClusteredAdd(total[o], 16);
+        if (r == 0) put(logits[query - r0], total[o], SHARED);
+        if (p.pieces > 1 && r == 0 && query < all) heads[piece + output_of(query)] = vec2(exponent[o], total[o]);
+    }
+    meet();
+    float by[ELEMENTS];
+    [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) {
+        by[e] = 1.0;
+        if (p.pieces == 1) {
+            const float sum = logits[set * 16 + place[e] / 16];
+            by[e] = sum > 0.0 ? 1.0 / sum : 0.0;
+        }
+    }
+    [[unroll]] for (uint u = 0; u < UNITS; ++u)
+        [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) {
+            const uint query = r0 + set * 16 + place[e] / 16, channel = share * WIDE + 16 * u + place[e] % 16;
+            if (query < all && channel < LATENT) result[(piece + output_of(query)) * LATENT + channel] = sums[u][e] * by[e];
+        }
+}

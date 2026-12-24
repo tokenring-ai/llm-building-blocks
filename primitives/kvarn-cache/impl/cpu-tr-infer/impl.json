@@ -1,0 +1,15 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "AVX-512 on one thread: tr-infer's encoder and decoder with sixteen sums side by side; attention takes up to eight queries at a time straight from the records, with the query rotated instead of the keys",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512 F, BW, VL and DQ",
+  "authors": ["Mark Dierolf", "the KVarN authors (Huawei Technologies Switzerland AG)"],
+  "license": "Apache-2.0",
+  "license_file": "LICENSE",
+  "origin": "encode and decode are tr-infer's crates/tr-kernels/src/kvarn.rs, kvarn/dense.rs and hadamard.rs at commit f79563350, translated from Rust to C++ and vectorised; decode gives the same bits, encode takes deviations in one pass and with reciprocals, so last bits differ. They derive from KVarN (https://github.com/huawei-csl/KVarN at 7586257f, Apache-2.0). attend is new: tr-infer's host code (crates/tr-model/src/state/dense_kv.rs) unpacks and rotates back every row for every query; this rotates the query, as tr-infer's CUDA kernels do",
+  "ops": {
+    "encode": {"dim": {"values": [4, 8, 16, 32, 64, 128, 256, 512]}},
+    "decode": {"dim": {"values": [4, 8, 16, 32, 64, 128, 256, 512]}},
+    "attend": {"dim": {"values": [4, 8, 16, 32, 64, 128, 256, 512]}}
+  }
+}

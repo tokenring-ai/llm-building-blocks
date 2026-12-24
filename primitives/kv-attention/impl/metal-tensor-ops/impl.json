@@ -1,0 +1,13 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "One walk over the cache in pieces that are merged, all in float32: multiply-adds that read each key once for all heads of its group for few tokens, the M5's tensor operations straight from the cache for more",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After tr-infer, crates/tr-model/src/metal/kernels.metal at f79563350 (MIT): kva_scan is its attn_split_gqa (a group's heads read each cached row once, pieces of the cache are walked side by side and merged) and kva_tile its attn_flash (tiles of queries on the tensor operations, softmax with a running maximum). Rewritten for this repository: queries and weights stay float32 where attn_flash rounds them to float16, exponentials keep their power of two apart, as in cuda-tensor-core of this repository, and the cache is multiplied where it lies, in its own type. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {"dim": {"min": 32, "max": 256, "multiple_of": 32}}
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "One thread: AMX tiles for the rounded scores, eight tokens at a time through the listed rows in AVX-512",
+  "backend": "cpu",
+  "requires": "x86-64 Linux with AVX-512 F, BW and VL; score_bf16 also AMX-BF16 and AVX-512-BF16",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-kernels/src/attn.rs, qsa.rs, amx.rs, elem.rs and kv_cache.rs at f79563350 (MIT), Rust written again in C++: score_blocks (score), qsa_score_tile_amx with its packing and tile product (score_bf16), the rule and the results of select_ranges (select, fill = 1), attend_block and attend_partial with their exponential, order of sums and prefetching (attend). Changed: exact scores take eight keys at once, and a piece of the keys for all tokens; queries are rounded once and not again for every 64 blocks; the select finds its cut by a vector quickselect on the scores and lists blocks in order, instead of ranking and sorting block numbers; the eight queries that share a pass over the cache may be heads of one token as well as tokens; Q8_0 rows are decoded in registers; the sums of eight products are taken together; values are added up in pieces of 64 rows. New: fill = 0, the rule of the published model. The rule with fill = 1 mirrors the first version of llama.cpp's build_qsa_top_k, from which no code was taken. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "score": {"dim": {"multiple_of": 16}},
+    "score_bf16": {"dim": {"multiple_of": 32, "max": 256}},
+    "select": {},
+    "attend": {"dim": {"multiple_of": 16}}
+  }
+}

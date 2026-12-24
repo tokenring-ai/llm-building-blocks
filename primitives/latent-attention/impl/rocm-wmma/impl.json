@@ -1,0 +1,14 @@
+{
+  "name": "rocm-wmma",
+  "summary": "One walk over the rows with a running softmax for 32 heads at a time, on float16 matrix instructions with float32 sums, where queries and weights are pairs of float16 numbers",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository, after kv-attention/rocm-wmma (MIT), whose lane functions, pairs of float16 numbers and launch code it has, and which started from tr-infer's attn_flash_wmma. tr-infer's own ROCm kernel for this mechanism, dense_latent_attend (crates/tr-model/src/hip/pooled_latent.hip at f79563350, MIT), also walks over the rows once with a running softmax, but a row and a head at a time in float32, a block for each head; no code is from there. How the matrix instruction's operands lie in the lanes is as in tr-infer's qsa3.hip, which was ported from work on llama.cpp (MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "dense": {"latent": {"multiple_of": 8, "max": 512}, "rope": {"multiple_of": 8, "max": 64}},
+    "indexed": {"latent": {"multiple_of": 8, "max": 512}, "rope": {"multiple_of": 8, "max": 64}}
+  }
+}

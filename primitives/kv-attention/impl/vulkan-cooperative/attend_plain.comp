@@ -1,0 +1,141 @@
+#version 460
+// Attention over a key/value cache (../../SPEC.md) in float32: for a handful of queries, for every `dim`, and for GPUs
+// without cooperative matrices.
+//
+// A workgroup takes one head of the cache, QUERIES of the queries that use it and a piece of the positions, and walks over
+// the piece once, 32 positions at a time. First an invocation has one position and an eighth of the channels: its part of
+// each query's logit. Then a subgroup has a query, an invocation a position: exponentials. Then an invocation has a few
+// channels and some of the positions: the weighted sums of the values. As in attend.comp, the sums of a query have a power
+// of two in front.
+//
+// Needs subgroups of exactly 32. Dispatch (ceil(m * group / QUERIES), kv_heads, pieces).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "cache.glsl"
+layout(local_size_x = 256) in;
+
+layout(constant_id = 3) const uint QUERIES = 8;  // at most 8
+layout(constant_id = 4) const uint COPIES = 8;   // groups of invocations that share the positions of the sums: a power of two up to 32
+const uint STEP = 32, SLICES = 8;
+const uint AT_ONCE = DIM % 32 == 0 ? 4 : 1;                        // channels of a load
+const uint SLICE = (DIM / AT_ONCE + SLICES - 1) / SLICES;          // loads of an invocation from a key
+const uint LANES = 256 / COPIES, OWN = (DIM / AT_ONCE + LANES - 1) / LANES;  // and from a value
+const uint SHARE = STEP / COPIES;                                    // positions it sums
+
+// Together within maxComputeSharedMemorySize, please: more hangs some GPUs without a word.
+shared vec4 qs[QUERIES][(DIM + 3) / 4];
+shared float part[QUERIES][SLICES][STEP];
+shared float weights[QUERIES][STEP + 1];
+shared float shrinks[QUERIES], totals[QUERIES];
+shared vec4 ys[QUERIES * COPIES][LANES];
+
+uint word(bool key, uint i) { return key ? key_words[i] : value_words[i]; }
+float code_scale(bool key, uint s) { return from_half((key ? key_scales[s / 2] : value_scales[s / 2]) >> (s % 2 * 16) & 0xffffu); }
+
+// AT_ONCE channels of the keys or the values, the first being element `at`.
+vec4 load(bool key, uint at) {
+    const uint type = key ? K : V;
+    if (AT_ONCE == 1) {
+        const uint w = word(key, type == F32 ? at : at / 2);
+        const float x = type == F32 ? uintBitsToFloat(w) : type == F16 ? from_half(w >> (at % 2 * 16) & 0xffffu)
+                                                                         : uintBitsToFloat(at % 2 != 0 ? w & 0xffff0000u : w << 16);
+        return vec4(x, 0.0, 0.0, 0.0);
+    }
+    if (type == F32) return uintBitsToFloat(key ? keys[at / 4] : values[at / 4]);
+    if (type == Q8_0) {
+        const int w = int(word(key, at / 4));
+        return code_scale(key, at / 32) * vec4(bitfieldExtract(w, 0, 8), bitfieldExtract(w, 8, 8), bitfieldExtract(w, 16, 8), w >> 24);
+    }
+    const uint a = word(key, at / 2), b = word(key, at / 2 + 1);
+    if (type == BF16) return uintBitsToFloat(uvec4(a << 16, a & 0xffff0000u, b << 16, b & 0xffff0000u));
+    return vec4(from_half(a & 0xffffu), from_half(a >> 16), from_half(b & 0xffffu), from_half(b >> 16));
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, id = sg * 32 + lane, kv = gl_WorkGroupID.y;
+    const uint r0 = gl_WorkGroupID.x * QUERIES, all = queries(), last_query = min(r0 + QUERIES, all) - 1;
+    const uint begin = max(p.first + gl_WorkGroupID.z * p.piece, first_of(r0));
+    const uint end = min(p.first + (gl_WorkGroupID.z + 1) * p.piece, position_of(last_query) + 1);
+    const uint mine = min(r0 + sg, all - 1), from = first_of(mine), to = position_of(mine);
+    const bool live = sg < QUERIES && r0 + sg < all;
+
+    if (sg < QUERIES)
+        for (uint c = lane; c < DIM; c += 32) qs[sg][c / 4][c % 4] = query[output_of(kv, mine) * DIM + c];
+    vec4 sum[QUERIES][OWN];
+    [[unroll]] for (uint h = 0; h < QUERIES; ++h)
+        [[unroll]] for (uint c = 0; c < OWN; ++c) sum[h][c] = vec4(0.0);
+    float exponent = NOTHING, total = 0.0;
+
+    for (uint j = begin; j < end; j += STEP) {
+        barrier();
+        const uint row = (min(j + lane, end - 1) * p.kv_heads + kv) * DIM;  // past the end the last once more, with weight zero
+        vec4 k[SLICE];
+        [[unroll]] for (uint i = 0; i < SLICE; ++i) k[i] = load(true, row + min((sg * SLICE + i) * AT_ONCE, DIM - AT_ONCE));
+        [[unroll]] for (uint h = 0; h < QUERIES; ++h) {
+            float s = 0.0;
+            [[unroll]] for (uint i = 0; i < SLICE; ++i) {
+                const uint c = (sg * SLICE + i) * AT_ONCE, at = min(c, DIM - AT_ONCE);
+                if (AT_ONCE == 4) {
+                    const vec4 q = qs[h][at / 4];
+                    s = fma(k[i].x, q.x, s);
+                    s = fma(k[i].y, q.y, s);
+                    s = fma(k[i].z, q.z, s);
+                    s = fma(k[i].w, q.w, s);
+                } else {
+                    s = c < DIM ? fma(k[i].x, qs[h][at / 4][at % 4], s) : s;
+                }
+            }
+            part[h][sg][lane] = s;
+        }
+        barrier();
+
+        if (sg < QUERIES) {
+            float logit = 0.0;
+            [[unroll]] for (uint i = 0; i < SLICES; ++i) logit += part[sg][i][lane];
+            const uint at = j + lane;
+            logit = live && at >= from && at <= to && at < end ? logit * p.scale : HIDDEN;
+            const float most = max(exponent, ceil(subgroupMax(logit))), shrink = power(exponent - most);
+            exponent = most;
+            const float w = exp2(max(logit - exponent, -200.0));
+            total = fma(total, shrink, w);
+            weights[sg][lane] = w;
+            if (lane == 0) shrinks[sg] = shrink;
+        }
+        barrier();
+
+        [[unroll]] for (uint c = 0; c < OWN; ++c) {
+            const uint channel = min((id % LANES + c * LANES) * AT_ONCE, DIM - AT_ONCE);
+            vec4 v[SHARE];
+            [[unroll]] for (uint i = 0; i < SHARE; ++i)
+                v[i] = load(false, (min(j + id / LANES * SHARE + i, end - 1) * p.kv_heads + kv) * DIM + channel);
+            [[unroll]] for (uint h = 0; h < QUERIES; ++h) {
+                vec4 add = vec4(0.0);
+                [[unroll]] for (uint i = 0; i < SHARE; ++i) add = fma(vec4(weights[h][id / LANES * SHARE + i]), v[i], add);
+                sum[h][c] = fma(sum[h][c], vec4(shrinks[h]), add);
+            }
+        }
+    }
+
+    if (sg < QUERIES) {
+        total = subgroupAdd(total);
+        if (lane == 0) totals[sg] = total;
+    }
+    const uint piece = p.pieces == 1 ? 0 : gl_WorkGroupID.z * p.m * p.group * p.kv_heads;
+    [[unroll]] for (uint c = 0; c < OWN; ++c) {
+        barrier();
+        [[unroll]] for (uint h = 0; h < QUERIES; ++h) ys[h * COPIES + id / LANES][id % LANES] = sum[h][c];
+        barrier();
+        const uint channel = (id % LANES + c * LANES) * AT_ONCE;
+        [[unroll]] for (uint h = 0; h < QUERIES; ++h)
+            if (h % COPIES == id / LANES && r0 + h < all && channel < DIM) {
+                vec4 y = vec4(0.0);
+                [[unroll]] for (uint i = 0; i < COPIES; ++i) y += ys[h * COPIES + i][id % LANES];
+                if (p.pieces == 1) y /= totals[h];
+                const uint at = (piece + output_of(kv, r0 + h)) * DIM + channel;
+                [[unroll]] for (uint i = 0; i < AT_ONCE; ++i) result[at + i] = y[i];
+            }
+    }
+    if (p.pieces > 1 && lane == 0 && live) heads[piece + output_of(kv, mine)] = vec2(exponent, total);
+}

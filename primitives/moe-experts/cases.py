@@ -215,6 +215,8 @@ TESTS = (
     # every way to split a batch of a real router: few tokens to many
     + [experts(t, m, 24, 4, 512, 256) for t in NARROW for m in (1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24, 32, 48, 100, 300)]
     + [experts(t, m, 9, 4, *NARROW[t], d) for t in NARROW for d in (ABSENT, REPEATED) for m in (1, 2, 5, 90)]
+    # an expert that has more picks than there are tokens, for tiles of 8 to 128 tokens
+    + [experts(t, m, 2, 2, *NARROW[t], REPEATED) for t in NARROW for m in (9, 12, 16, 17, 33, 65, 130)]
     + [experts(t, m, 9, 2, 512, 512, ROUTED, s, v) for t in NARROW for m in (2, 40) for s, v in ((0.0, 1.0), (0.5, 1e4), (2.0, 100.0))]
     # many experts for the picks: each shared by few tokens
     + [experts(t, m, 384, 16, *NARROW[t]) for t in NARROW for m in (3, 11, 12)]
