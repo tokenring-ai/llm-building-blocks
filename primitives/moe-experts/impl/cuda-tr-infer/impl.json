@@ -1,6 +1,6 @@
 {
   "name": "cuda-tr-infer",
-  "summary": "Straight from the checkpoint's bytes in 12 formats. `experts`: rows decoded once for up to 8 picks and multiplied in float32, for more picks of an expert bfloat16 tensor cores with each activation as three bfloat16 (NVFP4 and bfloat16). `experts_quant`: float16 blocks for a few tokens, FP4 tensor cores with asynchronous loads for more",
+  "summary": "Straight from the checkpoint's bytes in 12 formats, from strips of 16 rows for FP8, MXFP4 and grouped integers. `experts`: rows decoded once for up to 8 picks and multiplied in float32, for more picks of an expert bfloat16 tensor cores with each activation as three bfloat16 (NVFP4, bfloat16 and the strips). `experts_f16`: float16 tensor cores. `experts_quant`: float16 blocks for a few tokens, FP4 tensor cores with asynchronous loads for more",
   "backend": "cuda",
   "requires": "`experts`: an NVIDIA GPU of compute capability 8.0 or later, dependent launch from 9.0; `experts_quant`: compute capability 12.0. Measured on 12.0 only",
   "authors": [
@@ -8,7 +8,7 @@
   ],
   "license": "MIT",
   "license_file": "LICENSE",
-  "origin": "tr-infer (crates/tr-model/src/cuda at af2e2fc55, MIT, the same copyright holder; not public, contributed by its copyright holder). experts_quant.cu: nvfp4_moe.cuh, nvfp4_moe_m1.cuh and nvfp4_ptx_tma.cuh. experts.cu and units.cuh: kq_experts.cuh and kq_experts.cu (a pick at a time, and the decoders), kq_bf16_mma.cuh and codes_mma_f16 in projection_q8.cuh (tensor cores), routed_nvfp4.cu (items). Changed in experts_quant: the scales of the weights are read as the checkpoint has them, by rows; steps of 256 columns, not 128; the plan is made once a call, not once a product; picks outside the pool are dropped; activations are rounded in the order of operations of mul_quant. Changed in experts: three bfloat16 to an activation, not two, and a sum of its own for every 32 columns, because two and one running sum exceeded the bound; NVFP4 is decoded to bfloat16 for the same tensor-core kernel, in place of float32 rows; items of up to 8 picks take rows decoded once for all of them, for which tr-infer has no kernel with float32 activations in the GGUF formats (it rounds them to 8 bits in a batch). The block layouts follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
+  "origin": "tr-infer (crates/tr-model/src/cuda at af2e2fc55, MIT, the same copyright holder; not public, contributed by its copyright holder). experts_quant.cu: nvfp4_moe.cuh, nvfp4_moe_m1.cuh and nvfp4_ptx_tma.cuh. experts.cu and units.cuh: kq_experts.cuh and kq_experts.cu (a pick at a time, and the decoders), kq_bf16_mma.cuh and codes_mma_f16 in projection_q8.cuh (tensor cores), routed_nvfp4.cu (items). Changed in experts_quant: the scales of the weights are read as the checkpoint has them, by rows; steps of 256 columns, not 128; the plan is made once a call, not once a product; picks outside the pool are dropped; activations are rounded in the order of operations of mul_quant. Changed in experts: three bfloat16 to an activation, not two, and a sum of its own for every 32 columns, because two and one running sum exceeded the bound; NVFP4 is decoded to bfloat16 for the same tensor-core kernel, in place of float32 rows; items of up to 8 picks take rows decoded once for all of them, for which tr-infer has no kernel with float32 activations in the GGUF formats (it rounds them to 8 bits in a batch). experts_strips.cu, strip_kernels.cuh, strips_few.cu, strips_tiles.cu and strips.cpp are from tr-infer at 7f35110d0 (projection_fp.cu: fp_gemv_strip, fp_tile and fp_f16_rows as tr_fp_experts runs them, its layout of the strips, and routed_nvfp4.cu; parts of projection_fp.cu had come from this repository, MIT); the integers' decoders and strips.cpp by way of this repository's integer-matmul/cuda-tr-infer, from tr-infer as well; experts_f16 has the same bits as tr-infer, for FP8 where float16 holds the scale. Changed there: FP8's scale is not rounded to float16 before the product with the code is; one launch, not two, for gate and up of single picks; tiles of 16 picks that an item does not fill are not multiplied; the plan places each expert's picks in their order, where tr-infer's order is that of a race; MXFP4 is decoded two numbers at a time by way of FP8 in the tensor-core kernel too; codes of 2, 4 and 6 bits are decoded where they lie in the strip's words, not put in order first; the clamped squared ReLU takes the tanh of the definition, where tr-infer's CUDA kernel (clamped_relu2_inplace in ml5_block.cuh) cuts off at the limit; `experts` for more than 64 picks, for which tr-infer has float16 only, is a kernel of this repository (integer-matmul/cuda-tr-infer), by items. The block layouts follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
   "ops": {
     "experts": {
       "n": {
@@ -19,6 +19,20 @@
       },
       "ffn": {
         "multiple_of": 16
+      }
+    },
+    "experts_f16": {
+      "type": {
+        "values": [101, 102, 103, 104, 200, 201, 202, 203, 204]
+      },
+      "n": {
+        "max": 512
+      },
+      "h": {
+        "multiple_of": 32
+      },
+      "ffn": {
+        "multiple_of": 32
       }
     },
     "experts_quant": {

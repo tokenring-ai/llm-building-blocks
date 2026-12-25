@@ -1,0 +1,5 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  lbb_vulkan_shader(even scaled_convolution.comp)
+  lbb_vulkan_shader(odd scaled_convolution.comp -DODD)
+endif()

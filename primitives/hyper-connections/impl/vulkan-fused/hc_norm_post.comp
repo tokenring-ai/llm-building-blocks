@@ -1,0 +1,53 @@
+#version 460
+// `norm_post`. For a few tokens workgroup (g, t) takes GROUP * 4 channels of token t through all streams, and each sums the
+// squares of the whole row y, a few KB. For many tokens a workgroup takes a whole token and reads its y once.
+// Dispatch (ceil(h / (4 GROUP)), m, 1), or with ALL (1, m, 1).
+#extension GL_GOOGLE_include_directive : require
+#include "hc.glsl"
+layout(local_size_x_id = 1) in;
+layout(constant_id = 1) const uint GROUP = 256;
+layout(constant_id = 2) const uint LEAST_SUBGROUP = 32;
+layout(constant_id = 3) const uint V = 1;  // vec4 of a row that an invocation owns: 1, or with ALL ceil(h / (4 GROUP))
+layout(constant_id = 4) const bool ALL = false;
+layout(push_constant) uniform Push { uint h; float eps; } p;
+layout(set = 0, binding = 0) buffer Streams { ROW streams[]; };       // [m][hc][h], in place
+layout(set = 0, binding = 1) readonly buffer Y { ROW y[]; };          // [m][h]
+layout(set = 0, binding = 2) readonly buffer Post { float post[]; };  // [m][hc]
+layout(set = 0, binding = 3) readonly buffer Norm { ROW norm[]; };    // [h]
+#include "norm.glsl"
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, t = gl_WorkGroupID.y, h = p.h;
+    vec4 x[HC], u[V], w = vec4(0.0);
+    float squares = 0.0;
+    EACH(i, V) {
+        const uint d = (gl_GlobalInvocationID.x + i * GROUP) * 4;
+        const bool mine = d < h;
+        const uint at = mine ? d : 0, left = h - at;
+        u[i] = READ(y, t * h + at, left);
+        if (ALL) {
+            if (!mine) u[i] = vec4(0.0);
+            squares += dot(u[i], u[i]);
+        } else {
+            EACH(s, HC) x[s] = READ(streams, (t * HC + s) * h + at, left);
+            w = READ(norm, at, left);
+        }
+    }
+    if (!ALL)
+        for (uint c = id * 4; c < h; c += GROUP * 4) {
+            const vec4 v = READ(y, t * h + c, h - c);
+            squares += dot(v, v);
+        }
+    const float by = inversesqrt(group_sum(squares) / float(h) + p.eps);
+    EACH(i, V) {
+        const uint d = (gl_GlobalInvocationID.x + i * GROUP) * 4;
+        if (d < h) {
+            const uint left = h - d;
+            if (ALL) {
+                w = READ(norm, d, left);
+                EACH(s, HC) x[s] = READ(streams, (t * HC + s) * h + d, left);
+            }
+            EACH(s, HC) WRITE(streams, (t * HC + s) * h + d, left, fma(u[i] * by * w, vec4(post[t * HC + s]), x[s]));
+        }
+    }
+}

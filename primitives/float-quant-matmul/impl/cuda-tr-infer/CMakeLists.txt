@@ -1,12 +1,16 @@
+# Only for compute capability 12: the tensor cores' block-scaled products of these types are in no other architecture, and there
+# only in its "a" variant.
 if(CMAKE_CUDA_COMPILER)
-  lbb_implementation(mx_matmul.cu mx_tiles.cu mx_strips.cpp binding.cpp)
-  target_link_libraries(${LBB_TARGET} PRIVATE CUDA::cudart_static)
-  # The tensor cores' block-scaled products are only in the architecture's "a" variant.
   if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native")
     set(architectures ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
   else()
     set(architectures ${CMAKE_CUDA_ARCHITECTURES})
   endif()
+  list(FILTER architectures INCLUDE REGEX "^12")
   list(TRANSFORM architectures REPLACE "^120(-|$)" "120a\\1")
-  set_target_properties(${LBB_TARGET} PROPERTIES CUDA_ARCHITECTURES "${architectures}")
+  if(architectures)
+    lbb_implementation(mx_matmul.cu mx_tiles.cu mx_strips.cpp binding.cpp)
+    target_link_libraries(${LBB_TARGET} PRIVATE CUDA::cudart_static)
+    set_target_properties(${LBB_TARGET} PROPERTIES CUDA_ARCHITECTURES "${architectures}")
+  endif()
 endif()

@@ -1,0 +1,13 @@
+{
+  "name": "cpu-neon",
+  "summary": "Blocks of up to 12 tokens on one thread of an Arm CPU, NEON intrinsics; any sizes",
+  "backend": "cpu",
+  "requires": "AArch64",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (crates/tr-kernels/src/gdn.rs at 7f35110d0, MIT, the same copyright holder; not public, contributed by its copyright holder), from Rust to C++. tr-infer's NEON code goes token by token, 16 columns at a time (gdn_step_cols_neon, gdn_chunk_seq_neon); its blocks of 16 tokens (gdn_block16_wy_avx512) exist for AVX-512 only. This is the block method, as in this repository's cpu-avx512, written new for NEON's registers: blocks of 12 tokens, eight rows of the state at a time by 4 keys or queries, in the order of memory. A single token is a block of one, with tr-infer's operations in another order: the state is read once and written once.",
+  "ops": {
+    "delta": {}
+  }
+}

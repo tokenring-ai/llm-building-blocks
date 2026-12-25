@@ -1,0 +1,14 @@
+{
+  "name": "metal-columns",
+  "summary": "A thread for four channels of eight tokens, which asks for all their inputs at once",
+  "backend": "metal",
+  "requires": "an Apple M1 or later (GPU family Apple7) and macOS 14",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After conv_silu_rows of tr-infer at 7f35110d0 (MIT), crates/tr-model/src/metal/kernels.metal, of which the formulas, the two orders of the weights and the history in place are kept. There a thread has one channel and goes through all tokens, and waits for each input before it asks for the next. Here it has four channels of eight tokens and asks for everything at once, with the first eight tokens' thread moving the history on. Left out: several sequences in a dispatch, copies of the history that let a rejected draft be taken back, and the form that ends in SiLU. Original against this on an M5 Ultra, microseconds, 4 taps: static, 2304 channels, 1, 16 and 512 tokens, 5.0, 13 and 257 against 4.7, 6.4 and 8.5; dynamic, 8 heads of 128, 5.9, 22 and 519 against 4.7, 6.6 and 7.3, with the same errors. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "static": {"taps": {"min": 2, "max": 8}},
+    "dynamic": {"taps": {"min": 2, "max": 8}}
+  }
+}

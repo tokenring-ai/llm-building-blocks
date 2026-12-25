@@ -1,0 +1,15 @@
+{
+  "name": "rocm-wmma",
+  "summary": "One walk over a token's rows for 32 heads at a time on float16 matrix instructions, cut into pieces when the tokens are few: exact with pairs of float16 numbers, or with E4M3 queries and weights as attend_fp8 defines; a select by bins",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository on compressed-attention/rocm-wmma (MIT), whose walk, pieces and lane functions attend and attend_fp8 have. New here: rotary keys of their own beside the latent rows, FP8 rows whose codes are operands and whose scales meet the logits and the weights, the E4M3 form 32 rows at a time, and sums that restart so that thousands of rows do not drift. select is that of qwen-sparse-attention/rocm-wmma (MIT) with signed scores and the token's own group. tr-infer's ROCm kernels (crates/tr-model/src/hip/pooled_latent.hip at 038d46ce5, MIT) were read: absorbed_attention walks a row and a head at a time in float32, and dla_wmma::walk, itself adapted from this repository's latent-attention/rocm-wmma, showed that the rotary part fits beside the latent one; no code is from them. How the matrix instruction's operands lie in the lanes is as in tr-infer's qsa3.hip, which was ported from work on llama.cpp (MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "select": {},
+    "attend": {"latent": {"multiple_of": 32, "max": 512}, "rope": {"multiple_of": 16, "max": 64}},
+    "attend_fp8": {"latent": {"multiple_of": 32, "max": 512}, "rope": {"multiple_of": 16, "max": 64}}
+  }
+}

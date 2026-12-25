@@ -1,0 +1,21 @@
+{
+  "name": "metal-fused",
+  "summary": "One threadgroup a token, whose threads keep their columns of all streams in registers over norms, gates and sums; `pre` in slices for a few tokens",
+  "backend": "metal",
+  "requires": "an Apple M1 or later (GPU family Apple7) and macOS 14",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 7f35110d0, crates/tr-model/src/metal. From latent_attention.metal: hc_plain_gates and hc_plain_collapse (here hc_pre, hc_pre_part, hc_pre_finish) and hc_plain_post (hc_norm_post, together with rmsnorm_rows of kernels.metal, which runs before it there). From legacy.metal: hc_norm, hc_inj_split and hc_combine_norm (hc_norm), hc_mix, hc_combine (hc_post). The slices of hc_pre_part are those of sinkhorn/impl/metal-fused of this repository. Changed: a thread keeps its columns of all streams, so that a token of pre is one threadgroup for many tokens, with the norm of its result, where the original has a threadgroup for each gate and two more kernels; the gates of the way back come from the same pass as the norms, where the original goes over the normalised streams again; weights are asked for several rows ahead; any width; gates near the smallest normal number are not lost; mix takes its sigmoid here, which the original has in the matrix product before it. New: the bfloat16 forms. Left out: LayerNorm in place of the RMS norm, inject rows in bfloat16 or MXFP8, the mix fused with a Q8_0 product. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "pre": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "norm_post": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "norm_inject": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "mix": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "post": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "post_norm_inject": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "norm_inject_bf16": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "post_norm_inject_bf16": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "mix_bf16": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}}
+  }
+}

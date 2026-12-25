@@ -1,0 +1,15 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "16 or 32 queries of a head to a block, 256 keys at a time through shared memory, and the 256 + 32 rows of positions that these need; float32 throughout, one pass over the keys",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; tested on 12.0",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda/encoder_f32.cu at 7f35110d0: rel_txl_attention_kernel. Kept: the arithmetic, that is both products with their biases in float32, exponentials relative to the largest logit, weights times values, one division at the end, and that rows of the padding are never read. Changed: the original has a block of 128 threads for each query of each head, computes every logit twice (once for the maximum, once for the sum) and reads a row of keys and positions in each thread. Here a block shares its rows among 16 or 32 queries, the maximum grows from tile to tile, and a tile's values are added up by the lanes of a warp. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {"dim": {"max": 256}}
+  }
+}

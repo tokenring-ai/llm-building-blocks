@@ -1,0 +1,349 @@
+#version 460
+// `attend_fp8` (../../SPEC.md): FP8 rows, queries and weights rounded to FP8, on float16 cooperative matrices with float32 sums.
+// Every FP8 number is a float16 one, so the products are those of the definition.
+//
+// A workgroup takes 16 or 32 heads of a token and a part of its rows, and walks over them once, a tile of 32 rows at a time:
+// logits, a running softmax, the weighted sums. join.comp adds the parts and the sink up; with a single part the walk
+// writes the output. A subgroup has 16 heads and a share of the channels; in between it has a few whole heads, a lane a row.
+// The rotary part of a logit is not rounded. It takes matrices too, with two float16 for a number (PAIRS), or float32, a lane a
+// row, which keeps more in registers: the one is faster on NVIDIA's GPUs, the other on AMD's.
+//
+// Needs subgroups of exactly 32, float16 cooperative matrices of 16 x 16 x 16 with float32 results, and float16 numbers that
+// keep their subnormals. Dispatch (ceil(heads / (16 * SETS)), parts, m).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
+#include "cache.glsl"
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);  // DenormPreserve
+
+layout(constant_id = 4) const uint SETS = 1;    // of 16 heads: 1 or 2
+layout(constant_id = 5) const uint PAD = 0;     // words between staged rows: 4 spreads the lanes over an AMD GPU's memory banks
+layout(constant_id = 6) const uint SHARES = 4;  // subgroups that share the channels: 4 or 8
+layout(local_size_x_id = 7) in;                 // 32 * SHARES * SETS
+layout(constant_id = 8) const bool PAIRS = true;
+
+const float NOTHING = -1e30, HIDDEN = -3e30;  // the largest logit of no rows; a logit that is not there
+
+const uint TILE = 32, WIDE = 512 / SHARES, UNITS = WIDE / 16;    // rows; channels of a share, and matrices of them
+const uint OWNS = 16 / SHARES;                                    // heads whose softmax a subgroup computes
+const uint THREADS = 32 * SHARES * SETS, EACH = 1024 / THREADS;  // pieces of 16 channels of a row that an invocation stages
+const uint ROW = 256 + PAD, LOGIT_ROW = TILE * SHARES + PAD, WEIGHT_ROW = TILE / 2;
+
+// The caller has to see that all this is within maxComputeSharedMemorySize: more hangs some GPUs without a word.
+shared uint staged[TILE * ROW];              // [row][channel], pairs of float16: codes as numbers, without the row's scale
+shared float logits[SETS * 16 * LOGIT_ROW];  // [set][head][row][share]; before them, the rotary keys of the tile: [part][row][32], pairs of float16
+shared uint weights[SETS * 16 * WEIGHT_ROW];  // [set][head][row], pairs of float16: E4M3 numbers
+shared vec2 steps[SETS * 16];                // of a head: what the sums so far fade by, and the tile's `unit`
+shared float q_scales[SETS * 16];
+shared float row_scales[TILE];
+shared float key_downs[4][TILE];            // what 16 rotary channels of a row are to be multiplied with
+shared float query_downs[SETS * SHARES][16];  // and of a head
+
+#define MATRIX(T, USE) coopmat<T, gl_ScopeSubgroup, 16, 16, gl_MatrixUse##USE>
+const uint ELEMENTS = 8;  // of a matrix, that an invocation of 32 holds
+
+// Plain accesses of shared memory. GLSL makes each one available to or visible in the whole workgroup by itself, for which
+// AMD's compiler waits after every instruction; here `meet` does it once for all.
+spirv_instruction(id = 62) void put(spirv_by_reference uint to, uint x, spirv_literal int operands);
+spirv_instruction(id = 62) void put(spirv_by_reference float to, float x, spirv_literal int operands);
+spirv_instruction(id = 62) void put(spirv_by_reference vec2 to, vec2 x, spirv_literal int operands);
+spirv_instruction(id = 61) float get(spirv_by_reference float from, spirv_literal int operands);
+const int SHARED = 0x20;  // NonPrivatePointer
+void meet() {
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
+                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+}
+
+// a / b rounded to the nearest float32, halves to even, for a >= 0 and b > 0: the queries' codes are defined to the bit, but a
+// division in Vulkan is not. Below the normal numbers it is zero, above them the largest of them.
+float divide(float a, float b) {
+    const uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+    if (ua == 0) return 0.0;
+    uint ma = ua & 0x7fffff, mb = ub & 0x7fffff;
+    int ea = int(ua >> 23), eb = int(ub >> 23);
+    if (ea == 0) {
+        const int s = 23 - findMSB(ma);
+        ma <<= s;
+        ea = 1 - s;
+    } else ma |= 0x800000;
+    if (eb == 0) {
+        const int s = 23 - findMSB(mb);
+        mb <<= s;
+        eb = 1 - s;
+    } else mb |= 0x800000;
+    // An estimate of ma 2^bits / mb, off by a few; what is left of ma 2^bits is small, so 32 bits of it are enough.
+    const int bits = ma < mb ? 24 : 23;
+    uint q = uint(float(ma) / float(mb) * float(1 << bits));
+    int rest = int((ma << bits) - q * mb);
+    [[unroll]] for (int i = 0; i < 6; ++i) {
+        const int by = rest < 0 ? -1 : rest >= int(mb) ? 1 : 0;
+        q += by;
+        rest -= by * int(mb);
+    }
+    if (2 * rest > int(mb) || (2 * rest == int(mb) && (q & 1) == 1)) ++q;
+    const int e = ea - eb + 126 - (bits - 23);  // the leading bit of q adds one
+    return e < 0 ? 0.0 : e >= 254 ? 3.4028234e38 : uintBitsToFloat((uint(e) << 23) + q);
+}
+
+// The nearest E4M3 number of one within 448, halves to even
+float e4m3(float v) {
+    const int e = max(int(floatBitsToUint(v) >> 23 & 255) - 127, -6) - 3;
+    return roundEven(v * uintBitsToFloat(uint(127 - e) << 23)) * uintBitsToFloat(uint(127 + e) << 23);
+}
+
+// Two codes as float16: their bits moved to where a float16 has the same, which is the number divided by 256
+uint numbers_of(uint q) {
+    const uint h = (q & 0x7f) << 7 | (q & 0x80) << 8 | (q & 0x7f00) << 15 | (q & 0x8000) << 16;
+    return packFloat2x16(unpackFloat2x16(h) * float16_t(256.0));
+}
+
+// How many entries the token has: a search with 32 probes a round.
+uint count_entries() {
+    if (!LISTS) return uint(max(reads[2 * gl_WorkGroupID.z + 1] - reads[2 * gl_WorkGroupID.z] + 1, 0));
+    uint low = 0, high = p.span;  // it is one of these or between them
+    while (low < high) {
+        const uint by = (high - low + 31) / 32, at = low + gl_SubgroupInvocationID * by;
+        const uint good = subgroupBallotBitCount(subgroupBallot(at < high && entry(min(at, high - 1)) >= 0));
+        high = min(high, low + good * by);
+        if (good > 0) low += (good - 1) * by + 1;
+    }
+    return low;
+}
+
+// The largest magnitude, as the bits of a float32
+uint peak_of(vec4 v) {
+    const uvec4 x = floatBitsToUint(v) & 0x7fffffffu;
+    return max(max(x.x, x.y), max(x.z, x.w));
+}
+// Four numbers as pairs of float16: in part 0 the high ones, in part 1 the low ones
+uvec2 halves(vec4 v, uint part) {
+    const f16vec4 h = f16vec4(part == 0 ? upper(v) : v - upper(v));
+    return uvec2(packFloat2x16(h.xy), packFloat2x16(h.zw));
+}
+
+uvec4 raw[EACH];
+const uint HELD = PAIRS ? 4 : ROPE / 4;  // of a row, four rotary channels each: 16 channels a subgroup, or all
+vec4 raw_rope[HELD + 1];
+float raw_scale;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, id = sg * 32 + lane;
+    const uint set = sg / SHARES, share = sg % SHARES, half_ = lane % 16, second = lane / 16;
+    const uint r0 = gl_WorkGroupID.x * 16 * SETS, own = set * 16 + share * OWNS, token = gl_WorkGroupID.z * p.heads;
+    const uint rows = count_entries(), tiles = (rows + TILE - 1) / TILE;
+    const uint begin = gl_WorkGroupID.y * tiles / p.pieces, end = (gl_WorkGroupID.y + 1) * tiles / p.pieces;
+
+    // Which elements of a matrix an invocation holds is not specified: ask, with a matrix of the elements' numbers.
+    if (sg == 0)
+        [[unroll]] for (uint i = 0; i < 8; ++i) put(logits[i * 32 + lane], float(i * 32 + lane), SHARED);
+    meet();
+    MATRIX(float, Accumulator) numbers;
+    coopMatLoad(numbers, logits, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    uint place[ELEMENTS];  // 16 * row + column
+    [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) place[e] = uint(numbers[e]);
+    meet();
+
+    // The queries as codes: a subgroup's lanes h and h + 16 have a head.
+    MATRIX(float16_t, A) q[UNITS];
+    {
+        const uint head = r0 + set * 16 + half_, from = (token + min(head, p.heads - 1)) * LATENT;
+        float x[WIDE / 2];
+        float most = 0.0;
+        [[unroll]] for (uint i = 0; i < WIDE / 2; ++i) {
+            const uint c = share * WIDE + i / 8 * 16 + second * 8 + i % 8;
+            const float v = ql[from + min(c, LATENT - 1)];
+            x[i] = head < p.heads && c < LATENT ? v : 0.0;
+            most = max(most, abs(x[i]));
+        }
+        put(logits[id], most, SHARED);
+        meet();
+        [[unroll]] for (uint i = 0; i < 2 * SHARES; ++i) most = max(most, logits[(set * SHARES + i / 2) * 32 + i % 2 * 16 + half_]);
+        const float scale = divide(most, 448.0), inverse = scale > 0.0 ? divide(1.0, scale) : 0.0;
+        meet();
+        if (share == 0 && second == 0) put(q_scales[set * 16 + half_], scale, SHARED);
+        [[unroll]] for (uint u = 0; u < UNITS; ++u) {
+            [[unroll]] for (uint i = 0; i < 4; ++i) {
+                precise const vec2 v = vec2(x[u * 8 + 2 * i], x[u * 8 + 2 * i + 1]) * inverse;
+                put(staged[sg * 128 + half_ * 8 + second * 4 + i],
+                    packFloat2x16(f16vec2(e4m3(clamp(v.x, -448.0, 448.0)), e4m3(clamp(v.y, -448.0, 448.0)))), SHARED);
+            }
+            meet();
+            coopMatLoad(q[u], staged, sg * 128, 8, gl_CooperativeMatrixLayoutRowMajor);
+            meet();
+        }
+    }
+    MATRIX(float16_t, A) turn[2];  // 16 rotary channels of the heads: the high parts, the low ones
+    if (PAIRS) {
+        const uint head = r0 + set * 16 + half_, c = share * 16 + second * 8;
+        const bool there = head < p.heads && c < ROPE;
+        const uint at = there ? (token + head) * ROPE + c : 0;
+        vec4 x[2];
+        [[unroll]] for (uint i = 0; i < 2; ++i)
+            x[i] = there ? vec4(qr[at + 4 * i], qr[at + 4 * i + 1], qr[at + 4 * i + 2], qr[at + 4 * i + 3]) : vec4(0.0);
+        uint peak = max(peak_of(x[0]), peak_of(x[1]));
+        peak = max(peak, subgroupShuffleXor(peak, 16));
+        if (second == 0) put(query_downs[sg][half_], times(-lift(peak)), SHARED);
+        [[unroll]] for (uint part = 0; part < 2; ++part) {
+            [[unroll]] for (uint i = 0; i < 2; ++i) {
+                const uvec2 v = halves(x[i] * times(lift(peak)), part);
+                put(staged[sg * 128 + half_ * 8 + second * 4 + 2 * i], v.x, SHARED);
+                put(staged[sg * 128 + half_ * 8 + second * 4 + 2 * i + 1], v.y, SHARED);
+            }
+            meet();
+            coopMatLoad(turn[part], staged, sg * 128, 8, gl_CooperativeMatrixLayoutRowMajor);
+            meet();
+        }
+    }
+
+    vec4 rope[OWNS][PAIRS ? 1 : ROPE / 4 + 1];
+    if (!PAIRS)
+        [[unroll]] for (uint o = 0; o < OWNS; ++o)
+            [[unroll]] for (uint c = 0; c < ROPE / 4; ++c) {
+                const uint at = (token + min(r0 + own + o, p.heads - 1)) * ROPE + 4 * c;
+                rope[o][c] = vec4(qr[at], qr[at + 1], qr[at + 2], qr[at + 3]);
+            }
+
+    float sums[UNITS][ELEMENTS];
+    [[unroll]] for (uint u = 0; u < UNITS; ++u)
+        [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) sums[u][e] = 0.0;
+    float top[OWNS], total[OWNS];
+    [[unroll]] for (uint o = 0; o < OWNS; ++o) top[o] = NOTHING, total[o] = 0.0;
+
+// The rows of a tile. Past the end it is the tile's first row once more: its weight will be zero, but what is read has to be finite.
+#define FETCH(TILE_AT)                                                                                                 \
+    {                                                                                                                  \
+        const uint first = (TILE_AT) * TILE;                                                                           \
+        [[unroll]] for (uint i = 0; i < EACH; ++i) {                                                                   \
+            const uint at = i * THREADS + id, e = first + at % TILE;                                                   \
+            raw[i] = latents[(uint(entry(e < rows ? e : first)) * LATENT + min(at / TILE * 16, LATENT - 16)) / 16];    \
+        }                                                                                                              \
+        const uint e = first + lane, row = uint(entry(e < rows ? e : first));                                          \
+        raw_scale = uintBitsToFloat(scales[row]);                                                                      \
+        if (ROPE > 0)                                                                                                  \
+            [[unroll]] for (uint c = 0; c < HELD; ++c)                                                                 \
+                raw_rope[c] = uintBitsToFloat(ropes[row * (ROPE / 4) + min((PAIRS ? sg % 4 * 4 : 0) + c, max(ROPE / 4, 1) - 1)]); \
+    }
+    if (begin < end) FETCH(begin)
+    for (uint t = begin; t < end; ++t) {
+        [[unroll]] for (uint i = 0; i < EACH; ++i) {
+            const uint at = i * THREADS + id, row = at % TILE, piece = at / TILE;
+            const uvec4 v = piece * 16 < LATENT ? raw[i] : uvec4(0);
+            [[unroll]] for (uint w = 0; w < 8; ++w) put(staged[row * ROW + piece * 8 + w], numbers_of(v[w / 2] >> w % 2 * 16 & 0xffff), SHARED);
+        }
+        const float key_scale = raw_scale;
+        if (sg == 0) put(row_scales[lane], key_scale, SHARED);
+        float alone[OWNS];  // the rotary part of logits, if a lane computes it
+        [[unroll]] for (uint o = 0; o < OWNS; ++o) alone[o] = 0.0;
+        if (!PAIRS)
+            [[unroll]] for (uint c = 0; c < ROPE / 4; ++c)
+                [[unroll]] for (uint e = 0; e < 4; ++e)
+                    [[unroll]] for (uint o = 0; o < OWNS; ++o) alone[o] = fma(raw_rope[c][e], rope[o][c][e], alone[o]);
+        if (PAIRS && ROPE > 0 && sg < 4) {
+            uint peak = 0;
+            [[unroll]] for (uint c = 0; c < 4; ++c) {
+                if (sg * 16 >= ROPE) raw_rope[c] = vec4(0.0);
+                peak = max(peak, peak_of(raw_rope[c]));
+            }
+            put(key_downs[sg][lane], times(-lift(peak)), SHARED);
+            [[unroll]] for (uint c = 0; c < 4; ++c)
+                [[unroll]] for (uint part = 0; part < 2; ++part) {
+                    const uvec2 v = halves(raw_rope[c] * times(lift(peak)), part);
+                    const uint to = (part * TILE + lane) * 32 + sg * 8 + 2 * c;
+                    put(logits[to], uintBitsToFloat(v.x), SHARED);
+                    put(logits[to + 1], uintBitsToFloat(v.y), SHARED);
+                }
+        }
+        meet();
+        if (t + 1 < end) FETCH(t + 1)
+
+        MATRIX(float, Accumulator) turned[2];
+        [[unroll]] for (uint h = 0; h < 2; ++h) turned[h] = MATRIX(float, Accumulator)(0.0);
+        if (PAIRS && ROPE > 0) {
+            // A share without rotary channels has zeros for them in its queries
+            [[unroll]] for (uint h = 0; h < 2; ++h) {
+                MATRIX(float16_t, B) k;
+                coopMatLoad(k, logits, (TILE + h * 16) * 32 + share % 4 * 8, 32, gl_CooperativeMatrixLayoutColumnMajor);
+                turned[h] = coopMatMulAdd(turn[0], k, turned[h]);
+                coopMatLoad(k, logits, h * 16 * 32 + share % 4 * 8, 32, gl_CooperativeMatrixLayoutColumnMajor);
+                turned[h] = coopMatMulAdd(turn[1], k, turned[h]);
+                turned[h] += coopMatMulAdd(turn[0], k, MATRIX(float, Accumulator)(0.0));
+            }
+            meet();  // the logits go where the keys were
+        }
+        [[unroll]] for (uint h = 0; h < 2; ++h) {
+            MATRIX(float, Accumulator) s = MATRIX(float, Accumulator)(0.0);
+            [[unroll]] for (uint u = 0; u < UNITS; ++u) {
+                MATRIX(float16_t, B) k;
+                coopMatLoad(k, staged, h * 16 * ROW + (share * UNITS + u) * 8, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+                s += coopMatMulAdd(q[u], k, MATRIX(float, Accumulator)(0.0));  // a product rounds its sum up to 16 times
+            }
+            [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) {
+                const uint head = set * 16 + place[e] / 16, row = h * 16 + place[e] % 16;
+                float logit = s[e] * get(row_scales[row], SHARED) * get(q_scales[head], SHARED);
+                if (PAIRS && ROPE > 0) logit += turned[h][e] * get(key_downs[share % 4][row], SHARED) * get(query_downs[sg][head % 16], SHARED);
+                put(logits[head * LOGIT_ROW + row * SHARES + share], logit, SHARED);
+            }
+        }
+        meet();
+
+        [[unroll]] for (uint o = 0; o < OWNS; ++o) {
+            const uint head = own + o;
+            float logit = 0.0;
+            [[unroll]] for (uint i = 0; i < SHARES; ++i) logit += get(logits[head * LOGIT_ROW + lane * SHARES + i], SHARED);
+            const bool there = t * TILE + lane < rows && r0 + head < p.heads;
+            logit = there ? (logit + alone[o]) * p.scale : HIDDEN;
+            const float most = max(top[o], subgroupMax(logit)), fade = top[o] == NOTHING ? 0.0 : exp(max(top[o] - most, -150.0));
+            const float e = there ? exp(max(logit - most, -150.0)) : 0.0, w = e * key_scale, unit = subgroupMax(w) / 448.0;
+            top[o] = most;
+            total[o] = fma(total[o], fade, subgroupAdd(e));
+            const float code = unit > 0.0 ? e4m3(min(w / unit, 448.0)) : 0.0;
+            const float after = subgroupClusteredAdd(lane % 2 == 0 ? 0.0 : code, 2);  // two lanes have a word: the even one writes it
+            if (lane % 2 == 0) put(weights[head * WEIGHT_ROW + lane / 2], packFloat2x16(f16vec2(code, after)), SHARED);
+            if (lane == 0) put(steps[head], vec2(fade, unit), SHARED);
+        }
+        meet();
+
+        vec2 by[ELEMENTS];
+        [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) by[e] = steps[set * 16 + place[e] / 16];
+        MATRIX(float16_t, A) w[2];
+        [[unroll]] for (uint h = 0; h < 2; ++h) coopMatLoad(w[h], weights, set * 16 * WEIGHT_ROW + h * 8, WEIGHT_ROW, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint u = 0; u < UNITS; ++u) {
+            MATRIX(float, Accumulator) s = MATRIX(float, Accumulator)(0.0);
+            [[unroll]] for (uint h = 0; h < 2; ++h) {
+                MATRIX(float16_t, B) v;
+                coopMatLoad(v, staged, h * 16 * ROW + (share * UNITS + u) * 8, ROW, gl_CooperativeMatrixLayoutRowMajor);
+                s = coopMatMulAdd(w[h], v, s);
+            }
+            [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) sums[u][e] = fma(sums[u][e], by[e].x, s[e] * by[e].y);
+        }
+        meet();
+    }
+
+    const uint piece = p.pieces == 1 ? 0 : gl_WorkGroupID.y * p.m * p.heads;
+    if (lane == 0)
+        [[unroll]] for (uint o = 0; o < OWNS; ++o) {
+            const uint head = r0 + own + o;
+            if (head >= p.heads) continue;
+            // With the sink, the sums are multiplied by e / (total e + sink)
+            const float sink = max(sinks[head], HIDDEN), most = max(top[o], sink), e = top[o] == NOTHING ? 0.0 : exp(max(top[o] - most, -150.0));
+            const float all = fma(total[o], e, sink == HIDDEN ? 0.0 : exp(max(sink - most, -150.0)));
+            put(logits[own + o], p.pieces > 1 ? 1.0 : all > 0.0 ? e / all : 0.0, SHARED);
+            if (p.pieces > 1) tops[piece + token + head] = vec2(top[o], total[o]);
+        }
+    meet();
+    float by[ELEMENTS];
+    [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) by[e] = logits[set * 16 + place[e] / 16];
+    [[unroll]] for (uint u = 0; u < UNITS; ++u)
+        [[unroll]] for (uint e = 0; e < ELEMENTS; ++e) {
+            const uint head = r0 + set * 16 + place[e] / 16, channel = share * WIDE + 16 * u + place[e] % 16;
+            if (head < p.heads && channel < LATENT) result[(piece + token + head) * LATENT + channel] = sums[u][e] * by[e];
+        }
+}

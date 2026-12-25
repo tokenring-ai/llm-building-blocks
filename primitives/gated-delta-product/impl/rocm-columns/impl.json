@@ -1,0 +1,13 @@
+{
+  "name": "rocm-columns",
+  "summary": "One kernel without shared memory: a wave holds all keys of 16 value columns from the first token to the last, and takes up to four updates of a token in one step",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository on the design of gated-deltanet/rocm-columns (MIT), whose lanes, sums over lanes, factor for the decays and launch code it has. New here: 16 columns in a wave, all updates of a token solved in one step from the products of its keys, an optional norm, and key heads that serve several value heads. tr-infer's ROCm kernel for this mechanism, hip_gdp_delta_seq (crates/tr-model/src/hip/wide_res_ml5.hip at 038d46ce5, MIT), was read and timed; it goes update by update through the state in memory, and no code is from it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "delta": {"dk": {"min": 1, "max": 256}}
+  }
+}

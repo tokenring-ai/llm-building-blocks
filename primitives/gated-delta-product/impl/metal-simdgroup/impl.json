@@ -1,0 +1,11 @@
+{
+  "name": "metal-simdgroup",
+  "summary": "A simdgroup carries 4 columns of a head's state in registers through all tokens and the decays beside it as one number; 4 or 8 of them share the normalised inputs, up to 8 tokens at a time. An update writes and reads for the next one in the same pass",
+  "backend": "metal",
+  "requires": "an Apple M1 or later (GPU family Apple7) and macOS 14",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After gated-deltanet/metal-simdgroup of this repository: the state in registers, the shared preparation and the decay as a number with its rounding error are from there; new are the updates of a token that follow each other, value heads with a key head in common, and 4 columns a simdgroup in place of 8. tr-infer at 038d46ce5 has a Metal kernel for the recurrence, ml5_gdp_delta of crates/tr-model/src/metal/wide_res_ml5.metal, and this one does not use it: that one keeps the state in device memory with a barrier for each pass of each update, and takes 13 times as long for one token and 67 times for 512.",
+  "ops": {"delta": {"dk": {"min": 1, "max": 256}, "nh": {"max": 16}}}
+}

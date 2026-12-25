@@ -181,6 +181,10 @@ def bench(impl, device=0, batches=21, batch_seconds=0.02):
                 s.run(reps)
                 return time.perf_counter() - t
 
+            if impl.manifest["backend"] != "cpu":  # an idle GPU runs at a low clock, and some take 0.3 s to raise it
+                end = time.perf_counter() + 0.5
+                while time.perf_counter() < end:
+                    s.run(1)
             reps = 1
             while timed(reps) < batch_seconds:
                 reps *= 2
@@ -198,6 +202,20 @@ def bench(impl, device=0, batches=21, batch_seconds=0.02):
     return rows
 
 
+ARM_PARTS = {"0xd4f": "Arm Neoverse V2", "0xd83": "Arm Neoverse V3AE", "0xd84": "Arm Neoverse V3"}  # Linux gives only the number
+
+
+def cpu_name():
+    if platform.system() == "Darwin":
+        q = ["sysctl", "-n", "machdep.cpu.brand_string"]
+        return subprocess.run(q, capture_output=True, text=True, check=True).stdout.strip()
+    info = pathlib.Path("/proc/cpuinfo")
+    fields = [[v.strip() for v in l.split(":", 1)] for l in info.read_text().splitlines() if ":" in l] if info.exists() else []
+    first = dict(reversed(fields))  # of several cores, the first one's
+    part = first.get("CPU part")
+    return first.get("model name") or (part and ARM_PARTS.get(part, f"Arm part {part}")) or platform.processor()
+
+
 def hardware(library, backend, device=0):
     """What was measured. No host name: results are published."""
     if backend == "cuda":
@@ -205,9 +223,7 @@ def hardware(library, backend, device=0):
         name, driver = subprocess.run(q, capture_output=True, text=True, check=True).stdout.strip().split(", ")
         return {"gpu": name, "driver": driver}
     if backend == "cpu":
-        info = pathlib.Path("/proc/cpuinfo")
-        lines = info.read_text().splitlines() if info.exists() else []
-        return {"cpu": next((l.split(":", 1)[1].strip() for l in lines if l.startswith("model name")), platform.processor())}
+        return {"cpu": cpu_name()}
     text = C.create_string_buffer(256)
     if C.CDLL(str(library)).lbb_hardware(device, text, C.c_size_t(len(text))) != OK:
         raise RuntimeError(f"{library.name} does not say what it runs on")

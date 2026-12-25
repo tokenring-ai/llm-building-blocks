@@ -10,7 +10,10 @@ code, in float64, and decides any disagreement.
 
 The reference's `experts` gives the numbers of `Qwen3MoeExperts` of
 [transformers](https://github.com/huggingface/transformers) 5.27.1 in float64, to 1e-14, for all types, with
-the weights decoded by ggml's Python package or by compressed-tensors 0.21.0. For `experts_quant` the same class with
+the weights decoded by ggml's Python package, by compressed-tensors 0.21.0 (NVFP4, MXFP4, its integers), by PyTorch's own FP8 type, by
+AutoAWQ, by MLX, or for GPTQ from its rows read as one long integer (`type` 101 and above with transformers 5.17.0). So does
+`experts_f16`, with that class's activations and weights converted by PyTorch. That class has no `act` 1; it was compared with a
+separate program in PyTorch, float64 as well. For `experts_quant` the same class with
 compressed-tensors' `fake_quantize` and PyTorch's bfloat16 conversion gives the same result, but for
 some tokens whose sums lie next to the middle of two bfloat16; those are within what `errors()` accepts.
 
@@ -26,10 +29,13 @@ the experts of a token (1 to `n`), `h` the hidden size and `ffn` the experts' in
 | `idx` | int32 `[m][k]` | the chosen experts |
 | `weight` | float32 `[m][k]` | their weights |
 | `x` | float32 `[m][h]` | hidden states |
-| `gate`, `up` | uint8 `[n][ffn][row bytes of h columns]`; uint16 for `type` 30 | weights, expert after expert |
-| `down` | uint8 `[n][h][row bytes of ffn columns]`; uint16 for `type` 30 | |
-| `gate_scale`, `up_scale` | uint8 `[n][ffn][h / 16]` | `type` 100 only: E4M3 codes |
-| `down_scale` | uint8 `[n][h][ffn / 16]` | `type` 100 only |
+| `gate`, `up` | uint8 `[n][ffn][row bytes of h columns]`; uint16 for `type` 30; see below for 200 to 204 | weights, expert after expert |
+| `down` | uint8 `[n][h][row bytes of ffn columns]`; uint16 for `type` 30; see below for 200 to 204 | |
+| `gate_scale`, `up_scale` | uint8 `[n][ffn][h / 16]` | `type` 100: E4M3 codes |
+| `down_scale` | uint8 `[n][h][ffn / 16]` | `type` 100 |
+| `gate_scale`, `up_scale`, `down_scale` | float32 `[n]`; `[n][rows]`; `[n][ceil(rows / 128)][ceil(columns / 128)]` | `type` 101; 102; 103 |
+| `gate_scale`, `up_scale`, `down_scale` | uint8 `[n][rows][columns / 32]` | `type` 104: E8M0 bytes |
+| `gate_scale`, `gate_zero`, `gate_bias`, and so for `up`, `down` | see below | `type` 200 to 204 |
 | `gate_global`, `up_global`, `down_global` | float32 `[n]` | `type` 100 only: each expert's global scales; they divide |
 | `x_scale`, `f_scale` | float32 `[n]` | `experts_quant` only: each expert's static scales of the activations |
 | `y` | float32 `[m][h]` | the sum over the token's experts |
@@ -46,8 +52,11 @@ All three tensors have the same `type`. There is no padding between rows, matric
 | 10, 11, 12, 13, 14 | GGUF `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` | 256 | `columns / 256` times 84, 110, 144, 176, 210 |
 | 30 | bfloat16 | 1 | `columns * 2` |
 | 100 | NVFP4 | 16 | `columns / 2`, and `columns / 16` of scales |
+| 101, 102, 103 | FP8 with a scale for an expert's matrix, for a row, for 128 x 128 weights | 32 | `columns` |
+| 104 | MXFP4 | 32 | `columns / 2`, and `columns / 32` of scales |
+| 200, 201, 202, 203, 204 | grouped integers: AWQ, GPTQ, compressed-tensors packed, compressed-tensors int8, MLX | 32, and `group` | `columns * bits / 8` |
 
-The columns are `h` for `gate` and `up`, `ffn` for `down`.
+The columns are `h` for `gate` and `up`, `ffn` for `down`; the rows are the other one of the two.
 
 - **GGUF blocks** are byte for byte as defined in
   [the block-quantized matrix product](../quantized-matmul/SPEC.md#blocks). This is what
@@ -68,6 +77,26 @@ The columns are `h` for `gate` and `up`, `ffn` for `down`.
   other here. Its table of tensor names says which of the checkpoints' global scales multiply and need the
   reciprocal. Scale codes are `0` to `0x7e`: the NaN code and the top bit are not allowed here. The global
   scales are positive and finite, and so are their reciprocals.
+- **FP8** are the `format`s 1, 2 and 3 of [the same matrix product](../float-quant-matmul/SPEC.md#shapes): `type` is 100 and its
+  `format`. `gate[e]` is its `W` and `gate_scale[e]` its `scale`, which multiplies, and so for `up` and `down`. As there, the blocks
+  of 128 x 128 begin at each expert's first row and column, and the last ones may be smaller. The scales are finite; the codes
+  `0x7f` and `0xff` (NaN) are not allowed here.
+- **MXFP4** is `format` 4 there, in the same way. The scale byte 255 (NaN) is not allowed here. Byte 0 is `2^-127` with any codes, though
+  quantizers write it for blocks of zeros only: other weights there are subnormal in float32, which a CPU multiplies many times slower. (Not GGUF's order of the same numbers.)
+- **Grouped integers** are the `format`s 0 to 4 of
+  [the matrix product with grouped integer weights](../integer-matmul/SPEC.md#weights): `type` is 200 and its `format`. An expert's
+  part of `gate`, `gate_scale`, `gate_zero` and `gate_bias` is its `W`, `scales`, `zeros` and `biases`, of the same type and shape, and so
+  for `up` and `down`; `gate` is `[n][ffn * h * bits / 32]` int32, or int8 `[n][ffn][h]` for 203. Four more parameters say what they
+  are, the same for all three tensors, and only cases of these types have them:
+
+  | Parameter | |
+  |---|---|
+  | `bits` | 4 for 200; 2, 3, 4, 8 for 201; 2 to 6 and 8 for 202 and 204; 8 for 203 |
+  | `group` | columns that share a scale: a multiple of 32 that divides both `h` and `ffn`; 0 for one scale a row |
+  | `scale_type` | of the scales and biases: 0 float16, 1 bfloat16, 2 float32 |
+  | `zeros` | 1: the `_zero` tensors are given; 0: they are not, and every zero point is the middle of the range. 1 for 204, which has `_bias` in their place |
+
+  GPTQ's reordered columns (`g_idx`) are not covered. Rows (`ffn`, or `h` for `down`) are a multiple of 32 too.
 
 ## Operations
 
@@ -105,7 +134,19 @@ f    = silu(gate[e] x[t]) * (up[e] x[t])            [ffn], silu(v) = v / (1 + ex
 y[t] = sum over j of weight[t][j] * (down[e] f)     with e = idx[t][j]
 ```
 
-Parameters: `m`, `n`, `k`, `h`, `ffn`, `type`.
+Parameters: `m`, `n`, `k`, `h`, `ffn`, `type`, for grouped integers `bits`, `group`, `scale_type`, `zeros`, and
+optionally, with `type` 101 and above, `act` and `limit`.
+
+- **`act`** is the experts' activation: 0, or no such parameter, is the formula above (SwiGLU). 1 is the clamped squared ReLU of
+  Mistral Large 5's experts, which have no `gate`; the tensors `gate`, `gate_scale` and so on are not given then:
+
+  ```
+  f = (limit * tanh(max(up[e] x[t], 0) / limit))^2
+  ```
+
+  `limit` is positive (16 in that model). The cut-off is smooth: with `up[e] x[t]` at `limit` itself, `f` is 0.58 `limit^2`, not `limit^2`.
+  The bound holds where `limit` is not far below the sums it cuts off: with `limit` 0.05 and sums of 100 to 1000 the rounding
+  of the sums alone, in plain float32, exceeds it.
 
 - **An `idx` outside `0 .. n - 1` adds nothing**, whatever its weight. A caller that holds only some of
   the experts (the rest on another device, say) can mark the others that way. A token whose picks are
@@ -121,6 +162,30 @@ Parameters: `m`, `n`, `k`, `h`, `ffn`, `type`.
   last bits with the other tokens of the batch, as long as it is within the bound. It must not depend on
   a race: the same call gives the same bits. The implementations here add a token's picks in the order
   of `j`.
+
+### `experts_f16`: `idx, weight, x, gate, up, down` -> `y`
+
+`experts` with the weights and the activations of all three products rounded to float16, which GPUs' tensor cores multiply as
+they are. It is **another operation**: the test data's median token changes by 0.05%.
+
+```
+X    = scaled(x[t])                                 [h]
+f    = silu(G X) * (U X)                            [ffn], G = f16(gate[e]), U = f16(up[e])
+y[t] = sum over j of weight[t][j] * (D scaled(f))   with e = idx[t][j], D = f16(down[e])
+```
+
+Parameters: those of `experts`, with `type` 101 and above. With `act` 1, `f` is that activation of `U X`.
+
+- `f16(v)` is `v` rounded to float32 and that to float16, halves to the even mantissa each time, subnormal numbers included. The inputs
+  are such that no weight gets larger than float16's largest number.
+- `scaled(v)` is `2^p f16(2^-p v)` with the integer `p` for which `2^13 <= 2^-p max|v| < 2^14`; zeros if all of `v` is zero. The largest
+  value is 0 or lies between 1e-30 and 3e38. (These two are what
+  [`mul_f16`](../integer-matmul/SPEC.md) does for integer weights.)
+- The sums inside the products, the silu and the sum over the experts are in about float32 precision, in any order.
+- Everything about `idx` and `weight` is as in `experts`.
+
+As in `experts_quant`, a value of `f` next to the middle between two float16 may be rounded either way, and `errors()` accepts what
+that can lead to.
 
 ### `experts_quant`: `idx, weight, x, gate, up, down`, their scales, `x_scale, f_scale` -> `y`
 
@@ -183,13 +248,13 @@ see the same `x` and are added to `y`.
   `s + bias`; the 8 experts then come from those. That step is not part of `route`. Do it before, and set the
   logits of the other groups to -infinity. GLM-4.5 and Kimi K2 have one group and need nothing.
 - The order of `idx` is unspecified in DeepSeek's code (`sorted=False`). It does not change `y`.
-- Not covered: other scores (the square root of a softplus, a bias in the logits), experts without a gate
-  or with another activation, and experts with bias vectors.
+- Not covered: other scores (the square root of a softplus, a bias in the logits), experts with other
+  activations than the two of `experts`, and experts with bias vectors.
 
 ## Accuracy
 
 `weight` and `y` are compared with the float64 reference by relative L2 error, one token at a time; for
-`experts_quant` only what lies outside the range of right results counts. The
+`experts_quant` and `experts_f16` only what lies outside the range of right results counts. The
 weights are judged for the experts that were chosen. `idx` is judged by `errors()` in
 [`cases.py`](cases.py): it must hold `k` different experts and keep the rule for ties, and no expert may
 come before another, or be chosen over it, whose `s + bias` is larger by more than the bound, in units of

@@ -1,0 +1,21 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "Norms, gates and sums in one pass over the streams; a token is split over blocks, in clusters or with a counter; programmatic dependent launch",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; clusters and dependent launch are used from compute capability 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda at 038d46ce5. From sigmoid_hyperconnection.cu: hc_pre and hc_pre_split (here k_pre, k_pre_split), hc_post and hc_post_split (k_norm_post). From nvfp4_resident_block.cuh: bk_hc_combine_norm_inject_slices (k_norm), bk_hc_mix (k_mix) and bk_hc_combine (k_post). Changed: any number of streams from 1 to 8 for the scalar gates too; plain loads of the streams where they are mixed, which is faster than the uncached ones of the original; k_norm finishes the token's gates, where the original leaves hc x hc partial sums for the next step to add up: in a cluster of blocks when they are few, by a counter when they are many; it is used for any number of tokens, where the original has two kernels for up to 8; its prefetches are left out. Left out as well: gate weights in bfloat16 or MXFP8, the store of the mixed row as Q8, rounding of a block's output to bfloat16, the head. The arithmetic was checked against the published code of both models in transformers (Apache-2.0); no code was taken from it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "pre": {"hc": {"min": 1, "max": 8}, "h": {"max": 8192}, "m": {"max": 65535}},
+    "norm_post": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "norm_inject": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "mix": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "post": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "post_norm_inject": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "norm_inject_bf16": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "post_norm_inject_bf16": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "mix_bf16": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}}
+  }
+}

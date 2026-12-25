@@ -1,0 +1,34 @@
+#version 460
+// The table as attend.comp multiplies it: rows and columns exchanged, each number the sum of two float16 numbers times a power of
+// two, which each distance has of its own for every 16 rows. 16 distances of zeros precede and follow the table, so that a
+// block of 16 may stick out. Dispatch (ceil((extent + 32) / 64), REL_BLOCKS).
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint rel, extent; } p;
+layout(set = 0, binding = 0) readonly buffer Table { float table[]; };         // [rel][extent]
+layout(set = 0, binding = 1) writeonly buffer Halves { uint halves[]; };       // [REL_BLOCKS][part][16 + extent + 16][16 rows]
+layout(set = 0, binding = 2) writeonly buffer Scales { float scales[]; };      // [REL_BLOCKS][16 + extent + 16]
+
+vec2 upper(vec2 x) { return uintBitsToFloat((floatBitsToUint(x) + 0x1000u) & 0xffffe000u); }  // at 11 significant bits
+float times(int e) { return uintBitsToFloat(uint(e + 127) << 23); }
+
+void main() {
+    const uint at = gl_GlobalInvocationID.x, rows = p.extent + 32, block = gl_WorkGroupID.y;
+    if (at >= rows) return;
+    const bool there = at >= 16 && at - 16 < p.extent;
+    const uint d = there ? at - 16 : 0;
+    float x[16];
+    float peak = 0.0;
+    [[unroll]] for (uint e = 0; e < 16; ++e) {
+        x[e] = table[min(16 * block + e, p.rel - 1) * p.extent + d];
+        if (!there || 16 * block + e >= p.rel) x[e] = 0.0;
+        peak = max(peak, abs(x[e]));
+    }
+    const int up = clamp(14 - (int(floatBitsToUint(peak) >> 23 & 255) - 127), -126, 126);
+    [[unroll]] for (uint e = 0; e < 16; e += 2) {
+        const vec2 v = vec2(x[e], x[e + 1]) * times(up);
+        halves[((2 * block) * rows + at) * 8 + e / 2] = packHalf2x16(upper(v));
+        halves[((2 * block + 1) * rows + at) * 8 + e / 2] = packHalf2x16(v - upper(v));
+    }
+    scales[block * rows + at] = times(-up);
+}

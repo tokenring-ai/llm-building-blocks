@@ -1,0 +1,121 @@
+{
+ "implementation": "cuda-tcgen05",
+ "source_sha256": "755610b32ea07e8a5b0878ef051cc50da5d250689f3b4a18d0d8663c2c3cf447",
+ "date": "2026-12-24",
+ "hardware": {
+  "gpu": "NVIDIA Thor",
+  "driver": "580.00"
+ },
+ "largest_error": {
+  "experts_quant": {
+   "y": 8.174181049120562e-08
+  }
+ },
+ "timings": [
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 512,
+   "median_us": 58.413,
+   "min_us": 57.949,
+   "max_us": 58.723
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 4,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 64,
+   "median_us": 323.991,
+   "min_us": 319.425,
+   "max_us": 329.231
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 32,
+   "median_us": 780.18,
+   "min_us": 764.278,
+   "max_us": 795.308
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 16,
+   "median_us": 1548.9,
+   "min_us": 1530.176,
+   "max_us": 1560.803
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 2048,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 8,
+   "median_us": 3110.368,
+   "min_us": 3078.75,
+   "max_us": 3157.019
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 1,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 100
+   },
+   "calls_per_batch": 32,
+   "median_us": 859.516,
+   "min_us": 838.07,
+   "max_us": 892.652
+  },
+  {
+   "op": "experts_quant",
+   "params": {
+    "m": 32,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 100
+   },
+   "calls_per_batch": 4,
+   "median_us": 2962.499,
+   "min_us": 2889.371,
+   "max_us": 3046.527
+  }
+ ]
+}

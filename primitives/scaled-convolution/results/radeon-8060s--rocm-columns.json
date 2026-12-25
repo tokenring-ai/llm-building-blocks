@@ -1,0 +1,170 @@
+{
+ "implementation": "rocm-columns",
+ "source_sha256": "82aa8f2d8d59af214a60683f10b0ba19f0f316ab1a2f7e304395b7ef58c4b154",
+ "date": "2026-12-24",
+ "hardware": {
+  "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+  "driver": "HIP 7.14.60850"
+ },
+ "largest_error": {
+  "static": {
+   "y": 1.7235445626907928e-07,
+   "history": 0.0
+  },
+  "dynamic": {
+   "y": 1.6305795620725785e-07,
+   "history": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "static",
+   "params": {
+    "m": 1,
+    "channels": 1024,
+    "taps": 4
+   },
+   "calls_per_batch": 16384,
+   "median_us": 2.229,
+   "min_us": 2.219,
+   "max_us": 2.23
+  },
+  {
+   "op": "static",
+   "params": {
+    "m": 1,
+    "channels": 2304,
+    "taps": 4
+   },
+   "calls_per_batch": 16384,
+   "median_us": 2.244,
+   "min_us": 2.241,
+   "max_us": 2.246
+  },
+  {
+   "op": "static",
+   "params": {
+    "m": 1,
+    "channels": 1920,
+    "taps": 4
+   },
+   "calls_per_batch": 16384,
+   "median_us": 2.239,
+   "min_us": 2.234,
+   "max_us": 2.24
+  },
+  {
+   "op": "static",
+   "params": {
+    "m": 16,
+    "channels": 2304,
+    "taps": 4
+   },
+   "calls_per_batch": 8192,
+   "median_us": 2.517,
+   "min_us": 2.515,
+   "max_us": 2.536
+  },
+  {
+   "op": "static",
+   "params": {
+    "m": 512,
+    "channels": 1024,
+    "taps": 4
+   },
+   "calls_per_batch": 4096,
+   "median_us": 7.533,
+   "min_us": 7.519,
+   "max_us": 7.549
+  },
+  {
+   "op": "static",
+   "params": {
+    "m": 512,
+    "channels": 2304,
+    "taps": 4
+   },
+   "calls_per_batch": 2048,
+   "median_us": 14.645,
+   "min_us": 14.63,
+   "max_us": 14.69
+  },
+  {
+   "op": "static",
+   "params": {
+    "m": 512,
+    "channels": 1920,
+    "taps": 4
+   },
+   "calls_per_batch": 2048,
+   "median_us": 12.721,
+   "min_us": 12.71,
+   "max_us": 12.971
+  },
+  {
+   "op": "dynamic",
+   "params": {
+    "m": 1,
+    "channels": 1024,
+    "heads": 8,
+    "taps": 4
+   },
+   "calls_per_batch": 16384,
+   "median_us": 2.308,
+   "min_us": 2.305,
+   "max_us": 2.314
+  },
+  {
+   "op": "dynamic",
+   "params": {
+    "m": 1,
+    "channels": 640,
+    "heads": 5,
+    "taps": 4
+   },
+   "calls_per_batch": 16384,
+   "median_us": 2.312,
+   "min_us": 2.305,
+   "max_us": 2.313
+  },
+  {
+   "op": "dynamic",
+   "params": {
+    "m": 16,
+    "channels": 1024,
+    "heads": 8,
+    "taps": 4
+   },
+   "calls_per_batch": 8192,
+   "median_us": 2.727,
+   "min_us": 2.726,
+   "max_us": 2.746
+  },
+  {
+   "op": "dynamic",
+   "params": {
+    "m": 512,
+    "channels": 1024,
+    "heads": 8,
+    "taps": 4
+   },
+   "calls_per_batch": 4096,
+   "median_us": 7.842,
+   "min_us": 7.822,
+   "max_us": 7.955
+  },
+  {
+   "op": "dynamic",
+   "params": {
+    "m": 512,
+    "channels": 640,
+    "heads": 5,
+    "taps": 4
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.406,
+   "min_us": 5.404,
+   "max_us": 5.414
+  }
+ ]
+}

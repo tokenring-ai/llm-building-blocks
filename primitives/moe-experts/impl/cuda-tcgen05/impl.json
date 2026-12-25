@@ -1,0 +1,13 @@
+{
+  "name": "cuda-tcgen05",
+  "summary": "`experts_quant` on NVIDIA Thor: the picks sorted by expert, FP4 products of 128 x 128 x 64 on the 5th generation of tensor cores, fed by the copy engine; float16 blocks, a pick at a time, for a few picks of small experts",
+  "backend": "cuda",
+  "requires": "NVIDIA Thor (compute capability 11.0); compiled for sm_110a, by CUDA 13.0 or later. Not built for other GPUs",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 7f35110d0 (MIT), files of crates/tr-model/src/cuda: nvfp4_tcgen05_ptx.cuh (nvfp4_moe_tcgen05_tma_kernel, build_moe_worklist_kernel, the instructions and descriptors), nvfp4_moe.cuh (counting, the rounding of the activations, the sum over the experts) and nvfp4_moe_m1.cuh (a pick at a time). Changed: gate and up are one launch; the list of tiles is made once a call, not once a product; three tiles of sums in tensor memory, not two; tiles of 8, 32 or 128 rows of activations are brought, as many as an expert has picks, not always 128; the tiles for up to 8 tokens too, unless the experts are small, where the original has them from 9 tokens on; one kernel for every h and ffn that is a multiple of 32, where the original wants multiples of 128, or has a second kernel that fetches with all threads (nvfp4_moe_tcgen05_cpasync_kernel: slower, and needed only for experts that do not lie one behind the other); picks outside the pool are dropped; activations are rounded in the order of operations of mul_quant. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "experts_quant": {"n": {"max": 512}, "k": {"max": 128}, "h": {"multiple_of": 32}, "ffn": {"multiple_of": 32}}
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "Pieces of the cache side by side: for a few tokens a group's heads read each key, value and column of the table once; for more, 16 tokens of a head by 32 positions on the M5's tensor operations, with the bias added to the logits where they lie",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After tr-infer at 7f35110d0 (MIT), crates/tr-model/src/metal/kernels.metal. ra_scan and ra_tile are kva_scan and kva_tile of kv-attention/impl/metal-tensor-ops of this repository, which came from tr-infer's attn_split_gqa and attn_flash; from tr-infer's attn_split and attn_merge come the bias as part of the reduction over a key's channels, and the sink that joins once, where the pieces are added up. New: the bias of a tile, a product with the table of which each step computes the 32 distances it does not have yet; caches that wrap around; heads of any width. ra_prepare is ar_clip, rmsnorm_rows, the sigmoid of attn_merge and kv_store in one pass. The original runs attn_split, a threadgroup for each head of each token, for batches too, which is as accurate but slower: 24 heads on 8 of 128 channels, float16, on an M5 Ultra, microseconds, original against this: 1 token with a window of 1024, 44 and 15; 1 token after 16384, 466 and 48; 256 tokens with 2048 positions, 12150 and 404; prepare for 1 and 512 tokens, 16 and 70 against 3.6 and 19. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {"dim": {"min": 1, "max": 256}, "rel": {"min": 1, "max": 32}},
+    "prepare": {"dim": {"min": 1, "max": 256}, "rel": {"min": 1, "max": 32}}
+  }
+}

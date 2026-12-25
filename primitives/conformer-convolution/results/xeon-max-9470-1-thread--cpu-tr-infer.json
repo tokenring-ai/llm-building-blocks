@@ -1,0 +1,132 @@
+{
+ "implementation": "cpu-tr-infer",
+ "source_sha256": "a260cf346b9c973952be47a929f1c4dbb1c219deb542ae18e4ea0dae2c05d6c5",
+ "date": "2026-12-24",
+ "hardware": {
+  "cpu": "Intel(R) Xeon(R) CPU Max 9470"
+ },
+ "largest_error": {
+  "gate": {
+   "y": 1.5199695518407329e-07
+  },
+  "convolve": {
+   "y": 4.839000857380392e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "gate",
+   "params": {
+    "n": 375,
+    "channels": 512,
+    "valid": 375
+   },
+   "calls_per_batch": 512,
+   "median_us": 63.779,
+   "min_us": 63.587,
+   "max_us": 64.246
+  },
+  {
+   "op": "gate",
+   "params": {
+    "n": 375,
+    "channels": 1024,
+    "valid": 200
+   },
+   "calls_per_batch": 256,
+   "median_us": 101.411,
+   "min_us": 101.151,
+   "max_us": 102.014
+  },
+  {
+   "op": "gate",
+   "params": {
+    "n": 1500,
+    "channels": 1024,
+    "valid": 1500
+   },
+   "calls_per_batch": 64,
+   "median_us": 600.22,
+   "min_us": 598.955,
+   "max_us": 658.185
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "n": 125,
+    "channels": 512,
+    "taps": 9,
+    "before": 4
+   },
+   "calls_per_batch": 1024,
+   "median_us": 37.22,
+   "min_us": 37.17,
+   "max_us": 37.416
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "n": 375,
+    "channels": 512,
+    "taps": 9,
+    "before": 4
+   },
+   "calls_per_batch": 256,
+   "median_us": 106.051,
+   "min_us": 105.788,
+   "max_us": 108.335
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "n": 375,
+    "channels": 1024,
+    "taps": 9,
+    "before": 4
+   },
+   "calls_per_batch": 128,
+   "median_us": 253.991,
+   "min_us": 253.371,
+   "max_us": 254.906
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "n": 1500,
+    "channels": 1024,
+    "taps": 9,
+    "before": 4
+   },
+   "calls_per_batch": 32,
+   "median_us": 761.013,
+   "min_us": 760.757,
+   "max_us": 763.259
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "n": 375,
+    "channels": 512,
+    "taps": 31,
+    "before": 15
+   },
+   "calls_per_batch": 128,
+   "median_us": 262.74,
+   "min_us": 262.27,
+   "max_us": 264.111
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "n": 375,
+    "channels": 512,
+    "taps": 9,
+    "before": 8
+   },
+   "calls_per_batch": 256,
+   "median_us": 88.841,
+   "min_us": 88.534,
+   "max_us": 94.341
+  }
+ ]
+}

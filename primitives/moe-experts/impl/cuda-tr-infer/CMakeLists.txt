@@ -1,5 +1,5 @@
 if(CMAKE_CUDA_COMPILER)
-  lbb_implementation(experts.cu experts_quant.cu binding.cpp)
+  lbb_implementation(experts.cu experts_quant.cu experts_strips.cu strips_few.cu strips_tiles.cu strips.cpp binding.cpp)
   target_link_libraries(${LBB_TARGET} PRIVATE CUDA::cudart_static)
   # The tensor cores' block-scaled FP4 product is only in the architecture's "a" variant.
   if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native")

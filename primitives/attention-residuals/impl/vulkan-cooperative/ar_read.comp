@@ -1,0 +1,192 @@
+#version 460
+// Block attention residuals (../../SPEC.md): a read with all that depends on whole rows. A workgroup takes a token. Its
+// invocations own a few columns each of all sources, queries and dests: they read them once and keep them over the sums that
+// everybody waits for. Loops end at specialization constants, so that the arrays stay in registers.
+//
+//   -DMERGE  also reads dest, and writes the message and the pair (dest, message) that `down` is multiplied with
+//   -DODD    h is no multiple of 4: rows are read number by number
+//
+// The pairs are rounded to bfloat16 and stored as float16, which holds them: their mean square is 1, so none is above
+// 2^7.5, and what float16 loses of the smallest is below 2^-25. With -DODD they are left as float32 for ar_round.comp.
+//
+// Dispatch (m, 1, 1).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x_id = 1) in;
+layout(constant_id = 0) const uint N = 5;              // sources, 1 to 16
+layout(constant_id = 1) const uint GROUP = 256;        // invocations
+layout(constant_id = 2) const uint LEAST_SUBGROUP = 32;
+layout(constant_id = 3) const uint V = 3;              // ceil(h / (4 GROUP)): vec4 of a row that an invocation owns
+layout(constant_id = 4) const uint R = 1;              // reads, 1 to 4
+layout(constant_id = 5) const bool KEEP = true;        // the sources stay in registers; else they are read twice
+layout(constant_id = 6) const bool BY_KEYS = true;     // normalize_values
+layout(constant_id = 7) const bool NORM = false;       // read_norm
+layout(push_constant) uniform Push {
+    uint m, h, slots, dests;
+    float scale, eps;
+    uint src[16];
+} p;
+#define EACH(i, n) [[unroll]] for (uint i = 0; i < n; ++i)
+#ifdef ODD
+#define ROW float
+// An index past the end is clamped and what came of it dropped: loads behind conditions wait for each other.
+#define READ(name, at, left)                                                                                         \
+    (vec4(name[at], name[at + min(1u, left - 1)], name[at + min(2u, left - 1)], name[at + min(3u, left - 1)]) *     \
+     vec4(1.0, float(left > 1), float(left > 2), float(left > 3)))
+#define WRITE(name, at, left, value)                                     \
+    {                                                                    \
+        const uint a_ = at;                                              \
+        const vec4 v_ = value;                                           \
+        EACH(i_, 4) if (i_ < left) name[a_ + i_] = v_[i_];               \
+    }
+#else
+#define ROW vec4
+#define READ(name, at, left) name[(at) / 4]
+#define WRITE(name, at, left, value) { name[(at) / 4] = value; }
+#endif
+layout(set = 0, binding = 0) readonly buffer Slots { ROW slots[]; };  // [m][slots][h]
+layout(set = 0, binding = 1) readonly buffer Q { ROW q[]; };          // [reads][h]
+layout(set = 0, binding = 2) buffer Out { ROW result[]; };            // [reads][m][h]: the result, or the message
+#ifdef MERGE
+layout(set = 0, binding = 3) readonly buffer Dest { ROW dest[]; };    // [dests][m][h]
+#ifdef ODD
+layout(set = 0, binding = 4) writeonly buffer Pair { float pair[]; };  // [reads][m][2 h]
+#else
+layout(set = 0, binding = 4) writeonly buffer Pair { uvec2 pair[]; };  // as ar_tile.comp takes them
+#endif
+const uint D = R;
+#else
+layout(set = 0, binding = 3) readonly buffer Norm { ROW norm[]; };    // [reads][h]
+const uint D = 0;
+#endif
+
+const uint OF_DEST = N + R * N, SUMS = OF_DEST + D;  // squares, dot products [read][source], squares of dest
+const uint KEPT = KEEP ? V : 1;
+shared float by_subgroup[GROUP / LEAST_SUBGROUP][SUMS];
+shared float total[SUMS];
+
+uint dest_row(uint r) { return ((p.dests == 1 ? 0 : r) * p.m + gl_WorkGroupID.x) * p.h; }
+
+vec4 to_bf16(vec4 v) {
+    const uvec4 b = floatBitsToUint(v);
+    return uintBitsToFloat((b + 0x7fffu + (b >> 16 & 1u)) & 0xffff0000u);
+}
+#ifdef MERGE
+void write_pair(uint r, uint c, uint left, vec4 v) {
+#ifdef ODD
+    WRITE(pair, (r * p.m + gl_WorkGroupID.x) * 2 * p.h + c, left, v)
+#else
+    v = to_bf16(v);
+    const uint t = gl_WorkGroupID.x, segments = (2 * p.h + 127) / 128, tokens = (p.m + 15) / 16;
+    const uint at = (((r * tokens + t / 16) * segments + c / 128) * 4 + c % 128 / 32) * 256 + t % 16 * 16 + c % 32 / 2;
+    pair[at / 2] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+#endif
+}
+#endif
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, h = p.h, t = gl_WorkGroupID.x;
+    uint x[N];
+    EACH(s, N) x[s] = (t * p.slots + p.src[s]) * h;
+    vec4 keep[KEPT * N];
+    vec4 to[V * R];  // of dest
+    float sum[SUMS];
+    EACH(i, SUMS) sum[i] = 0.0;
+    EACH(i, V) {
+        const uint d = (i * GROUP + id) * 4;
+        const bool mine = d < h;
+        const uint at = mine ? d : 0, left = h - at;
+        vec4 v[N], w[R];
+        EACH(s, N) v[s] = READ(slots, x[s] + at, left);
+        EACH(r, R) w[r] = READ(q, r * h + at, left);
+#ifdef MERGE
+        EACH(r, R) to[i * R + r] = READ(dest, dest_row(r) + at, left);
+        EACH(r, R) if (!mine) to[i * R + r] = vec4(0.0);
+        EACH(r, R) sum[OF_DEST + r] += dot(to[i * R + r], to[i * R + r]);
+#endif
+        EACH(s, N) {
+            if (!mine) v[s] = vec4(0.0);
+            sum[s] += dot(v[s], v[s]);
+            EACH(r, R) sum[N + r * N + s] += dot(v[s], w[r]);
+            if (KEEP) keep[i * N + s] = v[s];
+        }
+    }
+    EACH(i, SUMS) sum[i] = subgroupAdd(sum[i]);
+    if (subgroupElect()) EACH(i, SUMS) by_subgroup[gl_SubgroupID][i] = sum[i];
+    barrier();
+    EACH(k, (SUMS + GROUP - 1) / GROUP) {
+        const uint i = k * GROUP + id;
+        if (i < SUMS) {
+            float s = 0.0;
+            EACH(g, GROUP / LEAST_SUBGROUP) if (g < gl_NumSubgroups) s += by_subgroup[g][i];
+            total[i] = s;
+        }
+    }
+    barrier();
+
+    // What each source counts in each read.
+    float by[N], weight[R * N];
+    EACH(s, N) by[s] = 1.0 / sqrt(total[s] / float(h) + p.eps);
+    EACH(r, R) {
+        float peak = -1.0 / 0.0, all = 0.0;
+        EACH(s, N) {
+            weight[r * N + s] = total[N + r * N + s] * by[s] * p.scale;
+            peak = max(peak, weight[r * N + s]);
+        }
+        EACH(s, N) all += weight[r * N + s] = exp(weight[r * N + s] - peak);
+        EACH(s, N) weight[r * N + s] *= (BY_KEYS ? by[s] : 1.0) / all;
+    }
+
+    vec4 u[V * R];
+    float squares[R];
+    EACH(r, R) squares[r] = 0.0;
+    EACH(i, V) {
+        const uint d = (i * GROUP + id) * 4;
+        const bool mine = d < h;
+        const uint at = mine ? d : 0, left = h - at;
+        vec4 v[N];
+        EACH(s, N) v[s] = KEEP ? keep[i * N + s] : READ(slots, x[s] + at, left);
+        EACH(r, R) {
+            vec4 z = vec4(0.0);
+            EACH(s, N) z = fma(v[s], vec4(weight[r * N + s]), z);
+            if (!mine) z = vec4(0.0);
+            u[i * R + r] = z;
+            squares[r] += dot(z, z);
+#ifndef MERGE
+            if (!NORM)
+#endif
+            if (mine) WRITE(result, (r * p.m + t) * h + d, left, z)
+        }
+    }
+#ifndef MERGE
+    if (!NORM) return;
+#endif
+    EACH(r, R) squares[r] = subgroupAdd(squares[r]);
+    if (subgroupElect()) EACH(r, R) by_subgroup[gl_SubgroupID][r] = squares[r];
+#ifdef MERGE
+    float g[R];
+    EACH(r, R) g[r] = 1.0 / sqrt(total[OF_DEST + r] / float(h) + p.eps);
+#endif
+    barrier();
+    EACH(r, R) {
+        float s = 0.0;
+        EACH(i, GROUP / LEAST_SUBGROUP) if (i < gl_NumSubgroups) s += by_subgroup[i][r];
+        squares[r] = 1.0 / sqrt(s / float(h) + p.eps);
+    }
+    EACH(i, V) {
+        const uint d = (i * GROUP + id) * 4;
+        if (d < h) {
+            const uint left = h - d;
+            EACH(r, R) {
+                const vec4 z = u[i * R + r] * squares[r];
+#ifdef MERGE
+                write_pair(r, d, left, to[i * R + r] * g[r]);
+                write_pair(r, h + d, left, z);
+#else
+                WRITE(result, (r * p.m + t) * h + d, left, z * READ(norm, r * h + d, left))
+#endif
+            }
+        }
+    }
+}

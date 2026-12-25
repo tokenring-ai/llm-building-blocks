@@ -1,0 +1,16 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "64 channels by 4 rows at a time, with the norm and the SiLU in the same pass, on one thread",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/exec/pipeline/stage_steps.rs at 7f35110d0: run_conformer_conv, with the exponential, sigmoid and SiLU of crates/tr-kernels/src/elem.rs (exp512, sigmoid512, silu512) and the transposed taps of crates/tr-kernels/src/conv.rs (conv_silu_seq16_impl). Kept: the formulas and the order of the sums. New here: the loops, in C++; the original computes one number after the other. Any number of taps before the row itself, where the original has half of an odd number. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "gate": {},
+    "convolve": {}
+  }
+}

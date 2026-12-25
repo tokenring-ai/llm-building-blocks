@@ -1,0 +1,13 @@
+{
+  "name": "cpu-neon",
+  "summary": "One walk over the cache on one thread of an Arm CPU, 64 positions at a time as float32: tiles of 6 queries by 4 keys, and by 16 channels of the values",
+  "backend": "cpu",
+  "requires": "AArch64",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The tiles of several queries by one key and by 16 channels of the values are after tr-infer (attend_block_neon in crates/tr-kernels/src/attn.rs at 7f35110d0, MIT, the same copyright holder; not public, contributed by its copyright holder), from Rust to C++. tr-infer keeps all logits of the cache, takes the exponentials one at a time from the C library and adds the values up in one chain; here the cache is walked once, 64 positions at a time, with a running power of two in front of each output, as in this repository's cpu-avx512. New: 4 keys at a time, the exponentials in vectors, float16 read without its conversion instruction, and Q8_0.",
+  "ops": {
+    "attend": {}
+  }
+}

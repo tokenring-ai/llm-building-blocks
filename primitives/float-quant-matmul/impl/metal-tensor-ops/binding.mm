@@ -22,18 +22,25 @@ struct State {
     }
 
     State(const lbb_case& c, int index) : device(checked(index), LBB_METALLIB), quant(!std::strcmp(c.op, "mul_quant")) {
-        if (!quant && std::strcmp(c.op, "mul")) throw lbb::Unsupported(std::string("no operation ") + c.op);
+        const bool mxfp8 = !std::strcmp(c.op, "mul_mxfp8");
+        if (!quant && !mxfp8 && std::strcmp(c.op, "mul")) throw lbb::Unsupported(std::string("no operation ") + c.op);
         const auto param = [&](const char* name) { return uint32_t(lbb::param(c, name)); };
         args = {param("m"), param("n"), param("k"), 1, 1.0f, 1.0f};
         format = param("format");
-        if (format > 3) throw lbb::Unsupported("format is 0 to 3");
+        const bool mx = format == 4 || format == 5;
+        if (format > 5) throw lbb::Unsupported("format is 0 to 5");
+        if (mx ? quant : mxfp8) throw lbb::Unsupported("mul_quant is for format 0 to 3, mul_mxfp8 for 4 and 5");
         if (args.k < 1 || (format == 0 && args.k % 16)) throw lbb::Unsupported("k of NVFP4 is a multiple of 16");
-        const size_t n = args.n, k = args.k, values = size_t(args.m) * k, bytes = n * (format == 0 ? k / 2 : k);
+        if (mx && args.k % 32) throw lbb::Unsupported("k of the MX formats is a multiple of 32");
+        const bool rounded = quant || mxfp8;
+        const size_t n = args.n, k = args.k, values = size_t(args.m) * k, bytes = n * (format == 0 || format == 4 ? k / 2 : k);
         const size_t pieces = (k + 127) / 128;
         W = device.load(lbb::input<uint8_t>(c, "W", int64_t(bytes)), bytes);
         if (format == 0) {
             scale = device.load(lbb::input<uint8_t>(c, "scale", int64_t(n * (k / 16))), n * (k / 16));
             args.global_scale = *lbb::input(c, "global_scale", 1);
+        } else if (mx) {
+            scale = device.load(lbb::input<uint8_t>(c, "scale", int64_t(n * (k / 32))), n * (k / 32));
         } else {
             const size_t count = format == 1 ? 1 : format == 2 ? n : (n + 127) / 128 * pieces;
             scale = device.load(lbb::input(c, "scale", int64_t(count)), count * 4);
@@ -41,25 +48,30 @@ struct State {
         if (quant && format < 2) args.x_scale = *lbb::input(c, "x_scale", 1);
         x = device.load(lbb::input(c, "x", int64_t(values)), values * 4);
         y = device.alloc(size_t(args.m) * n * 4);
-        codes = device.alloc(quant ? values * 4 : 4);
-        scales = device.alloc(quant ? args.m * pieces * 4 : 4);
+        codes = device.alloc(rounded ? values * 4 : 4);
+        scales = device.alloc(rounded ? args.m * pieces * (mx ? 8 : 4) : 4);
         MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
         const int type = int(format);
         const bool sixteens = k % 16 == 0;
         [constants setConstantValue:&type type:MTLDataTypeInt atIndex:0];
         [constants setConstantValue:&sixteens type:MTLDataTypeBool atIndex:1];
-        few = args.m <= FQM_FEW;
+        [constants setConstantValue:&mxfp8 type:MTLDataTypeBool atIndex:2];
+        const int all = int(args.m);
+        [constants setConstantValue:&all type:MTLDataTypeInt atIndex:3];
+        few = args.m <= (mx ? FQM_FEW_MX(mxfp8) : FQM_FEW);
         if (quant && format == 2) peak = device.pipeline("fqm_peak");
+        const std::string suffix = mx ? "_mx" : "";
         if (quant) prepare = device.pipeline(few ? "fqm_round" : "fqm_codes", constants);
+        if (mxfp8) prepare = device.pipeline("fqm_codes_mx", constants);
         if (few) {
-            product = device.pipeline("fqm_rows", constants);
+            product = device.pipeline(mx ? "fqm_rows_mx" : "fqm_rows", constants);
         } else {
             tokens = args.m <= 16 ? 16 : 32;
-            product = device.pipeline(("fqm_tile_" + std::string(c.op) + "_" + std::to_string(tokens)).c_str(), constants);
+            product = device.pipeline(("fqm_tile" + suffix + "_" + c.op + "_" + std::to_string(tokens)).c_str(), constants);
             args.splits = fqm_splits(args.m, args.n, args.k, tokens);
             if (args.splits > 1) {
                 parts = device.alloc(size_t(args.splits) * args.m * n * 4);
-                add = device.pipeline("fqm_add");
+                add = device.pipeline(mxfp8 ? "fqm_add_mx" : "fqm_add");
             }
         }
     }
@@ -77,11 +89,11 @@ struct State {
             if (prepare) {
                 [enc setComputePipelineState:prepare];
                 [enc dispatchThreadgroups:MTLSizeMake((args.k + 127) / 128, args.m, 1) threadsPerThreadgroup:one];
-                if (few) [enc setBuffer:codes offset:0 atIndex:3];
+                if (few && quant) [enc setBuffer:codes offset:0 atIndex:3];
             }
             [enc setComputePipelineState:product];
             if (add) [enc setBuffer:parts offset:0 atIndex:4];
-            const uint32_t rows = few ? FQM_ROWS : 32, high = few ? args.m : (args.m + tokens - 1) / tokens;
+            const uint32_t rows = few ? FQM_ROWS : 32, high = few ? (format < 4 ? args.m : 1) : (args.m + tokens - 1) / tokens;
             [enc dispatchThreadgroups:MTLSizeMake((args.n + rows - 1) / rows, high, args.splits) threadsPerThreadgroup:one];
             if (add) {
                 [enc setComputePipelineState:add];

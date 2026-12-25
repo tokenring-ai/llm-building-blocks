@@ -1,0 +1,170 @@
+{
+ "implementation": "cuda-tr-infer",
+ "source_sha256": "1380320af88e7cd49e6149e59b6460fae10b83b9a81a3836706a4aed4838901e",
+ "date": "2026-12-24",
+ "hardware": {
+  "gpu": "NVIDIA Thor",
+  "driver": "580.00"
+ },
+ "largest_error": {
+  "static": {
+   "y": 1.6913004926988733e-07,
+   "history": 0.0
+  },
+  "dynamic": {
+   "y": 1.5264075376394097e-07,
+   "history": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "static",
+   "params": {
+    "m": 1,
+    "channels": 1024,
+    "taps": 4
+   },
+   "calls_per_batch": 16384,
+   "median_us": 2.055,
+   "min_us": 2.035,
+   "max_us": 2.082
+  },
+  {
+   "op": "static",
+   "params": {
+    "m": 1,
+    "channels": 2304,
+    "taps": 4
+   },
+   "calls_per_batch": 16384,
+   "median_us": 2.115,
+   "min_us": 2.099,
+   "max_us": 2.138
+  },
+  {
+   "op": "static",
+   "params": {
+    "m": 1,
+    "channels": 1920,
+    "taps": 4
+   },
+   "calls_per_batch": 16384,
+   "median_us": 2.118,
+   "min_us": 2.094,
+   "max_us": 2.148
+  },
+  {
+   "op": "static",
+   "params": {
+    "m": 16,
+    "channels": 2304,
+    "taps": 4
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.416,
+   "min_us": 4.356,
+   "max_us": 4.464
+  },
+  {
+   "op": "static",
+   "params": {
+    "m": 512,
+    "channels": 1024,
+    "taps": 4
+   },
+   "calls_per_batch": 1024,
+   "median_us": 24.507,
+   "min_us": 24.286,
+   "max_us": 24.678
+  },
+  {
+   "op": "static",
+   "params": {
+    "m": 512,
+    "channels": 2304,
+    "taps": 4
+   },
+   "calls_per_batch": 512,
+   "median_us": 51.832,
+   "min_us": 51.426,
+   "max_us": 52.08
+  },
+  {
+   "op": "static",
+   "params": {
+    "m": 512,
+    "channels": 1920,
+    "taps": 4
+   },
+   "calls_per_batch": 512,
+   "median_us": 44.044,
+   "min_us": 43.742,
+   "max_us": 44.289
+  },
+  {
+   "op": "dynamic",
+   "params": {
+    "m": 1,
+    "channels": 1024,
+    "heads": 8,
+    "taps": 4
+   },
+   "calls_per_batch": 8192,
+   "median_us": 2.192,
+   "min_us": 2.175,
+   "max_us": 2.494
+  },
+  {
+   "op": "dynamic",
+   "params": {
+    "m": 1,
+    "channels": 640,
+    "heads": 5,
+    "taps": 4
+   },
+   "calls_per_batch": 16384,
+   "median_us": 2.16,
+   "min_us": 2.138,
+   "max_us": 2.19
+  },
+  {
+   "op": "dynamic",
+   "params": {
+    "m": 16,
+    "channels": 1024,
+    "heads": 8,
+    "taps": 4
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.349,
+   "min_us": 4.284,
+   "max_us": 4.579
+  },
+  {
+   "op": "dynamic",
+   "params": {
+    "m": 512,
+    "channels": 1024,
+    "heads": 8,
+    "taps": 4
+   },
+   "calls_per_batch": 512,
+   "median_us": 47.617,
+   "min_us": 47.08,
+   "max_us": 47.929
+  },
+  {
+   "op": "dynamic",
+   "params": {
+    "m": 512,
+    "channels": 640,
+    "heads": 5,
+    "taps": 4
+   },
+   "calls_per_batch": 1024,
+   "median_us": 31.138,
+   "min_us": 30.843,
+   "max_us": 31.261
+  }
+ ]
+}

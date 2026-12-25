@@ -1,0 +1,54 @@
+#version 460
+// The gate for few tokens, in float32: an invocation has one channel, reads its two rows of weights once, multiplies them
+// with z of TOKENS tokens and mixes. Dispatch (ceil(h / 64), ceil(m / TOKENS), reads).
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const bool ODD = true;   // rank is odd
+layout(constant_id = 1) const bool TAIL = true;  // rank is no multiple of 8
+layout(constant_id = 2) const uint TOKENS = 1;   // 1 to 8
+layout(push_constant) uniform Push { uint n, k, m, h, dests, splits; } p;  // n = h, k = rank
+#include "weights.glsl"
+layout(set = 0, binding = 0) readonly buffer Forget { uint forget[]; };   // [reads][h][rank]
+layout(set = 0, binding = 1) readonly buffer Forget4 { uvec4 forget4[]; };
+layout(set = 0, binding = 2) readonly buffer Gain { uint gain[]; };       // [reads][h][rank]
+layout(set = 0, binding = 3) readonly buffer Gain4 { uvec4 gain4[]; };
+layout(set = 0, binding = 4) readonly buffer Parts { uint parts[]; };     // z, as ar_tile.comp takes it
+layout(set = 0, binding = 5) readonly buffer Scales { float scales[]; };
+layout(set = 0, binding = 6) readonly buffer Dest { float dest[]; };      // [dests][m][h]
+layout(set = 0, binding = 7) readonly buffer Msg { float msg[]; };        // [reads][m][h]
+layout(set = 0, binding = 8) writeonly buffer Merged { float merged[]; };  // [reads][m][h]
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x, read = gl_WorkGroupID.z, row = (read * p.h + c) * p.k;
+    const uint segments = (p.k + 127) / 128, t0 = gl_WorkGroupID.y * TOKENS, first = read * ((p.m + 15) / 16) + t0 / 16;
+    if (c >= p.h) return;
+    float f[TOKENS], g[TOKENS];
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) f[t] = g[t] = 0.0;
+    for (uint j = 0; j < p.k; j += 8) {
+        uvec4 a, b;
+        if (TAIL) {
+            [[unroll]] for (uint i = 0; i < 4; ++i) a[i] = PAIR_BITS(forget, row, j + 2 * i), b[i] = PAIR_BITS(gain, row, j + 2 * i);
+        } else {
+            a = forget4[(row + j) / 8], b = gain4[(row + j) / 8];
+        }
+        const uint segment = first * segments + j / 128, at = (segment * 4 + j % 128 / 32) * 256 + j % 32 / 2;
+        [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+            float sf = 0.0, sg = 0.0;
+            const uint token = min(t0 + t, p.m - 1) % 16;
+            [[unroll]] for (uint i = 0; i < 4; ++i) {
+                const vec2 z = unpackHalf2x16(parts[at + token * 16 + i]), x = two(a[i]), y = two(b[i]);
+                sf = fma(x.y, z.y, fma(x.x, z.x, sf));
+                sg = fma(y.y, z.y, fma(y.x, z.x, sg));
+            }
+            const float scale = scales[segment * 16 + token];
+            f[t] = fma(sf, scale, f[t]);
+            g[t] = fma(sg, scale, g[t]);
+        }
+    }
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t)
+        if (t0 + t < p.m) {
+            const uint at = (read * p.m + t0 + t) * p.h + c;
+            merged[at] = (1.0 - tanh(f[t])) * dest[((p.dests == 1 ? 0 : read) * p.m + t0 + t) * p.h + c] + tanh(g[t]) * msg[at];
+        }
+}

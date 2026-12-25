@@ -1,0 +1,69 @@
+{
+ "implementation": "metal-simdgroup",
+ "source_sha256": "bd8ba2ee78f7874be665a4efcfcfd1235bcd09032ac06a52174f874b3605aa5f",
+ "date": "2026-12-24",
+ "hardware": {
+  "gpu": "Apple M5 Ultra",
+  "driver": "macOS Version 27.0.1 (Build 26A434)"
+ },
+ "largest_error": {
+  "delta": {
+   "y": 1.0617483075802675e-06,
+   "state": 1.7772056546917393e-06
+  }
+ },
+ "timings": [
+  {
+   "op": "delta",
+   "params": {
+    "m": 1,
+    "nk": 24,
+    "nv": 24,
+    "nh": 3
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.719,
+   "min_us": 5.633,
+   "max_us": 5.747
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 16,
+    "nk": 24,
+    "nv": 24,
+    "nh": 3
+   },
+   "calls_per_batch": 2048,
+   "median_us": 17.305,
+   "min_us": 17.253,
+   "max_us": 17.364
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 64,
+    "nk": 24,
+    "nv": 24,
+    "nh": 3
+   },
+   "calls_per_batch": 512,
+   "median_us": 56.934,
+   "min_us": 56.834,
+   "max_us": 57.04
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 512,
+    "nk": 24,
+    "nv": 24,
+    "nh": 3
+   },
+   "calls_per_batch": 64,
+   "median_us": 369.13,
+   "min_us": 367.969,
+   "max_us": 369.846
+  }
+ ]
+}

@@ -1,0 +1,15 @@
+{
+  "name": "rocm-wmma",
+  "summary": "A read, with the normalisation or the gate's input behind it, in one group a token that goes over the slots once for all reads; the gate's products on the matrix instruction (WMMA)",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "From tr-infer at 7f35110d0 (MIT), crates/tr-model/src/hip: residual_read.hip, the steps that follow it in modes 3, 4, 8 and 9 of residual_rows.hip, and gemv_bf16w_f32x_reg of kernels.hip, which multiplies there with the two matrices. Kept: a group a token whose threads own columns. Changed in the read: one pass over the slots for all sources and all reads, with one reduction, where the original has two reductions of nine barriers for each source and a kernel for each read; the normalisation and the gate's input in the same kernel; four columns to a load; up to 16 sources instead of 8, and rows of any length. The arrangement is that of metal-tensor-ops of this repository. k_down and k_gate are written for this repository, after dense-matmul/impl/rocm-wmma, which came from tr-infer's dense_wmma.hip: products on the matrix instruction with a new sum every 32 columns; k_gate forms both products, their tanh and the mix in one pass. Original against this on a Radeon 8060S, microseconds: h = 2304, a read of 5 sources by 1, 16 and 256 tokens, 15, 15 and 48 against 3.5, 3.7 and 20; three of them 43, 45 and 142 against 4.4, 4.7 and 28; one merge with 2 sources 41, 58 and 507 against 14, 15 and 55; h = 3000, 48, 71 and 652 against 16, 19 and 74. Errors of the same size. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "read": {"n_src": {"min": 1, "max": 16}, "reads": {"min": 1, "max": 4}, "h": {"max": 32768}},
+    "read_norm": {"n_src": {"min": 1, "max": 16}, "reads": {"min": 1, "max": 4}, "h": {"max": 32768}},
+    "merge_bf16": {"n_src": {"min": 1, "max": 16}, "reads": {"min": 1, "max": 4}, "h": {"max": 32768}}
+  }
+}

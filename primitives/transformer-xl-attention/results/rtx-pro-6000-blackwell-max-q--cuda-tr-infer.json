@@ -1,0 +1,109 @@
+{
+ "implementation": "cuda-tr-infer",
+ "source_sha256": "98da15a242989afc82d143de70ebfd82d4210bb54dd9ab3cd84ea55574edab25",
+ "date": "2026-12-24",
+ "hardware": {
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "driver": "620.70.06"
+ },
+ "largest_error": {
+  "attend": {
+   "short": 1.9645313191798383e-07,
+   "y": 4.086514507885714e-07,
+   "long": 3.787342404396709e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "attend",
+   "params": {
+    "n": 125,
+    "valid": 125,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 2048,
+   "median_us": 15.52,
+   "min_us": 15.518,
+   "max_us": 15.525
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 375,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 512,
+   "median_us": 46.618,
+   "min_us": 46.493,
+   "max_us": 46.687
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 200,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 1024,
+   "median_us": 19.626,
+   "min_us": 19.619,
+   "max_us": 19.646
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1500,
+    "valid": 1500,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 64,
+   "median_us": 357.128,
+   "min_us": 325.563,
+   "max_us": 361.123
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 125,
+    "valid": 125,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 1024,
+   "median_us": 28.618,
+   "min_us": 28.61,
+   "max_us": 28.639
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 375,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 256,
+   "median_us": 86.328,
+   "min_us": 86.231,
+   "max_us": 86.4
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1500,
+    "valid": 1500,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 64,
+   "median_us": 684.739,
+   "min_us": 623.92,
+   "max_us": 687.245
+  }
+ ]
+}

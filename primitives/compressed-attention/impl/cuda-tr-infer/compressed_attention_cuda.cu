@@ -906,15 +906,16 @@ struct Plan {  // of `attend`
     bool wide;
     int parts, chunk;  // rows of a part, for attend_wide
 };
-// One row after the other is slow however few they are, so the rows are cut as far as there are processors for the parts.
+// One row after the other is slow however few they are, so the rows are cut as far as there are processors for the parts, and at
+// least every 1024: a longer sum in float32 is too inaccurate.
 Plan attend_plan(int m, int heads, int dim, int window, int k) {
     const int rows = window + k, tiles = std::max(1, up(rows, 16)), processors = current_device().processors;
     if (dim == MAX_DIM && heads % 32 == 0) {
-        const int parts = std::min({MAX_PARTS, tiles, std::max(1, processors / (m * (heads / 32)))});
+        const int parts = std::min({MAX_PARTS, tiles, std::max({1, up(rows, 1024), processors / (m * (heads / 32))})});
         const int chunk = up(tiles, parts);
         return {true, up(tiles, chunk), chunk * 16};
     }
-    return {false, std::min({MAX_PARTS, tiles, std::max(1, 3 * processors / (m * up(heads, 8)))}), 0};  // smaller blocks: three fit
+    return {false, std::min({MAX_PARTS, tiles, std::max({1, up(rows, 1024), 3 * processors / (m * up(heads, 8))})}), 0};  // smaller blocks: three fit
 }
 
 }  // namespace

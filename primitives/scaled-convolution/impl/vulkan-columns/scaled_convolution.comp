@@ -1,0 +1,91 @@
+#version 460
+// The scaled causal convolution with residual (../../SPEC.md), Vulkan 1.0 core.
+//
+// An invocation has 4 channels of up to TOKENS tokens. It asks for all their inputs at once and then computes, instead of going
+// from token to token. Only the first tokens need the history, so the invocation that has read it also writes the new one.
+//
+// Dispatch (ceil(channels / 256), ceil(m / TOKENS), 1). Compile with -DODD if channels, or those of a head, are no multiple of 4.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint TAPS = 4;     // 2 to 8
+layout(constant_id = 1) const bool OWN = false;  // dynamic
+layout(constant_id = 2) const uint TOKENS = 8;   // at least TAPS - 1
+layout(push_constant) uniform Push {
+    uint m, channels, heads;
+    float scale;
+} p;
+#ifdef ODD
+#define ROW float
+#else
+#define ROW vec4
+#endif
+layout(set = 0, binding = 0) readonly buffer X { ROW x[]; };            // [m][channels]
+layout(set = 0, binding = 1) buffer History { ROW history[]; };         // [TAPS - 1][channels], the oldest first
+layout(set = 0, binding = 2) readonly buffer Lags { ROW lags[]; };      // the weights of dynamic: [TAPS][channels], by lag
+layout(set = 0, binding = 3) readonly buffer Weight { float weight[]; };  // those of static: [channels][TAPS], the oldest first
+layout(set = 0, binding = 4) readonly buffer Own { float own[]; };      // [m][heads][TAPS], by lag
+layout(set = 0, binding = 5) writeonly buffer Y { ROW y[]; };           // [m][channels]
+
+const uint BEFORE = TAPS - 1;
+// Arrays stay in registers only where a loop ends at a constant and is unrolled.
+#define EACH(i, n) [[unroll]] for (uint i = 0; i < n; ++i)
+
+// Channels c to c + 3 of a row; those past its end are 0 and are not written.
+#ifdef ODD
+#define READ(name, row) \
+    (vec4(name[(row) * n + c], name[(row) * n + near.y], name[(row) * n + near.z], name[(row) * n + near.w]) * there)
+#define WRITE(name, row, value)                                         \
+    {                                                                   \
+        const vec4 v_ = value;                                          \
+        const uint r_ = (row) * n + c;                                  \
+        EACH(k_, 4) if (c + k_ < n) name[r_ + k_] = v_[k_];             \
+    }
+#else
+#define READ(name, row) name[((row) * n + c) / 4]
+#define WRITE(name, row, value) name[((row) * n + c) / 4] = value
+#endif
+
+void main() {
+    const uint n = p.channels, c = gl_GlobalInvocationID.x * 4, t0 = gl_WorkGroupID.y * TOKENS, tokens = min(TOKENS, p.m - t0);
+    if (c >= n) return;
+    const uvec4 near = min(c + uvec4(0, 1, 2, 3), uvec4(n - 1));
+    const vec4 there = vec4(lessThan(c + uvec4(0, 1, 2, 3), uvec4(n)));
+    vec4 old[TAPS], now[TOKENS], w[TAPS];  // the inputs before the first token, those of the tokens, the weights by lag
+    if (t0 == 0) EACH(i, BEFORE) old[i] = READ(history, i);
+    else EACH(i, BEFORE) old[i] = READ(x, t0 + i - BEFORE);
+    EACH(t, TOKENS) now[t] = t < tokens ? READ(x, t0 + t) : vec4(0.0);
+    EACH(lag, TAPS) {
+        if (OWN) w[lag] = READ(lags, lag);
+        else EACH(k, 4) w[lag][k] = weight[near[k] * TAPS + BEFORE - lag];
+    }
+    const uvec4 head = OWN ? near / (n / p.heads) : uvec4(0);
+    EACH(t, TOKENS) {
+        if (t < tokens) {
+            vec4 sum = now[t];
+            EACH(lag, TAPS) {
+                vec4 by = w[lag];
+                if (OWN) {
+                    const uint row = (t0 + t) * p.heads;
+#ifdef ODD
+                    EACH(k, 4) by[k] += own[(row + head[k]) * TAPS + lag];
+#else
+                    by += own[(row + head.x) * TAPS + lag];
+#endif
+                }
+                // Both indices stay inside for the compiler, too.
+                sum = fma(by, t >= lag ? now[max(t, lag) - lag] : old[min(BEFORE + t - min(lag, BEFORE + t), BEFORE)], sum);
+            }
+            WRITE(y, t0 + t, p.scale * sum);
+        }
+    }
+    if (t0 == 0) {
+        vec4 last[TAPS];
+        EACH(i, BEFORE) {
+            const uint row = p.m + i;  // of the history and x, one after the other
+            if (row < BEFORE) last[i] = READ(history, row);
+            else last[i] = READ(x, row - BEFORE);
+        }
+        // All are read before the first is written: with few tokens the new rows are old ones moved up.
+        EACH(i, BEFORE) WRITE(history, i, last[i]);
+    }
+}

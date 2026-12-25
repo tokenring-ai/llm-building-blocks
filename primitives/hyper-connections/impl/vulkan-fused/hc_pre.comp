@@ -1,0 +1,76 @@
+#version 460
+// `pre`, a workgroup to a token: two sums that everybody waits for. Dispatch (m, 1, 1).
+#extension GL_GOOGLE_include_directive : require
+#include "hc.glsl"
+layout(local_size_x_id = 1) in;
+layout(constant_id = 1) const uint GROUP = 256;
+layout(constant_id = 2) const uint LEAST_SUBGROUP = 32;
+layout(constant_id = 3) const uint V = 3;        // ceil(h / (4 GROUP)): vec4 of a stream that an invocation owns
+layout(constant_id = 4) const bool KEEP = true;  // the streams stay in registers; else they are read twice
+layout(push_constant) uniform Push {
+    uint h;
+    float mix_eps, rms_eps, gate_eps, magnitude;
+} p;
+layout(set = 0, binding = 0) readonly buffer Streams { ROW streams[]; };  // [m][hc][h]
+layout(set = 0, binding = 1) readonly buffer W_ { ROW W[]; };             // [2 hc][k]
+layout(set = 0, binding = 2) readonly buffer Norm { ROW norm[]; };        // [h]
+layout(set = 0, binding = 3) readonly buffer Scale { float scale[]; };    // [2]
+layout(set = 0, binding = 4) readonly buffer Base { float base[]; };      // [2 hc]
+layout(set = 0, binding = 5) writeonly buffer X { ROW x[]; };             // [m][h]
+layout(set = 0, binding = 6) writeonly buffer Post { float post[]; };     // [m][hc]
+
+const uint ROWS = 2 * HC, N = ROWS + 1;  // the products with the rows of W, then the sum of squares
+const uint KEPT = KEEP ? V * HC : 1;
+shared float by_subgroup[GROUP / LEAST_SUBGROUP][N];
+shared float total[N];
+#include "norm.glsl"
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, h = p.h, k = HC * h, t = gl_WorkGroupID.x;
+    vec4 keep[KEPT];
+    float sum[N];
+    EACH(i, N) sum[i] = 0.0;
+    EACH(i, V) {
+        const uint d = (i * GROUP + id) * 4;
+        const bool mine = d < h;
+        const uint at = mine ? d : 0, left = h - at;
+        EACH(j, HC) {
+            vec4 v = READ(streams, t * k + j * h + at, left), w[ROWS];
+            EACH(r, ROWS) w[r] = READ(W, r * k + j * h + at, left);
+            if (!mine) v = vec4(0.0);
+            EACH(r, ROWS) sum[r] += dot(w[r], v);
+            sum[ROWS] += dot(v, v);
+            if (KEEP) keep[i * HC + j] = v;
+        }
+    }
+    EACH(i, N) sum[i] = subgroupAdd(sum[i]);
+    if (subgroupElect()) EACH(i, N) by_subgroup[gl_SubgroupID][i] = sum[i];
+    barrier();
+    if (id < N) {
+        float s = 0.0;
+        EACH(i, GROUP / LEAST_SUBGROUP) if (i < gl_NumSubgroups) s += by_subgroup[i][id];
+        total[id] = s;
+    }
+    barrier();
+    const float by = inversesqrt(total[ROWS] / float(k) + p.mix_eps);
+    float gate[HC];
+    EACH(i, HC) gate[i] = sigmoid(total[i] * by * scale[0] + base[i], 1.0) + p.gate_eps;
+    if (id < HC) post[t * HC + id] = sigmoid(total[HC + id] * by * scale[1] + base[HC + id], p.magnitude) + p.gate_eps;
+    vec4 z[V];
+    float squares = 0.0;
+    EACH(i, V) {
+        const uint d = (i * GROUP + id) * 4;
+        const bool mine = d < h;
+        const uint at = mine ? d : 0;
+        vec4 v = vec4(0.0);
+        EACH(j, HC) v = fma(KEEP ? keep[i * HC + j] : READ(streams, t * k + j * h + at, h - at), vec4(gate[j]), v);
+        if (!mine) v = vec4(0.0);
+        z[i] = v;
+        squares += dot(v, v);
+    }
+    squares = inversesqrt(group_sum(squares) / float(h) + p.rms_eps);
+    EACH(i, V) {
+        const uint d = (i * GROUP + id) * 4;
+        if (d < h) WRITE(x, t * h + d, h - d, z[i] * squares * READ(norm, d, h - d));
+    }
+}

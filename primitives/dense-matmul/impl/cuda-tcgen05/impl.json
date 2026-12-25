@@ -1,0 +1,15 @@
+{
+  "name": "cuda-tcgen05",
+  "summary": "Bfloat16 weights on NVIDIA Thor: products of 128 x 128 x 16 on the 5th generation of tensor cores, fed by the copy engine, with each activation as one, two or three bfloat16; float32 for one token",
+  "backend": "cuda",
+  "requires": "NVIDIA Thor (compute capability 11.0); compiled for sm_110a, by CUDA 13.0 or later. Not built for other GPUs",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 7f35110d0 (MIT), crates/tr-model/src/cuda/nvfp4_tcgen05_ptx.cuh: bf16_dense_tcgen05_kernel, bf16_tcgen05_splitk_reduce_kernel, launch_bf16_tcgen05_gemm and the instructions and descriptors. Changed: the tensor cores start a new sum every 64 to 384 columns, where the original keeps one for all and drifts to several millionths; up to 32 tokens the tiles are as high as an equal share of the rows, where the original has 128 or 256, and the copy engine brings only as many rows of activations as there are, where it brings 128 (a row outside the matrix takes as long as one inside); so they also serve 2 to 15 tokens, for which the original goes to kernels of the tensor cores before; mul and mul_bf16x2, with three and two products for an activation; any n and k. New: the kernel for one token and small matrices in float32, and the packing of rows that are no multiple of 16 bytes. Left out: bfloat16 results. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [30]}},
+    "mul_bf16": {"type": {"values": [30]}},
+    "mul_bf16x2": {"type": {"values": [30]}}
+  }
+}

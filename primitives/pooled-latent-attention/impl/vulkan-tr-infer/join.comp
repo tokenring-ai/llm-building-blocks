@@ -1,0 +1,43 @@
+#version 460
+// Adds up the pieces of attend.comp or attend_fp8.comp and a head's sink. An invocation takes a channel of a head of a token.
+// What an addition loses is carried to the next: many pieces of about the same size may all round the same way.
+// Dispatch (heads * ceil(LATENT / 256), m).
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint LATENT = 512;
+layout(constant_id = 1) const bool POWERS = true;  // `tops` holds exponents of two (attend.comp), else logits
+layout(push_constant) uniform Push { uint m, heads, pieces; } p;
+layout(set = 0, binding = 0) readonly buffer Part { float part[]; };       // [pieces][m][heads][LATENT]
+layout(set = 0, binding = 1) readonly buffer Heads { vec2 tops[]; };       // [pieces][m][heads]: the largest logit, sum of the weights
+layout(set = 0, binding = 2) readonly buffer Sinks { float sinks[]; };     // [heads]
+layout(set = 0, binding = 3) writeonly buffer Result { float result[]; };  // [m][heads][LATENT]
+
+const float NOTHING = -1e30, HIDDEN = -3e30;  // of a piece without rows, of a head without a sink
+
+// exp(x) or 2^x for x <= 0
+float weight(float x) { return POWERS ? exp2(max(x, -200.0)) : exp(max(x, -150.0)); }
+
+void add(inout precise vec2 sum, float x) {
+    precise const float y = x - sum.y, t = sum.x + y;
+    sum.y = (t - sum.x) - y;
+    sum.x = t;
+}
+
+void main() {
+    const uint wide = (LATENT + 255) / 256, head = gl_WorkGroupID.x / wide, row = gl_WorkGroupID.y * p.heads + head;
+    const uint channel = gl_WorkGroupID.x % wide * 256 + gl_LocalInvocationIndex;
+    if (channel >= LATENT) return;
+    const float sink = max(POWERS ? sinks[head] * 1.44269504 : sinks[head], HIDDEN);
+    float most = POWERS ? ceil(sink) : sink;
+    for (uint i = 0; i < p.pieces; ++i) most = max(most, tops[i * p.m * p.heads + row].x);
+    precise vec2 sum = vec2(0.0), total = vec2(weight(sink - most), 0.0);
+    if (sink == HIDDEN) total.x = 0.0;
+    for (uint i = 0; i < p.pieces; ++i) {
+        const vec2 top = tops[i * p.m * p.heads + row];
+        if (top.y == 0.0) continue;
+        const float w = weight(top.x - most);
+        add(total, top.y * w);
+        add(sum, part[(i * p.m * p.heads + row) * LATENT + channel] * w);
+    }
+    result[row * LATENT + channel] = total.x > 0.0 ? sum.x / total.x : 0.0;
+}

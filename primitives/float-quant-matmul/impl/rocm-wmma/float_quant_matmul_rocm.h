@@ -1,4 +1,4 @@
-// An NVFP4 or FP8 matrix times float32 activations on ROCm. Formulas and byte layouts: ../../SPEC.md.
+// An NVFP4, FP8, MXFP4 or MXFP8 matrix times float32 activations on ROCm. Formulas and byte layouts: ../../SPEC.md.
 // All pointers are device memory. Each call queues kernels on `stream` and returns: 0, or nonzero with
 // the reason in float_quant_matmul_rocm_error(). Nothing is allocated.
 //
@@ -10,12 +10,12 @@
 #include <cstddef>
 #include <cstdint>
 
-enum { FQM_NVFP4, FQM_FP8_TENSOR, FQM_FP8_ROW, FQM_FP8_BLOCK };
+enum { FQM_NVFP4, FQM_FP8_TENSOR, FQM_FP8_ROW, FQM_FP8_BLOCK, FQM_MXFP4, FQM_MXFP8 };
 
 typedef struct {
-    int format, n, k;       // rows (outputs) and columns (inputs); NVFP4: k a multiple of 16
-    const uint8_t* W;       // [n][k / 2] or [n][k]
-    const uint8_t* scale8;  // NVFP4: [n][k / 16]
+    int format, n, k;       // rows (outputs) and columns (inputs); k a multiple of 16 for NVFP4, of 32 for the MX formats
+    const uint8_t* W;       // [n][k / 2] for NVFP4 and MXFP4, else [n][k]
+    const uint8_t* scale8;  // NVFP4: [n][k / 16]; MXFP4, MXFP8: [n][k / 32]
     float global_scale;     // NVFP4: divides (a host value)
     const float* scale;     // FP8: [1], [n] or [ceil(n / 128)][ceil(k / 128)]
 } fqm_matrix;
@@ -23,7 +23,7 @@ typedef struct {
 extern "C" {
 const char* float_quant_matmul_rocm_error();  // of the last failed call on this thread
 
-// Bytes of `scratch` for m rows of activations. `quant`: for mul_quant.
+// Bytes of `scratch` for m rows of activations. `quant`: for mul_quant and mul_mxfp8.
 size_t float_quant_matmul_rocm_scratch_bytes(const fqm_matrix* w, int m, bool quant);
 
 // y[t][r] = sum over j of w[r][j] x[t][j], for m rows of x [m][k]. `ldy`: floats from one token's
@@ -43,4 +43,8 @@ int float_quant_matmul_rocm_mul(const fqm_matrix* w, const float* x, int m, floa
 // float16, so two or more tokens take half the products of `mul`.
 int float_quant_matmul_rocm_mul_quant(const fqm_matrix* w, float x_scale, const float* x, int m, float* y, size_t ldy,
                                       void* scratch, hipStream_t stream);
+
+// For MXFP4 and MXFP8: the same with x first rounded to MXFP8.
+int float_quant_matmul_rocm_mul_mxfp8(const fqm_matrix* w, const float* x, int m, float* y, size_t ldy, void* scratch,
+                                      hipStream_t stream);
 }

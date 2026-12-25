@@ -1,5 +1,6 @@
 #version 460
-// Tokens, each by itself, times a matrix of NVFP4 (-DNVFP4) or FP8 weights (../../SPEC.md) in float32.
+// Tokens, each by itself, times a matrix of NVFP4 (-DNVFP4) or FP8 weights, or MXFP4 or MXFP8 ones (-DMX) (../../SPEC.md) in
+// float32.
 //
 // A workgroup takes 64 rows, a subgroup 8 of them, so that it reads whole cache lines; an invocation has every 32nd group of
 // 32 columns. The activations pass through shared memory, COLUMNS at a time, because all rows use them.
@@ -7,6 +8,9 @@
 // Needs subgroups of exactly 32. Dispatch (ceil(n / 64), m).
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef MX
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
@@ -17,13 +21,43 @@ layout(push_constant) uniform Push { uint n, k; float last; } p;  // last: what 
 #include "weights.glsl"
 layout(set = 0, binding = 2) readonly buffer X { float x[]; };   // [m][k]
 layout(set = 0, binding = 3) writeonly buffer Y { uint y[]; };  // [m][n]
+#ifdef MX
+layout(constant_id = 2) const bool SCALED = false;                       // x is to be multiplied with
+layout(set = 0, binding = 4) readonly buffer Scales { float scales[]; };  // [m][k / 32]
+layout(set = 0, binding = 5) readonly buffer Peak { float peak[]; };      // [m], from peaks.comp
+#include "lift.glsl"
+layout(set = 0, binding = 2) readonly buffer Bits { uint x_bits[]; };  // the same memory: float arithmetic may flush subnormal numbers
+#endif
 
 const uint ROWS = 8, COLUMNS = 8192;  // rows of a subgroup
 shared vec4 xs[COLUMNS / 4];
+#ifdef MX
+// A scale of 2^127 makes products count that are subnormal without it. So 32 columns of small activations are taken 2^RAISE times as large.
+const int RAISE = 80;
+shared bool raised[COLUMNS / 32];
+
+vec4 raise(vec4 v, uint at, uint columns, uint i) {  // columns 4 i to 4 i + 3; eight lanes have the 32
+    vec4 a = abs(v);
+    float top = max(max(a.x, a.y), max(a.z, a.w));
+    [[unroll]] for (uint o = 1; o < 8; o *= 2) top = max(top, subgroupShuffleXor(top, o));
+    const bool small = !SCALED && top < 1.0;
+    if (i % 8 == 0) raised[i / 8] = small;
+    if (!small) return v;
+    [[unroll]] for (uint e = 0; e < 4; ++e) {
+        const uint all = 4 * i + e < columns ? x_bits[at + 4 * i + e] : 0, bits = all & 0x7fffffff;
+        const float s = bits < 0x800000 ? float(bits) * uintBitsToFloat(uint(RAISE - 149 + 127) << 23) : uintBitsToFloat(bits + (RAISE << 23));
+        v[e] = uintBitsToFloat(floatBitsToUint(s) | (all & 0x80000000u));
+    }
+    return v;
+}
+#endif
 
 void main() {
     const uint lane = gl_SubgroupInvocationID, id = gl_SubgroupID * 32 + lane, t = gl_WorkGroupID.y;
     const uint r0 = (gl_WorkGroupID.x * 8 + gl_SubgroupID) * ROWS;
+#ifdef MX
+    const float lift = SCALED ? lift_of(peak[t]) : 1.0;
+#endif
     float sum[ROWS];
     uint bad[ROWS];
     [[unroll]] for (uint r = 0; r < ROWS; ++r) sum[r] = 0.0, bad[r] = 0;
@@ -34,6 +68,9 @@ void main() {
             vec4 v = vec4(0.0);
             [[unroll]] for (uint e = 0; e < 4; ++e)
                 if (4 * i + e < columns) v[e] = x[t * p.k + c0 + 4 * i + e];
+#ifdef MX
+            v = raise(v, t * p.k + c0, columns, i);
+#endif
             xs[i] = v;
         }
         barrier();
@@ -50,7 +87,14 @@ void main() {
             [[unroll]] for (uint r = 0; r < ROWS; ++r) {
                 const uint row = min(r0 + r, p.n - 1);
                 float s = 0.0;
-#ifdef NVFP4
+#if defined(MX) && defined(NVFP4)
+                [[unroll]] for (uint i = 0; i < 4; ++i)
+                    [[unroll]] for (uint e = 0; e < 4; ++e) {
+                        const f16vec2 w = pair(raw[r].q[i], e);
+                        s = fma(float(w.x), v[2 * i][e], s);
+                        s = fma(float(w.y), v[2 * i + 1][e], s);
+                    }
+#elif defined(NVFP4)
                 [[unroll]] for (uint h = 0; h < 2; ++h) {
                     float part = 0.0;
                     [[unroll]] for (uint i = 0; i < 2; ++i)
@@ -76,7 +120,17 @@ void main() {
                     nan |= nans(WHOLE ? q : in_row(q, 4 * i + c));
                 }
                 if (there) bad[r] |= nan & NANS;
+#ifndef MX
                 if (FORMAT == BLOCK) s *= uintBitsToFloat(scale_words[row / 128 * ((p.k + 127) / 128) + c / 128]);
+#endif
+#endif
+#ifdef MX
+                if (there && raw[r].scale == 255) bad[r] = 1;
+                // All the powers of two in two equal steps, so that nothing on the way is larger or smaller than both ends.
+                int e = int(raw[r].scale) - 127 + (FORMAT == 4 ? 14 : 8) - (raised[at / 32] ? RAISE : 0);
+                if (SCALED) e += int(floatBitsToUint(scales[t * (p.k / 32) + c / 32] * lift) >> 23) - 127;
+                s *= uintBitsToFloat(uint(e / 2 + 127) << 23);
+                s *= uintBitsToFloat(uint(e - e / 2 + 127) << 23);
 #endif
                 sum[r] += there ? s : 0.0;
             }
@@ -87,7 +141,11 @@ void main() {
         const bool nan = subgroupOr(bad[r]) != 0;
         if (lane == 0 && r0 + r < p.n) {
             const float to = FORMAT == TENSOR ? uintBitsToFloat(scale_words[0]) : FORMAT == ROW ? uintBitsToFloat(scale_words[r0 + r]) : p.last;
+#ifdef MX
+            y[t * p.n + r0 + r] = nan ? 0x7fc00000u : lowered(s, lift);
+#else
             y[t * p.n + r0 + r] = nan ? 0x7fc00000u : floatBitsToUint(s * (FORMAT == 0 ? 1.0 : 256.0) * to);
+#endif
         }
     }
 }

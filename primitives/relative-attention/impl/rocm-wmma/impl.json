@@ -1,0 +1,14 @@
+{
+  "name": "rocm-wmma",
+  "summary": "One walk over the cache in pieces that are merged, 16 queries by 16 or 32 positions at a time on float16 matrix instructions (WMMA) with float32 sums; the bias is a third such product, added to the logits where they lie",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "attend is the walk and the merge of kv-attention/impl/rocm-wmma of this repository, which is based on attn_flash_wmma and attn_decode_split of tr-infer's kernels.hip (MIT; how the matrix instruction's operands lie in the lanes is as in tr-infer's qsa3.hip, which was ported from work on llama.cpp, MIT, notice in LICENSE). New there: the bias, a product of the table's columns and the relative inputs of which each step computes the distances it does not have yet; the sink, which joins once where the pieces are added up, and the gate; caches that wrap around; steps of 16 positions where 32 take more registers than there are. prepare does in one pass what modes 2 and 3 of residual_rows of tr-infer at 7f35110d0 (MIT), crates/tr-model/src/hip/residual_rows.hip, do in four, and adds the sigmoid and the types of the cache. tr-infer's own kernel for this attention, relative_head.hip, has a group for each head of each token, which walks over 256 positions at a time in float32, and takes float32 caches only. That original against this on a Radeon 8060S, 24 heads on 8 of 128 channels, float32, microseconds: 1 token with 1024 and 16384 positions, 151 and 3780 against 35 and 810; 16 tokens with 1024, 2680 against 57; 15 heads on 5, 16 tokens with 4096, 2960 against 104; its errors are up to ten times larger with long texts and up to four times smaller with short ones; prepare for 1 and 16 tokens, 11 and 17 against 3.1 and 3.8. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {"dim": {"min": 8, "max": 256, "multiple_of": 8}, "rel": {"min": 1, "max": 32}},
+    "prepare": {"dim": {"min": 1, "max": 256}, "rel": {"min": 1, "max": 32}}
+  }
+}

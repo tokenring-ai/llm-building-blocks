@@ -1,0 +1,16 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "One thread, AVX-512: a write and the reads after it in one pass over a token's streams",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 7f35110d0, from Rust to C++: wide_res_read_batch and wide_res_write_batch of crates/tr-model/src/exec/pipeline/layer.rs and the head's read in head.rs, with axpy, the sum of squares and the RMS norm of crates/tr-kernels/src/elem.rs. The arithmetic is the original's, but for fused multiply-adds in the write. Changed: write, reads and the sums of squares take one pass over the streams, where the original goes over them once for each stream of each step; a second read and a second addend in the same pass; ends of rows are masked vectors instead of scalar loops; squares are added up in pieces of 1024 columns. Left out: the sum over the parts that other threads computed, and the division of the work among threads. The arithmetic was checked against the published vLLM code of the models (Apache-2.0); no code was taken from it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "read": {"hc": {"min": 1, "max": 8}},
+    "write": {"hc": {"min": 1, "max": 8}},
+    "write_read": {"hc": {"min": 1, "max": 8}},
+    "read_rows": {"hc": {"min": 1, "max": 8}}
+  }
+}

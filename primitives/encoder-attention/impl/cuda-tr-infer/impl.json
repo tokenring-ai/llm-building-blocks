@@ -1,0 +1,16 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "128 or 64 queries of a head to a block, both products on the tensor cores with every number in three bfloat16 parts, which keeps float32's precision",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later (bfloat16 tensor cores)",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda/encoder_f32.cu at 7f35110d0: rope_rows (here turn), split_kv (split), bidir_attention (attend) and tr_f32_ranged_attention, which launches the last two, with split3_bf16 of f32_ops.cuh. The arithmetic is unchanged: the outputs are the same bit for bit. Changed: contiguous rows and one array of positions; blocks of 64 queries as well as 128, whichever leaves fewer processors idle; a block whose rows see nothing writes its zeros, where the original wrote nothing. Left out: rotating queries and keys in one launch, and gathering rows by window before and scattering them after. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "rotate": {},
+    "attend": {"dim": {"multiple_of": 2, "max": 128}}
+  }
+}

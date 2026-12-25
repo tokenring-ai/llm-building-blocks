@@ -1,0 +1,15 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "For up to 48 rows of a head all logits, their softmax and the values, from copies of the head's keys, values and positions, on one thread",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/exec/pipeline/stage_steps.rs at 7f35110d0: the RelativePositionTxL branch of run_encoder_block. Kept: the formulas and the passes, that is all logits of a query as the sum of the content and the position product, exponentials relative to the largest, their sum in float64, and weights times values. New here: the loops, in C++. The original computes one pair of rows after the other, without vectors. Here 6 queries by 64 keys, and 6 queries by 64 positions, are multiplied at a time, and each query then reads its own diagonal of the second product. These loops follow encoder-attention's cpu-tr-infer, by the same author. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {}
+  }
+}

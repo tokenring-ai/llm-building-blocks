@@ -1,0 +1,14 @@
+{
+  "name": "rocm-columns",
+  "summary": "A thread for four channels of eight tokens, which asks for all their inputs at once",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After modes 0 and 1 of residual_rows of tr-infer at 7f35110d0 (MIT), crates/tr-model/src/hip/residual_rows.hip, of which the formulas, the two orders of the weights and the history in place are kept; the form is that of metal-columns of this repository. In the original a thread has one channel, goes through all tokens and moves the history on in the memory at each of them. Here it has four channels of eight tokens and asks for everything at once, and the first eight tokens' thread moves the history on. Left out: a history in the middle of a wider one. Original against this on a Radeon 8060S, microseconds, 4 taps: static, 2304 channels, 1, 16 and 512 tokens, 2.5, 11 and 327 against 2.2, 2.5 and 15; dynamic, 8 heads of 128, 2.6, 11 and 358 against 2.3, 2.7 and 7.9; 5 heads of 128, 512 tokens, 379 against 5.5; errors of the same size. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "static": {"taps": {"min": 2, "max": 8}},
+    "dynamic": {"taps": {"min": 2, "max": 8}}
+  }
+}

@@ -1,0 +1,82 @@
+#version 460
+// `down` times the pairs of up to 8 tokens, in float32. The weights are read once for all TOKENS tokens of a workgroup.
+//
+// A workgroup takes 8 * ROWS rows and its share of the columns, a subgroup ROWS of them; an invocation has every 32nd
+// group of 16 columns. The activations pass through shared memory, COLUMNS of each token at a time, because all rows use them.
+//
+// Needs subgroups of exactly 32. Dispatch (ceil(n / (8 * ROWS)), ceil(m / TOKENS), reads * splits).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const bool ODD = true;     // k is odd
+layout(constant_id = 1) const bool TAIL = true;    // k is no multiple of 16
+layout(constant_id = 2) const uint TOKENS = 1;     // 1, 2, 4 or 8
+layout(constant_id = 3) const uint ROWS = 8;
+layout(constant_id = 4) const uint SHARED = 8192;  // floats of shared memory, a power of two, at least 1024 * TOKENS
+layout(push_constant) uniform Push { uint n, k, m, h, dests, splits; } p;
+#include "weights.glsl"
+layout(set = 0, binding = 0) readonly buffer Weights { uint words[]; };   // [reads][n][k]
+layout(set = 0, binding = 1) readonly buffer Weights4 { uvec4 fours[]; };  // the same
+layout(set = 0, binding = 2) readonly buffer Parts { uvec2 parts[]; };    // as ar_tile.comp takes them
+layout(set = 0, binding = 3) readonly buffer Scales { float scales[]; };
+layout(set = 0, binding = 4) writeonly buffer Y { float y[]; };           // [reads][splits][m][n]
+
+const uint COLUMNS = SHARED / TOKENS, STEP = 32 * 16;  // columns a subgroup reads at a time
+shared vec4 xs[SHARED / 4];                            // [TOKENS][COLUMNS]
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, id = gl_SubgroupID * 32 + lane, t0 = gl_WorkGroupID.y * TOKENS;
+    const uint r0 = (gl_WorkGroupID.x * 8 + gl_SubgroupID) * ROWS, z = gl_WorkGroupID.z, read = z / p.splits, split = z % p.splits;
+    const uint steps_all = (p.k + STEP - 1) / STEP, segments = (p.k + 127) / 128, sixteens = (p.m + 15) / 16;
+    const uint begin = steps_all * split / p.splits * STEP, end = min(steps_all * (split + 1) / p.splits * STEP, p.k);
+    float sum[ROWS][TOKENS];
+    [[unroll]] for (uint r = 0; r < ROWS; ++r)
+        [[unroll]] for (uint t = 0; t < TOKENS; ++t) sum[r][t] = 0.0;
+    for (uint c0 = begin; c0 < end; c0 += COLUMNS) {
+        const uint columns = min(COLUMNS, end - c0), steps = (columns + STEP - 1) / STEP;
+        barrier();
+        [[unroll]] for (uint t = 0; t < TOKENS; ++t)
+            for (uint i = id; i < steps * STEP / 4; i += 256) {
+                const uint c = min(c0 + 4 * i, p.k - 1), token = min(t0 + t, p.m - 1);
+                const uint at = (read * sixteens + token / 16) * segments + c / 128;
+                const uvec2 q = parts[((at * 4 + c % 128 / 32) * 256 + token % 16 * 16 + c % 32 / 2) / 2];
+                xs[t * (COLUMNS / 4) + i] = 4 * i < columns && t0 + t < p.m ? vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y)) * scales[at * 16 + token % 16] : vec4(0.0);
+            }
+        barrier();
+        // Rows are often a power of two apart, so subgroups that read the same columns would all wait for one memory channel.
+        for (uint i0 = 0; i0 < steps; ++i0) {
+            const uint at = (i0 + gl_WorkGroupID.x * 8 + gl_SubgroupID) % steps * STEP + 16 * lane;
+            if (at >= columns) continue;
+            vec4 w[ROWS][4];
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                const uint row = (read * p.n + min(r0 + r, p.n - 1)) * p.k;
+                if (TAIL) {
+                    [[unroll]] for (uint f = 0; f < 4; ++f)
+                        w[r][f] = vec4(two(PAIR_BITS(words, row, c0 + at + 4 * f)), two(PAIR_BITS(words, row, c0 + at + 4 * f + 2)));
+                } else {
+                    [[unroll]] for (uint f = 0; f < 4; f += 2) {
+                        const uvec4 q = fours[(row + c0 + at + 4 * f) / 8];
+                        w[r][f] = vec4(two(q.x), two(q.y)), w[r][f + 1] = vec4(two(q.z), two(q.w));
+                    }
+                }
+            }
+            [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+                vec4 v[4];
+                [[unroll]] for (uint f = 0; f < 4; ++f) v[f] = xs[t * (COLUMNS / 4) + at / 4 + f];
+                [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                    float s = 0.0;
+                    [[unroll]] for (uint f = 0; f < 4; ++f)
+                        [[unroll]] for (uint e = 0; e < 4; ++e) s = fma(w[r][f][e], v[f][e], s);
+                    sum[r][t] += s;
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t)
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            const float s = subgroupAdd(sum[r][t]);
+            if (lane == 0 && r0 + r < p.n && t0 + t < p.m) y[(z * p.m + t0 + t) * p.n + r0 + r] = s;
+        }
+}

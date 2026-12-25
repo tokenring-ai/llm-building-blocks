@@ -1,0 +1,19 @@
+#version 460
+// `post`: an invocation takes four channels of one token through all streams. Dispatch (ceil(h / 256), m, 1).
+#extension GL_GOOGLE_include_directive : require
+#include "hc.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint h; } p;
+layout(set = 0, binding = 0) buffer Streams { ROW streams[]; };       // [m][hc][h], in place
+layout(set = 0, binding = 1) readonly buffer Y { ROW y[]; };          // [m][h]
+layout(set = 0, binding = 2) readonly buffer Post { float post[]; };  // [m][hc]
+
+void main() {
+    const uint d = gl_GlobalInvocationID.x * 4, t = gl_WorkGroupID.y;
+    if (d >= p.h) return;
+    const uint left = p.h - d;
+    const vec4 u = READ(y, t * p.h + d, left);
+    vec4 x[HC];
+    EACH(s, HC) x[s] = READ(streams, (t * HC + s) * p.h + d, left);
+    EACH(s, HC) WRITE(streams, (t * HC + s) * p.h + d, left, fma(u, vec4(post[t * HC + s]), x[s]));
+}

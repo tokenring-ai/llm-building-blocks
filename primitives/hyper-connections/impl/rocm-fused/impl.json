@@ -1,0 +1,21 @@
+{
+  "name": "rocm-fused",
+  "summary": "One dispatch an operation and one group a token, whose threads keep their columns of all streams in registers over norms, gates and sums",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "From tr-infer at 7f35110d0 (MIT), crates/tr-model/src/hip. Its scalar gates are plain_hc_pre and plain_hc_post of plain_hc.hip (here k_pre, k_norm_post); its channel gates hc_rmsnorm and hc_inject_pass_m of kernels.hip (here one kernel, k_norm), hc_mix_rows (k_mix) and hc_add_rows (k_post) of batch.h. Kept: a group a token whose threads own columns, and four columns to a load as in hc_inject_pass_m. Changed: a thread keeps its columns of all streams in registers, so that all sums of a token are formed in one pass with two barriers, where the original goes over the streams once for each gate with nine barriers behind each; the next gates come from the same pass as the norms, where the original reads the normalised streams again in a second kernel; sums within a wave by lane permutation; loads held back so that hc = 4 to 8 do not spill; any width. New: the bfloat16 forms. Left out: controls in MXFP8, bfloat16 or IQ4_NL, the Q8 codes that some of the originals also write, LayerNorm. Original against this on a Radeon 8060S, microseconds, hc = 4: pre with h = 3072 for 1, 16 and 256 tokens 53, 54 and 200 against 4.9, 5.2 and 35; with h = 2300, 41, 41 and 152 against 4.8, 5.0 and 30; norm_post, h = 3072, 11, 10 and 47 against 2.6, 3.5 and 42; norm_inject, h = 2560, 9.7, 10 and 64 against 4.2, 4.5 and 34; mix 2.5, 3.6 and 30 against 2.2, 2.8 and 28; post 2.6, 3.6 and 30 against 2.0, 2.6 and 27; errors of the same size. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "pre": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "norm_post": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "norm_inject": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "mix": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "post": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "post_norm_inject": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "norm_inject_bf16": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "post_norm_inject_bf16": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}},
+    "mix_bf16": {"hc": {"min": 1, "max": 8}, "h": {"max": 16384}}
+  }
+}

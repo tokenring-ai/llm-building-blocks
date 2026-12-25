@@ -1,0 +1,28 @@
+#version 460
+// `mix` and `mix_bf16`: an invocation takes four channels of one token through all streams.
+// Dispatch (ceil(h / 256), m, 1).
+#extension GL_GOOGLE_include_directive : require
+#include "hc.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint h; } p;
+#ifdef BF16
+layout(set = 0, binding = 0) readonly buffer Xn { ROW16 xn[]; };        // [m][hc][h]
+layout(set = 0, binding = 1) readonly buffer Gates { ROW16 gates[]; };  // [m][hc][h]
+#define GET READ16
+#else
+layout(set = 0, binding = 0) readonly buffer Xn { ROW xn[]; };
+layout(set = 0, binding = 1) readonly buffer Gates { ROW gates[]; };
+#define GET READ
+#endif
+layout(set = 0, binding = 2) writeonly buffer X { ROW x[]; };  // [m][h]
+
+void main() {
+    const uint d = gl_GlobalInvocationID.x * 4, t = gl_WorkGroupID.y;
+    if (d >= p.h) return;
+    const uint left = p.h - d;
+    vec4 a[HC], g[HC], v = vec4(0.0);
+    EACH(s, HC) a[s] = GET(xn, (t * HC + s) * p.h + d, left);
+    EACH(s, HC) g[s] = GET(gates, (t * HC + s) * p.h + d, left);
+    EACH(s, HC) v = fma(a[s], sigmoid(g[s]), v);
+    WRITE(x, t * p.h + d, left, v / float(HC));
+}

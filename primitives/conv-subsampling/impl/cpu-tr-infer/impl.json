@@ -1,0 +1,15 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "Depthwise: 64 bins of a frame at a time, straight from the input. Others: what lies under the kernel is copied together for 64 places at a time and multiplied with the weights of 6 output channels. On one thread",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/exec/pipeline/stage_steps.rs at 7f35110d0: run_conv_subsample. Kept: the formulas and the masks. New here: the loops, in C++. The original computes one number after the other, and turns the layout of the input around for kernels of 1 x 1 and takes a dot product for each number. Changed: the masks and the ReLU are part of the convolution, and the input is not written; padding of a different size at the end. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "convolve": {}
+  }
+}

@@ -1,0 +1,5 @@
+if(LBB_METAL)
+  lbb_implementation(binding.mm)
+  target_compile_options(${LBB_TARGET} PRIVATE -fobjc-arc)
+  lbb_metal_library(scaled_convolution.metal -std=metal3.1 -mmacosx-version-min=14.0 -fmetal-math-mode=relaxed)
+endif()

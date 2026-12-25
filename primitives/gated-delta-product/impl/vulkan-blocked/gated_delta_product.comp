@@ -1,0 +1,263 @@
+#version 460
+// The Gated Delta Product recurrence (../../SPEC.md). Vulkan 1.1 and subgroups of exactly 32.
+//
+// Updates depend on each other, so the parallelism is over heads and columns. A workgroup takes 32
+// value columns of one head; an invocation holds ROWS keys of COLS of them in registers from the first
+// token to the last.
+//
+// A block is B tokens of H updates: M = B H steps, step p belonging to token t(p) = p / H. It is computed
+// at once from the state S before it. With D(i, j) = exp(g[j + 1] + .. + g[i]) and D(i) = exp(g[0] + .. +
+// g[i]) over tokens, and k already scaled to its norm:
+//
+//   U_p = beta_p (V_p - D(t(p)) k_p^T S - sum over r < p of D(t(p), t(r)) (k_p . k_r) U_r)
+//   Y_i = D(i) q_i^T S + sum over t(r) <= i of D(i, t(r)) (q_i . k_r) U_r
+//   S   = D(B - 1) S + sum over p of k_p D(B - 1, t(p)) U_p^T
+//
+// The norms are only factors, applied after the sums. Steps past the last update, and tokens past the
+// last token, count as zeros, which change nothing. With B = 1 a token may take several blocks, H updates
+// each: then only the first fades the state and only the last reads it.
+//
+// Dispatch (ceil(dv / 32), nv, 1).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint ROWS = 8;   // ceil(dk / 16), at most 16
+layout(constant_id = 1) const uint B = 2;      // tokens of a block
+layout(constant_id = 2) const uint H = 3;      // updates of a token in a block: nh, or anything if B is 1
+layout(constant_id = 3) const uint STAGE = 32;  // rows of the state on their way at a time: 32, 64 or 128
+layout(push_constant) uniform Push {
+    uint m, nk, nv, nh, dk, dv;
+    uint first;  // the token to start with
+    uint periodic, l2norm;
+    float eps;
+} p;
+layout(set = 0, binding = 0) buffer State { float state[]; };         // [nv][dk][dv], in place
+layout(set = 0, binding = 1) readonly buffer Q { float q[]; };        // [m][nk][dk]
+layout(set = 0, binding = 2) readonly buffer K { float k[]; };        // [m][nk][nh][dk]
+layout(set = 0, binding = 3) readonly buffer V { float v[]; };        // [m][nv][nh][dv]
+layout(set = 0, binding = 4) readonly buffer G { float g[]; };        // [m][nv]
+layout(set = 0, binding = 5) readonly buffer Beta { float beta[]; };  // [m][nv][nh]
+layout(set = 0, binding = 6) writeonly buffer Y { float y[]; };       // [m][nv][dv]
+
+const uint M = B * H;
+const uint COLS = 4, WIDTH = 8 * COLS;      // value columns of an invocation and of a workgroup
+const uint KEYS = 16 * ROWS;                // keys, padded
+const uint ALL = (KEYS + 127) / 128 * 128;  // what the 128 invocations prepare
+const uint SHARE = ALL / 128;               // keys whose inputs an invocation prepares
+// The sums over the keys that do not involve the state: k_r . k_p for r <= p, then q_i . q_i, then
+// k_r . q_i for t(r) <= i.
+const uint QQ = M * (M + 1) / 2, KQ = QQ + B, SUMS = KQ + H * (B * (B + 1) / 2);
+const uint GROUPS = (SUMS + 31) / 32;
+uint kk(uint r, uint s) { return s * (s + 1) / 2 + r; }
+uint kq(uint r, uint i) { return KQ + H * (i * (i + 1) / 2) + r; }
+// Those with the state, for each column: k_p^T S, then q_i^T S.
+const uint READS = M + B, FOLDS = (READS * COLS + 31) / 32;
+
+shared float stage[STAGE][WIDTH];
+shared float vec[READS][ALL];  // k by step, then q by token, as they came
+shared float parts[4][GROUPS * 32], sums[GROUPS * 32];
+shared float dots[READS][WIDTH];
+shared float delta[M][WIDTH];  // D(B - 1, t(p)) U_p / |k_p|
+shared vec2 fade;              // D(B - 1) as fade.x + fade.y, where fade.y is 0 or 1
+
+// exp(x) and exp(x) - 1 from 2^n (exp(r) - 1), |r| <= ln(2) / 2, by a Taylor polynomial. The built-in exp may
+// be several units in the last place off; where nothing is forgotten such errors add up over the tokens.
+// Near 0, where that matters, n is 0 and both are as good as their last rounding.
+vec2 exp_expm1(float x) {
+    x = clamp(x, -87.0, 88.0);
+    const float n = roundEven(x * 1.44269504);
+    float r = fma(n, -0.693145752, x);
+    r = fma(n, -1.42860677e-6, r);
+    float e = 1.0 / 5040.0;
+    e = fma(e, r, 1.0 / 720.0);
+    e = fma(e, r, 1.0 / 120.0);
+    e = fma(e, r, 1.0 / 24.0);
+    e = fma(e, r, 1.0 / 6.0);
+    e = fma(e, r, 0.5);
+    e = fma(e * r, r, r);
+    const float two = uintBitsToFloat(uint(int(n) + 127) << 23);
+    return vec2(fma(two, e, two), fma(two, e, two - 1.0));
+}
+
+// 32 sums over the lanes at once: each round halves the number a lane still works on, and lane n ends with sum
+// n in V[0]. That is 31 exchanges, not 5 for each sum. The rounds are written out so that every loop has a
+// constant bound of at most 32: drivers do not unroll others, and then keep the array in slow memory.
+#define ROUND(V, COUNT, STRIDE)                                                                  \
+    [[unroll]] for (uint n = 0; n < COUNT; ++n) {                                                \
+        const bool odd = (gl_SubgroupInvocationID & STRIDE) != 0;                                \
+        const float v0 = V[2 * n], v1 = V[2 * n + 1];                                            \
+        V[n] = (odd ? v1 : v0) + subgroupShuffleXor(odd ? v0 : v1, STRIDE);                      \
+    }
+#define SUMS32(V) ROUND(V, 16, 1u) ROUND(V, 8, 2u) ROUND(V, 4, 4u) ROUND(V, 2, 8u) ROUND(V, 1, 16u)
+
+// The same over the 16 lanes that share their columns, for 32 sums: V[n] becomes sum number 8 n + (lane & 7), n < 4.
+#define SUMS16(V)                                                                                \
+    ROUND(V, 16, 1u) ROUND(V, 8, 2u) ROUND(V, 4, 4u)                                             \
+    [[unroll]] for (uint n = 0; n < 4; ++n) V[n] += subgroupShuffleXor(V[n], 8);
+
+// A block's inputs, read ahead while the block before it is computed: each as soon as that block needs its own no more. (Private copies of
+// these arrays, to read all of them at once, gave wrong results on a Radeon with Mesa 25.0.7.)
+float next[SHARE * READS];              // an invocation's keys of k and q
+float next_v[M], next_beta[M], next_g[B];  // of the first WIDTH invocations: their column's values, and the gates
+
+// Indices are clamped, and what is not there replaced after the load: a load behind a condition is a branch,
+// and the loads of a loop then wait for each other.
+void fetch_keys(uint t, uint u0, uint id, uint from) {
+    const uint end = p.first + p.m;
+    [[unroll]] for (uint a = 0; a < SHARE; ++a) {
+        const uint row = id + 128 * a, rowc = min(row, p.dk - 1);
+        [[unroll]] for (uint n = 0; n < M; ++n) {
+            const uint i = t + n / H, u = u0 + n % H;
+            const float x = k[((min(i, end - 1) * p.nk + from) * p.nh + min(u, p.nh - 1)) * p.dk + rowc];
+            next[a * READS + n] = i < end && u < p.nh && row < p.dk ? x : 0.0;
+        }
+        [[unroll]] for (uint i = 0; i < B; ++i) {
+            const float x = q[(min(t + i, end - 1) * p.nk + from) * p.dk + rowc];
+            next[a * READS + M + i] = t + i < end && row < p.dk ? x : 0.0;
+        }
+    }
+}
+void fetch_values(uint t, uint u0, uint head, uint c) {
+    const uint end = p.first + p.m;
+    [[unroll]] for (uint n = 0; n < M; ++n) {
+        const uint i = t + n / H, u = u0 + n % H, at = (min(i, end - 1) * p.nv + head) * p.nh + min(u, p.nh - 1);
+        next_v[n] = v[at * p.dv + min(c, p.dv - 1)];
+        next_beta[n] = beta[at];
+    }
+    [[unroll]] for (uint i = 0; i < B; ++i) next_g[i] = g[min(t + i, end - 1) * p.nv + head];
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, group = gl_SubgroupID, id = group * 32 + lane;
+    const uint head = gl_WorkGroupID.y, col0 = gl_WorkGroupID.x * WIDTH, end = p.first + p.m;
+    const uint from = p.periodic != 0 ? head % p.nk : head / (p.nv / p.nk);  // its key head
+    const uint row0 = (lane & 15) * ROWS, col = COLS * (2 * group + (lane >> 4));  // this invocation's part of the state
+    const uint at = head * p.dk;
+    float s[ROWS * COLS];
+    for (uint a = 0; a < ALL / STAGE; ++a) {
+        [[unroll]] for (uint n = 0; n < STAGE * WIDTH / 128; ++n) {
+            const uint e = 128 * n + id, row = STAGE * a + e / WIDTH, c = col0 + e % WIDTH;
+            const float x = state[(at + min(row, p.dk - 1)) * p.dv + min(c, p.dv - 1)];
+            stage[e / WIDTH][e % WIDTH] = row < p.dk && c < p.dv ? x : 0.0;
+        }
+        barrier();
+        [[unroll]] for (uint r = 0; r < ROWS; ++r)
+            if ((row0 + r) / STAGE == a)
+                [[unroll]] for (uint c = 0; c < COLS; ++c) s[r * COLS + c] = stage[(row0 + r) % STAGE][col + c];
+        barrier();
+    }
+
+    fetch_keys(p.first, 0, id, from);
+    if (id < WIDTH) fetch_values(p.first, 0, head, col0 + lane);
+    for (uint t = p.first, u0 = 0; t < end;) {
+        const bool last = u0 + H >= p.nh;  // of the token's blocks
+        const uint after_t = last ? t + B : t, after_u = last ? 0 : u0 + H;
+        float part[GROUPS][32];
+        [[unroll]] for (uint a = 0; a < GROUPS; ++a)
+            [[unroll]] for (uint n = 0; n < 32; ++n) part[a][n] = 0.0;
+        [[unroll]] for (uint a = 0; a < SHARE; ++a) {
+            const uint row = id + 128 * a;
+            float w[M];
+            [[unroll]] for (uint n = 0; n < M; ++n) {
+                w[n] = next[a * READS + n];
+                vec[n][row] = w[n];
+                [[unroll]] for (uint r = 0; r < M; ++r)
+                    if (r <= n) part[kk(r, n) / 32][kk(r, n) % 32] = fma(w[r], w[n], part[kk(r, n) / 32][kk(r, n) % 32]);
+            }
+            [[unroll]] for (uint i = 0; i < B; ++i) {
+                const float qi = next[a * READS + M + i];
+                vec[M + i][row] = qi;
+                part[(QQ + i) / 32][(QQ + i) % 32] = fma(qi, qi, part[(QQ + i) / 32][(QQ + i) % 32]);
+                [[unroll]] for (uint r = 0; r < M; ++r)
+                    if (r < H * (i + 1)) part[kq(r, i) / 32][kq(r, i) % 32] = fma(w[r], qi, part[kq(r, i) / 32][kq(r, i) % 32]);
+            }
+        }
+        [[unroll]] for (uint a = 0; a < GROUPS; ++a) {
+            SUMS32(part[a])
+            parts[group][32 * a + lane] = part[a][0];
+        }
+        if (after_t < end) fetch_keys(after_t, after_u, id, from);
+        barrier();
+
+        [[unroll]] for (uint n = id; n < GROUPS * 32; n += 128) sums[n] = parts[0][n] + parts[1][n] + parts[2][n] + parts[3][n];
+        float keys[M * ROWS], read[FOLDS][32];
+        [[unroll]] for (uint a = 0; a < FOLDS; ++a)
+            [[unroll]] for (uint n = 0; n < 32; ++n) read[a][n] = 0.0;
+        [[unroll]] for (uint n = 0; n < READS; ++n)
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                const float x = vec[n][row0 + r];
+                if (n < M) keys[n * ROWS + r] = x;
+                [[unroll]] for (uint c = 0; c < COLS; ++c)
+                    read[(n * COLS + c) / 32][(n * COLS + c) % 32] = fma(s[r * COLS + c], x, read[(n * COLS + c) / 32][(n * COLS + c) % 32]);
+            }
+        [[unroll]] for (uint a = 0; a < FOLDS; ++a) {
+            SUMS16(read[a])
+            if ((lane & 8) == 0)
+                [[unroll]] for (uint n = 0; n < 4; ++n) {
+                    const uint e = 32 * a + 8 * n + (lane & 7);
+                    if (e < READS * COLS) dots[e / COLS][col + e % COLS] = read[a][n];
+                }
+        }
+        barrier();
+
+        if (id < WIDTH) {  // a lane a column
+            const float scale = inversesqrt(float(p.dk));
+            const uint c = col0 + lane;
+            float u[M];  // U_r / |k_r|, decayed up to the token at hand
+            // Beside each product of decays its distance from 1, which does not round where little is forgotten.
+            float all = 1.0, less = 0.0;
+            [[unroll]] for (uint i = 0; i < B; ++i) {
+                const bool there = t + i < end && c < p.dv;
+                const uint token = min(t + i, end - 1) * p.nv + head;
+                const vec2 d = t + i < end && u0 == 0 ? exp_expm1(next_g[i]) : vec2(1.0, 0.0);
+                all *= d.x;
+                less = fma(less, d.y, less + d.y);
+                const float faded = less > -0.5 ? 1.0 + less : all;
+                [[unroll]] for (uint r = 0; r < M; ++r)
+                    if (r < i * H) u[r] *= d.x;
+                [[unroll]] for (uint h = 0; h < H; ++h) {
+                    const uint n = i * H + h;
+                    const float kn = p.l2norm != 0 ? inversesqrt(sums[kk(n, n)] + p.eps) : 1.0;
+                    float seen = faded * dots[n][lane];
+                    [[unroll]] for (uint r = 0; r < M; ++r)
+                        if (r < n) seen = fma(u[r], sums[kk(r, n)], seen);
+                    u[n] = there && u0 + h < p.nh ? kn * (next_beta[n] * (next_v[n] - kn * seen)) : 0.0;
+                }
+                const float qi = p.l2norm != 0 ? scale * inversesqrt(sums[QQ + i] + p.eps) : scale;
+                float result = faded * dots[M + i][lane];
+                [[unroll]] for (uint r = 0; r < M; ++r)
+                    if (r < (i + 1) * H) result = fma(u[r], sums[kq(r, i)], result);
+                if (there && last) y[token * p.dv + c] = qi * result;
+            }
+            [[unroll]] for (uint n = 0; n < M; ++n) delta[n][lane] = u[n];
+            if (lane == 0) fade = less > -0.5 ? vec2(less, 1.0) : vec2(all, 0.0);
+            if (after_t < end) fetch_values(after_t, after_u, head, c);
+        }
+        barrier();
+
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            float d[M];
+            [[unroll]] for (uint n = 0; n < M; ++n) d[n] = delta[n][col + c];
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                const float old = s[r * COLS + c];
+                float x = old * fade.x;  // where little is forgotten, what the block changes: added to the state in one rounding
+                [[unroll]] for (uint n = 0; n < M; ++n) x = fma(keys[n * ROWS + r], d[n], x);
+                s[r * COLS + c] = fma(old, fade.y, x);
+            }
+        }
+        t = after_t, u0 = after_u;
+    }
+    barrier();
+    for (uint a = 0; a < ALL / STAGE; ++a) {
+        [[unroll]] for (uint r = 0; r < ROWS; ++r)
+            if ((row0 + r) / STAGE == a)
+                [[unroll]] for (uint c = 0; c < COLS; ++c) stage[(row0 + r) % STAGE][col + c] = s[r * COLS + c];
+        barrier();
+        [[unroll]] for (uint n = 0; n < STAGE * WIDTH / 128; ++n) {
+            const uint e = 128 * n + id, row = STAGE * a + e / WIDTH, c = col0 + e % WIDTH;
+            if (row < p.dk && c < p.dv) state[(at + row) * p.dv + c] = stage[e / WIDTH][e % WIDTH];
+        }
+        barrier();
+    }
+}

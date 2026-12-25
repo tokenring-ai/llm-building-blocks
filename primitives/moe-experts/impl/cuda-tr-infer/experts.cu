@@ -9,6 +9,7 @@
 // tensor cores instead, each activation as the sum of three bfloat16, which is exact.
 #include "launch.cuh"
 #include "moe_tr_infer.h"
+#include "picks.cuh"
 #include "units.cuh"
 
 #include <algorithm>
@@ -17,7 +18,7 @@ using namespace moe_tr;
 
 namespace {
 
-constexpr int MAX_EXPERTS = 512, DOWN_ROWS = 4, AT_ONCE = 8, ITEM = 64;
+constexpr int DOWN_ROWS = 4, AT_ONCE = 8;
 
 // One stack as the kernels take it.
 struct Stack {
@@ -112,58 +113,13 @@ __global__ void __launch_bounds__(128) pick_down(const Stack down, const float* 
     for (int s = 0; s < DOWN_ROWS; ++s) out[size_t(pick) * h + r + s] = down.finish<T>(v[s], e);
 }
 
-// y[t] = sum over j of weight * out, the picks in their order. grid (tokens, h / 256), 256 threads.
-__global__ void combine(const float* __restrict__ out, const int* __restrict__ idx, const float* __restrict__ weight, int n, int k,
-                        float* __restrict__ y, int h) {
-    WAIT_FOR_PREVIOUS();
-    const int col = blockIdx.y * blockDim.x + threadIdx.x;
-    if (col >= h) return;
-    const size_t first = size_t(blockIdx.x) * k;
-    float sum = 0.f;
-    for (int j = 0; j < k; ++j)
-        if (in_pool(idx[first + j], n)) sum = fmaf(weight[first + j], out[(first + j) * h + col], sum);
-    y[size_t(blockIdx.x) * h + col] = sum;
-}
-
 // ---- a batch: picks sorted by expert ----
 
-struct Item {
-    int expert, first, count;
-};
 struct Plan {
     const Item* items;
     const int* picks;  // sorted by expert
     const int* total;  // how many items there are; the grids are launched for as many as there could be
 };
-
-// One block of 512 threads: thread e counts, places and cuts up the picks of expert e.
-__global__ void __launch_bounds__(512) make_plan(const int* __restrict__ idx, int picks, int n, int* __restrict__ sorted,
-                                                 Item* __restrict__ items, int* __restrict__ total) {
-    WAIT_FOR_PREVIOUS();
-    __shared__ int count[512], rows[512], tiles[512], next[512];
-    const int e = threadIdx.x;
-    count[e] = 0;
-    __syncthreads();
-    for (int p = e; p < picks; p += 512)
-        if (in_pool(idx[p], n)) atomicAdd(&count[idx[p]], 1);
-    __syncthreads();
-    const int c = count[e], mine = (c + ITEM - 1) / ITEM;
-    rows[e] = c, tiles[e] = mine;
-    __syncthreads();
-    for (int d = 1; d < 512; d <<= 1) {
-        const int a = e >= d ? rows[e - d] : 0, b = e >= d ? tiles[e - d] : 0;
-        __syncthreads();
-        rows[e] += a, tiles[e] += b;
-        __syncthreads();
-    }
-    const int start = rows[e] - c, first_tile = tiles[e] - mine;
-    next[e] = start;
-    __syncthreads();
-    for (int p = e; p < picks; p += 512)
-        if (in_pool(idx[p], n)) sorted[atomicAdd(&next[idx[p]], 1)] = p;
-    for (int i = 0; i < mine; ++i) items[first_tile + i] = Item{e, start + i * ITEM, min(ITEM, c - i * ITEM)};
-    if (e == 511) *total = tiles[511];
-}
 
 // S rows times the inputs of up to eight picks: x + (pick / per) * columns.
 template <int T, int S>

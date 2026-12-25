@@ -1,4 +1,4 @@
-// Weights of the GGUF formats, bfloat16 and NVFP4 as float32, straight from the bytes of the file.
+// Weights of the GGUF formats, bfloat16, NVFP4, FP8 and MXFP4 as float32, straight from the bytes of the file.
 //
 // The block layouts are ggml's (MIT, see LICENSE).
 #pragma once
@@ -173,6 +173,14 @@ AVX512 INLINE __m512 e4m3(__m128i bytes) {
     return _mm512_mask_sub_ps(_mm512_castsi512_ps(v), small, _mm512_castsi512_ps(v), _mm512_set1_ps(0.015625f));
 }
 
+// The scales of row r, given those of its expert.
+template <Type T>
+INLINE const uint8_t* scales_of(const uint8_t* expert, int r, int k) {
+    return T == NVFP4 ? expert + size_t(r) * (k / 16)
+          : T == FP8_ROW ? expert + size_t(r) * 4 : T == FP8_BLOCK ? expert + size_t(r / 128) * ((k + 127) / 128) * 4
+         : T == MXFP4 ? expert + size_t(r) * (k / 32) : expert;
+}
+
 // Calls put(column - col, 16 weights) for `cols` columns from `col` on, both whole blocks. w and scale are where the row begins.
 template <Type T, class F>
 AVX512 INLINE void decode_row(const uint8_t* w, const uint8_t* scale, float global, int col, int cols, F put) {
@@ -207,6 +215,33 @@ AVX512 INLINE void decode_row(const uint8_t* w, const uint8_t* scale, float glob
             const int blocks = (cols - j) / 16;
             _mm512_store_ps(s, _mm512_mul_ps(e4m3(_mm_maskz_loadu_epi8(__mmask16((1u << blocks) - 1), scale + j / 16)), over));
             for (int b = 0; b < blocks; ++b) one(j, b);
+        }
+    } else if constexpr (T == MXFP4) {
+        const __m512 table = _mm512_setr_ps(0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f);
+        const __m512i shift = _mm512_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28);
+        scale += col / 32;
+        const auto one = [&](int j) AVX512 INLINE_LAMBDA {  // 32 columns
+            const uint32_t power = scale[j / 32];
+            const __m512 s = _mm512_castsi512_ps(_mm512_set1_epi32(power ? int(power << 23) : 0x00400000));  // 2^-127 is subnormal
+            UNROLL for (int i = 0; i < 2; ++i) {
+                const uint8_t* at = w + j / 2 + 8 * i;
+                const __m512i word = _mm512_mask_set1_epi32(_mm512_set1_epi32(read<int>(at)), 0xff00, read<int>(at + 4));
+                put(j + 16 * i, _mm512_mul_ps(_mm512_permutexvar_ps(_mm512_srlv_epi32(word, shift), table), s));
+            }
+        };
+        int j = 0;
+        for (; j + 128 <= cols; j += 128) UNROLL for (int i = 0; i < 4; ++i) one(j + 32 * i);
+        for (; j < cols; j += 32) one(j);
+    } else if constexpr (is_fp8(T)) {
+        // E4M3 in the place of a float16's upper bits is 2^-8 of its value, and converted without a detour for subnormals.
+        for (int j = 0; j < cols; j += 128) {
+            const __m512 s = _mm512_set1_ps(read<float>(scale + (T == FP8_BLOCK ? (col + j) / 128 * 4 : 0)) * 256.f);
+            const auto one = [&](int i) AVX512 INLINE_LAMBDA {
+                const __m256i code = _mm256_and_si256(_mm256_slli_epi16(_mm256_cvtepi8_epi16(load16(w + j + i)), 7), _mm256_set1_epi16(int16_t(0xbf80)));
+                put(j + i, _mm512_mul_ps(_mm512_cvtph_ps(code), s));
+            };
+            if (cols - j >= 128) UNROLL for (int i = 0; i < 128; i += 16) one(i);
+            else for (int i = 0; i < cols - j; i += 16) one(i);
         }
     } else if constexpr (T == Q8_0) {
         alignas(32) float d[8];

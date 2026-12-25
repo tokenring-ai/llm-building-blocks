@@ -1,0 +1,22 @@
+{
+  "name": "cpu-neon",
+  "summary": "One thread of an Arm CPU, from strips of 16 rows: activations as one to four 8-bit digits, multiplied with sdot and, for several tokens, smmla",
+  "backend": "cpu",
+  "requires": "AArch64 with the 8-bit dot products (FEAT_DotProd: Armv8.4, or an option before that); the matrix products (FEAT_I8MM) are used where there are any",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (crates/tr-kernels/src/code_strips.rs, code_strips_neon.rs and quant.rs and crates/tr-format/src/intq.rs at 7f35110d0, MIT, the same copyright holder; not public, contributed by its copyright holder), from Rust to C++: the strips of 16 rows, the rounding to one or two digits, the products of one and of several tokens by sdot. Changed: products of two rows by two lines of digits with smmla (tr-infer has sdot only); unsigned codes of 8 bits are stored as signed ones; third and fifth bits lie in planes of 32 bytes; scales are stored as float32; zero points come off the integer sums, in place of a second float32 sum; a group's sums are put together before its scale; small integers become floats by an addition, for scvtf is slow on Arm's Neoverse cores. New here: mul by four digits, with values far above the others multiplied in float32, mul_q8x2, mul_q8x1_offset and mul_a8. The packing (integer_strips.cpp, strips.h) is that of ../cpu-tr-infer, changed likewise. Left out: mul_f16, which is what a GPU's float16 cores compute.",
+  "ops": {
+    "mul": {"k": {"multiple_of": 32}},
+    "mul_q8x1": {"k": {"multiple_of": 32}},
+    "mul_q8x2": {"k": {"multiple_of": 32}},
+    "mul_q8x2_own": {"k": {"multiple_of": 32}},
+    "mul_q8x1_offset": {"k": {"multiple_of": 32}},
+    "mul_a8": {
+      "k": {"multiple_of": 32, "max": 65536},
+      "format": {"values": [3]},
+      "zeros": {"values": [0]}
+    }
+  }
+}

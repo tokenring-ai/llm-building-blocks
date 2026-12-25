@@ -253,6 +253,7 @@ TESTS = (
                                                                           (4, 257, 256, 3), (3, 1000, 257, 5), (6, 2060, 511, 4)) for mixed in (0, 1) for data in range(8)]
     + [select_case(9, n, mixed=0, data=d) for n in (510, 511, 512, 513) for d in (RANDOM, MANY_ZEROS)]  # around the first choice
     + [select_case(2, 40000, mixed=x, data=d) for x in (0, 1) for d in (RANDOM, MANY_ZEROS, NEAR_TIES)] + [select_case(300, 700, mixed=1)]
+    + [select_case(m, 20000, 4000, data=BOTH_ZEROS) for m in (1, 3)]
     + attend_tests("attend") + attend_tests("attend_fp8")
 )  # fmt: skip
 

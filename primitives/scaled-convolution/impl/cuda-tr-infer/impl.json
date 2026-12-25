@@ -1,0 +1,16 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "One kernel that walks the tokens, a thread for each channel, for up to 5 tokens; a thread for each channel of each token for more",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; dependent launch is used from compute capability 9.0",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda at 038d46ce5: conv_seq of fused_steps.cuh (here walk), scaled_conv and conv_advance of scaled_conv.cuh (each and advance), and the switch between them, at 5 tokens instead of 16. Left out: several sequences and two convolutions in a launch, the copies of the history that let a rejected draft be taken back, and adding the result to the residual instead of storing it. Changed: plain tensors in place of the engine's descriptors, and the scale is a parameter. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "static": {"m": {"max": 65535}, "taps": {"min": 2, "max": 8}},
+    "dynamic": {"m": {"max": 65535}, "taps": {"min": 2, "max": 8}}
+  }
+}

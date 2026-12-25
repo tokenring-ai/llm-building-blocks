@@ -1,0 +1,15 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "A read and its normalisation in one kernel; a merge in three or four, the gate's products on the tensor cores",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; clusters need 9.0, the copy engine's tiles 12.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 038d46ce5 (MIT), files of crates/tr-model/src/cuda: attnres.cuh (the read, the message and the gate's input, the mix), fused_steps.cuh (read and normalisation in one kernel, and over a cluster), dense_gemv.cuh (the gate's products for few tokens) and bf16_ptx_tma.cuh (tiles brought by the copy engine; here from this repository's port of it, dense-matmul/impl/cuda-tr-infer). New here: read and normalisation in one kernel for any number of tokens, where the original has two above 16; sums over a warp that give away half of the values at each step, a fifth of the exchanges; clusters only for wide models, and for the merge's read too; the product with down has a block for an output, and tiles from 17 tokens on or fewer, where the original goes through 8 tokens at a time up to 64; tiles of 64 rows, up to 16 shares of the columns, and all reads in one launch; the gate's two other products, the rounding of z and the mix in one kernel on the tensor cores, where the original has three launches or more; a new sum every 64 columns; any width, ranks up to 1024, 16 sources instead of 8 and 4 reads instead of 3, and reads that do not normalise the values. Left out: the additions to the slots, the first layer's copy of the embedding, bfloat16 copies of the result, and one result for keys and values. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "read": {"n_src": {"min": 1, "max": 16}, "reads": {"min": 1, "max": 4}},
+    "read_norm": {"n_src": {"min": 1, "max": 16}, "reads": {"min": 1, "max": 4}},
+    "merge_bf16": {"n_src": {"min": 1, "max": 16}, "reads": {"min": 1, "max": 4}, "rank": {"min": 1, "max": 1024}}
+  }
+}

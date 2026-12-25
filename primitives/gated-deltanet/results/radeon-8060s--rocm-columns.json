@@ -1,7 +1,7 @@
 {
  "implementation": "rocm-columns",
- "source_sha256": "b8b0ee3313bbdee59a842a4b583f67d63dac80a840ef97b6e7a695d1a3fff197",
- "date": "2026-12-22",
+ "source_sha256": "0f0c714d7983b6c5115ee90b9cb973c26d501d41010553f0e80a8d6669fbe6aa",
+ "date": "2026-12-24",
  "hardware": {
   "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
   "driver": "HIP 7.14.60850"
@@ -21,9 +21,9 @@
     "nv": 32
    },
    "calls_per_batch": 4096,
-   "median_us": 7.139,
-   "min_us": 7.12,
-   "max_us": 7.145
+   "median_us": 7.177,
+   "min_us": 7.145,
+   "max_us": 7.18
   },
   {
    "op": "delta",
@@ -33,9 +33,9 @@
     "nv": 32
    },
    "calls_per_batch": 2048,
-   "median_us": 17.518,
-   "min_us": 17.406,
-   "max_us": 17.745
+   "median_us": 17.476,
+   "min_us": 17.231,
+   "max_us": 18.161
   },
   {
    "op": "delta",
@@ -45,9 +45,9 @@
     "nv": 32
    },
    "calls_per_batch": 512,
-   "median_us": 53.868,
-   "min_us": 53.694,
-   "max_us": 54.192
+   "median_us": 53.705,
+   "min_us": 53.58,
+   "max_us": 54.774
   },
   {
    "op": "delta",
@@ -57,9 +57,9 @@
     "nv": 32
    },
    "calls_per_batch": 64,
-   "median_us": 390.791,
-   "min_us": 377.665,
-   "max_us": 393.241
+   "median_us": 390.53,
+   "min_us": 387.936,
+   "max_us": 400.758
   }
  ]
 }

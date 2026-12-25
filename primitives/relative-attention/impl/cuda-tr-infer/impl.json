@@ -1,0 +1,16 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "32 positions at a time for up to four query heads; the positions cut into parts so that there are enough blocks for the card",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU with up to 99 KB of shared memory a block; dependent launch is used from compute capability 9.0",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda/rel_attn.cuh at 038d46ce5: qk_clip_append (here prologue), rel_attend_split, rel_attend_combine and rel_attend_tile (attend_split, combine and attend_tile), and the way nvfp4_attnres_steps.cuh launches them. Left out: several sequences in a batch, caches in pages, and storing the clipped keys and values once more beside the cache. Changed: plain tensors in place of the engine's descriptors, Q8_0 with codes and scales apart, other sizes than 128 channels with a relative input of 16, more than four query heads to a head of the cache; queries and the relative input are read from shared memory, and the cache 8 numbers at a time; many tokens add up the values of 32 positions before they go to the others, which drifts less; the parts go by the positions that are seen, with up to 256 instead of 64 for long texts; attend_tile takes over from 9 tokens on instead of 65, and cuts the positions into parts too, so that a card has enough blocks to work on. The rule by which Q8_0 is written is llama.cpp's, as described in kv-cache-quant; no code was taken. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {"dim": {"values": [64, 128, 192, 256]}, "rel": {"multiple_of": 4, "max": 32}},
+    "prepare": {"dim": {"multiple_of": 32}, "rel": {"multiple_of": 4, "max": 32}}
+  }
+}

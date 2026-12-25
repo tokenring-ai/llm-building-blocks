@@ -1,14 +1,15 @@
 {
   "name": "metal-tensor-ops",
-  "summary": "Straight from the checkpoint's bytes: codes unpacked to float16, which holds them exactly with NVFP4's group scales; the M5's tensor operations for more than two tokens, float32 multiply-adds for fewer",
+  "summary": "Straight from the checkpoint's bytes: codes unpacked to float16, which holds them exactly with the scales of a group, NVFP4's or MX's; the M5's tensor operations for many tokens, float32 multiply-adds for fewer (up to 2, or 8 with the MX formats)",
   "backend": "metal",
   "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
   "authors": ["Mark Dierolf"],
   "license": "MIT",
   "license_file": "LICENSE",
-  "origin": "After tr-infer, gemm_mpp_ms in crates/tr-model/src/metal/tensor_ops.metal with ms_dec of formats.metal at f79563350 (MIT): unpacking a tile's codes to float16 in threadgroup memory and multiplying them on the tensor operations is its approach. Rewritten for this repository: tr-infer rounds each weight, all scales included, and by default the activations to float16; here float16 holds only what it holds exactly, the other scales are applied to the sums, and the activations stay float32. mul_quant and its rounding are written from the specification. The split of the columns and the launch code are from quantized-matmul/metal-tensor-ops of this repository. tr-infer is not public; its copyright holder contributed this.",
+  "origin": "After tr-infer, gemm_mpp_ms in crates/tr-model/src/metal/tensor_ops.metal with ms_dec of formats.metal at f79563350 (MIT): unpacking a tile's codes to float16 in threadgroup memory and multiplying them on the tensor operations is its approach. Rewritten for this repository: tr-infer rounds each weight, all scales included, and by default the activations to float16; here float16 holds only what it holds exactly, the other scales are applied to the sums, and the activations stay float32. mul_quant and its rounding are written from the specification. The split of the columns and the launch code are from quantized-matmul/metal-tensor-ops of this repository. MXFP4 and MXFP8 came later, after tr-infer at 038d46ce5: fqm_rows_mx follows gemv_ms and gemv_q of crates/tr-model/src/metal/legacy.metal (MIT), which unpack a row once for all tokens; fqm_tile_mx is fqm_tile with the groups brought to one scale in float16, where tr-infer's tiles (gemm_mpp_q, gemm_mpp_ms) round weights with their scales and activations to float16; mul_mxfp8 is written from the specification. mul_q8x1 and mul_q8x2_own are left out: they are for int8 products, which this GPU does not do faster than float16 ones once the codes have to be unpacked (194 us for the 4-bit codes of quantized-matmul/metal-tensor-ops with 256 tokens, mul_mxfp8 takes about as long). tr-infer is not public; its copyright holder contributed this.",
   "ops": {
-    "mul": {"format": {"values": [0, 1, 2, 3]}},
-    "mul_quant": {"format": {"values": [0, 1, 2, 3]}}
+    "mul": {"format": {"values": [0, 1, 2, 3, 4, 5]}},
+    "mul_quant": {"format": {"values": [0, 1, 2, 3]}},
+    "mul_mxfp8": {"format": {"values": [4, 5]}}
   }
 }

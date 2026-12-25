@@ -8,7 +8,7 @@ import numpy as np
 # add up: computing token by token in float32 gives the same. Elsewhere they are 1e-6 or less.
 BOUNDS = {"delta": {"y": 2e-6, "state": 2.5e-6}}
 
-PLAIN, RESET, ALIGNED, LONG, SCALES, FADING = range(6)  # what is hard about a case's inputs
+PLAIN, RESET, ALIGNED, LONG, SCALES, FADING, LEAVING = range(7)  # what is hard about a case's inputs
 
 
 def tensors(op, p, rng):
@@ -40,6 +40,8 @@ def tensors(op, p, rng):
         v, state = v * size[:, None], state * size[:, None, None]
     elif kind == FADING:  # a state that decays through the subnormal numbers while new values come in
         state, g = state * 1e-30, g - 3
+    elif kind == LEAVING:  # every token forgets much and adds almost nothing: what is left of the old state is the result
+        g, beta = -rng.uniform(1, 4, (m, nv)), 1e-9 * beta
     if not p["l2norm"] and kind != SCALES:
         q, k = (x / np.linalg.norm(x, axis=-1, keepdims=True) for x in (q, k))
     if p["fresh"]:
@@ -68,6 +70,7 @@ TESTS = (
     + [case(1500, nk=1, nv=2, kind=k) for k in (PLAIN, LONG)]
     + [case(600, nk=1, nv=2, kind=ALIGNED, piece=n) for n in (0, 1)]  # an exp that errs to one side adds up
     + [case(m, dk=dk, dv=dv) for m in (1, 2, 3, 6, 21) for dk, dv in ((1, 1), (4, 16), (7, 5), (64, 96), (33, 130), (96, 64))]
+    + [case(m, kind=LEAVING, l2norm=n) for n in (0, 1) for m in (1, 2, 7, 8, 9, 16, 17)]
 )
 
 BENCH_PARAMS = ("m", "nk", "nv")  # recorded with the times

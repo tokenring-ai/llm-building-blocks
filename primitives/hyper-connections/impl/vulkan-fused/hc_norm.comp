@@ -1,0 +1,91 @@
+#version 460
+// `norm_inject`, `post_norm_inject` and their _bf16 forms: the norms of all streams of a token, and its next gates.
+//
+// The gates are sums over products of the normalised numbers; a stream's factor can be taken out of them, and so all sums
+// are formed on the one way through the streams: for each stream its squares and what it gives to each gate.
+// Dispatch (m, 1, 1).
+#extension GL_GOOGLE_include_directive : require
+#include "hc.glsl"
+layout(local_size_x_id = 1) in;
+layout(constant_id = 1) const uint GROUP = 256;
+layout(constant_id = 2) const uint LEAST_SUBGROUP = 32;
+layout(constant_id = 3) const uint V = 3;         // ceil(h / (4 GROUP)): vec4 of a stream that an invocation owns
+layout(constant_id = 4) const bool ADD = false;   // add gate times y first
+layout(constant_id = 5) const bool KEEP = true;   // the streams stay in registers; else they are read twice
+layout(push_constant) uniform Push { uint h; float eps; } p;
+layout(set = 0, binding = 0) buffer Streams { ROW streams[]; };           // [m][hc][h], changed if ADD
+layout(set = 0, binding = 1) readonly buffer Norms { ROW norms[]; };      // [hc][h]
+layout(set = 0, binding = 2) readonly buffer Inject { ROW inject[]; };    // [hc][k]
+layout(set = 0, binding = 3) writeonly buffer Next { float next_post[]; };  // [m][hc]
+#ifdef BF16
+layout(set = 0, binding = 4) writeonly buffer Xn { ROW16 xn[]; };  // [m][hc][h]
+#else
+layout(set = 0, binding = 4) writeonly buffer Xn { ROW xn[]; };
+#endif
+layout(set = 0, binding = 5) readonly buffer Y { ROW y[]; };          // [m][h], if ADD
+layout(set = 0, binding = 6) readonly buffer Post { float post[]; };  // [m][hc], if ADD
+
+const uint N = HC + HC * HC;  // squares[s], then share[s][gate]
+const uint KEPT = KEEP ? V * HC : 1;
+shared float by_subgroup[GROUP / LEAST_SUBGROUP][N];
+shared float total[N];
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, t = gl_WorkGroupID.x, h = p.h, row = t * HC * h;
+    vec4 keep[KEPT];
+    float sum[N], gate[HC];
+    EACH(i, N) sum[i] = 0.0;
+    EACH(s, HC) gate[s] = ADD ? post[t * HC + s] : 0.0;
+    EACH(i, V) {
+        const uint d = (i * GROUP + id) * 4;
+        const bool mine = d < h;
+        const uint at = mine ? d : 0, left = h - at;
+        vec4 v[HC], u = vec4(0.0);
+        EACH(s, HC) v[s] = READ(streams, row + s * h + at, left);
+        if (ADD) u = READ(y, t * h + at, left);
+        EACH(s, HC) {
+            const vec4 w = READ(norms, s * h + at, left);
+            vec4 to[HC];
+            EACH(r, HC) to[r] = READ(inject, (r * HC + s) * h + at, left);
+            if (ADD) {
+                v[s] = fma(u, vec4(gate[s]), v[s]);
+                if (mine) WRITE(streams, row + s * h + d, left, v[s]);
+            }
+            if (!mine) v[s] = vec4(0.0);
+            sum[s] += dot(v[s], v[s]);
+            v[s] *= w;
+            EACH(r, HC) sum[HC + s * HC + r] += dot(v[s], to[r]);
+            if (KEEP) keep[i * HC + s] = v[s];
+        }
+    }
+    EACH(i, N) sum[i] = subgroupAdd(sum[i]);
+    if (subgroupElect()) EACH(i, N) by_subgroup[gl_SubgroupID][i] = sum[i];
+    barrier();
+    if (id < N) {
+        float s = 0.0;
+        EACH(i, GROUP / LEAST_SUBGROUP) if (i < gl_NumSubgroups) s += by_subgroup[i][id];
+        total[id] = s;
+    }
+    barrier();
+    float by[HC];
+    EACH(s, HC) by[s] = inversesqrt(total[s] / float(h) + p.eps);
+    if (id < HC) {
+        float z = 0.0;
+        EACH(s, HC) z += total[HC + s * HC + id] * by[s];
+        next_post[t * HC + id] = sigmoid(z / float(HC), 2.0);
+    }
+    EACH(i, V) {
+        const uint d = (i * GROUP + id) * 4;
+        if (d < h) {
+            const uint left = h - d;
+            EACH(s, HC) {
+                const vec4 v = (KEEP ? keep[i * HC + s] : READ(streams, row + s * h + d, left) * READ(norms, s * h + d, left)) * by[s];
+#ifdef BF16
+                WRITE16(xn, row + s * h + d, left, to_bf16(v));
+#else
+                WRITE(xn, row + s * h + d, left, v);
+#endif
+            }
+        }
+    }
+}

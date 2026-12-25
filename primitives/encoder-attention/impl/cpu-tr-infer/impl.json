@@ -1,0 +1,16 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "For up to 48 rows of a head all logits, then their softmax, then the values, from copies of the head's keys and values, on one thread",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/exec/pipeline/stage_steps.rs at 7f35110d0: apply_2d_rope (here rotate) and the attention of run_encoder_block (attend). Kept from them: the formulas and the passes, that is sine and cosine of a float32 angle, the logits of all keys, exponentials relative to the largest, their sum in float64, and weights times values. New here: the loops, in C++. The original takes sine and cosine again for every head, a dot product for each pair of rows, one exponential after the other, and tests each pair for its window; here a head's keys and values are copied together, 6 queries by 64 keys are multiplied at a time, exponentials are vectors, and values are added up in groups. These loops follow kv-attention's cpu-avx512, by the same author. The original's split of the rows among threads was left out. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "rotate": {"dim": {"max": 1024}},
+    "attend": {}
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "cpu-neon",
+  "summary": "One thread of an Arm CPU, straight from the checkpoint's bytes: float32 products, and with bfloat16 weights bfdot and bfmmla where they are faster",
+  "backend": "cpu",
+  "requires": "AArch64; the bfloat16 instructions (FEAT_BF16, Armv8.6) are used where there are any, but not on Apple's cores",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (crates/tr-kernels/src/bf16_rows.rs, packed.rs and nvfp4_ordered.rs at 7f35110d0, MIT, the same copyright holder; not public, contributed by its copyright holder), from Rust to C++. Taken over: the rounding of the activations to one or two bfloat16, bfdot of several rows with them, and float32 products of widened rows where the CPU has no such instructions. Changed: sums start again every 256 columns; the last columns go through the same loop. New here: pairs of rows by pairs of tokens with bfmmla (tr-infer has bfdot only), panels of rows widened once for all tokens, mul with three bfloat16 for an activation, float16 weights.",
+  "ops": {
+    "mul": {"type": {"values": [0, 1, 30]}},
+    "mul_bf16": {"type": {"values": [30]}},
+    "mul_bf16x2": {"type": {"values": [30]}}
+  }
+}

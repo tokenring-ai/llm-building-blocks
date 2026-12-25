@@ -1,0 +1,16 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "Token after token, the static weights turned for 512 channels at a time, on one thread",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), conv_segment of crates/tr-model/src/exec/pipeline/attnres.rs at 038d46ce5: its formula and the order of its sums. New here: the loops, in C++ with AVX-512 and fused multiply-add. The original goes channel by channel through a copy of the history and all tokens; here nothing is copied, and the static weights are turned once, for 512 channels at a time. Left out: the copies of the history that let a rejected draft be taken back. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "static": {"taps": {"min": 2, "max": 8}},
+    "dynamic": {"taps": {"min": 2, "max": 8}}
+  }
+}

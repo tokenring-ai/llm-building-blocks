@@ -1,0 +1,17 @@
+{
+  "name": "cpu-neon",
+  "summary": "One thread of an Arm CPU, all six formats straight from the checkpoint's bytes: 4-bit weights as integers with sdot and smmla where the activations are integers or few, else rows decoded into float32",
+  "backend": "cpu",
+  "requires": "AArch64 with the 8-bit dot products (FEAT_DotProd: Armv8.4, or an option before that); the matrix products (FEAT_I8MM) are used where there are any",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (crates/tr-kernels/src/nvfp4_ordered.rs, ggml_neon.rs, code_strips_neon.rs, fp8_block.rs and mxfp8_rows.rs at 7f35110d0, MIT, the same copyright holder; not public, contributed by its copyright holder), from Rust to C++. Taken over: the table that turns 4-bit codes into the upper halves of float32 numbers, codes times 8-bit activations by sdot with the table of twice the E2M1 values, a sum by group before its scale, the rounding of the activations. tr-infer has NEON code for NVFP4 rows (16 at a time in float32, added in column order) and for MXFP4 with 8-bit activations (rows with Q8_0 ones, and strips packed beforehand); FP8 and MXFP8 are loops over single codes there. New here: 4-bit rows by three 8-bit digits, pairs of rows by pairs of tokens with smmla straight from the checkpoint's bytes, FP8 decoded by way of float16, panels decoded once for all tokens, NVFP4 activations kept as integers, mul_quant's and mul_mxfp8's rounding, and sums started again every 256 columns.",
+  "ops": {
+    "mul": {},
+    "mul_quant": {"format": {"values": [0, 1, 2, 3]}},
+    "mul_mxfp8": {"format": {"values": [4, 5]}},
+    "mul_q8x1": {"format": {"values": [4]}},
+    "mul_q8x2_own": {"format": {"values": [4]}}
+  }
+}

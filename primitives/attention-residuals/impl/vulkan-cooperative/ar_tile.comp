@@ -1,0 +1,186 @@
+#version 460
+// The gate's products for many tokens, on float16 cooperative matrices with float32 sums: `down` times the pairs, or with
+// -DGATE `forget` and `gain` times z, and the mix.
+//
+// A float16 has the digits of a bfloat16 but not its range, so each row's weights are multiplied by a power of two, chosen
+// anew for every STEP * 32 columns: the largest becomes 2^14 or more, and what is lost is below 2^-39 of it. A sum goes over
+// those columns; then the sums are scaled and added up in float32. Longer sums cost digits: NVIDIA's matrices add up less
+// exactly than float32 does.
+//
+// A workgroup is a tile of ROWS rows by TOKENS tokens; with -DGATE 16 rows of `forget` and the same 16 of `gain` take turns.
+// Its subgroups, four or eight, share the converted rows; each multiplies 16 * HIGH rows by 16 * GROUPS tokens. While a step is
+// multiplied, the weights of the next are on their way.
+//
+// Needs subgroups of exactly 32 and cooperative matrices of 16 x 16 by 16 x 16. Dispatch (ceil(n / ROWS), or with -DGATE
+// ceil(2 n / ROWS); ceil(m / TOKENS); reads * splits). Each split sums its share of the columns, and ar_round.comp adds them up.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x_id = 7) in;  // LANES
+layout(constant_id = 0) const bool ODD = true;   // k is odd
+layout(constant_id = 1) const bool TAIL = true;  // k is no multiple of 32
+layout(constant_id = 2) const uint GROUPS = 1;   // of 16 tokens a subgroup: 1 or 2
+layout(constant_id = 3) const uint ACROSS = 1;   // subgroups side by side along the tokens: 1, 2 or 4
+layout(constant_id = 4) const uint HIGH = 2;     // times 16 rows a subgroup: 1, 2 or 4. A tile has 64 or 128 rows
+layout(constant_id = 5) const uint PAD = 4;      // words between rows: 4 spreads the lanes over an AMD GPU's memory banks
+layout(constant_id = 6) const uint STEP = 2;     // groups of 32 columns converted at a time: 1 or 2; ROWS * STEP is at most 2 * LANES
+layout(constant_id = 7) const uint LANES = 128;  // 128 or 256
+layout(push_constant) uniform Push { uint n, k, m, h, dests, splits; } p;
+#include "weights.glsl"
+layout(set = 0, binding = 0) readonly buffer Parts { uint parts[]; };   // [reads][m / 16][k / 128][4][16 tokens][32 columns], 0 past the end of a row
+layout(set = 0, binding = 1) readonly buffer Scales { float scales[]; };  // [reads][m / 16][k / 128][16 tokens]
+#ifdef GATE
+layout(set = 0, binding = 2) readonly buffer Forget { uint forget[]; };   // [reads][n][k]
+layout(set = 0, binding = 3) readonly buffer Gain { uint gain[]; };       // [reads][n][k]
+layout(set = 0, binding = 4) readonly buffer Dest { float dest[]; };      // [dests][m][n]
+layout(set = 0, binding = 5) readonly buffer Msg { float msg[]; };        // [reads][m][n]
+layout(set = 0, binding = 6) writeonly buffer Merged { float merged[]; };  // [reads][m][n]
+#else
+layout(set = 0, binding = 2) readonly buffer Weights { uint words[]; };   // [reads][n][k]
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };           // [reads][splits][m][n]
+#endif
+
+const uint ROWS = LANES / 32 / ACROSS * 16 * HIGH, TOKENS = 16 * GROUPS * ACROSS;
+const uint UNITS = ROWS * STEP > LANES ? ROWS * STEP / LANES : 1;  // groups that an invocation converts; two of a row are in one or in neighbours
+const bool IDLE = ROWS * STEP < LANES;           // some invocations have none
+#ifdef GATE
+const uint MATS = 2;
+#else
+const uint MATS = 1;
+#endif
+const uint PITCH = STEP * 16 + PAD;    // words of a converted row
+
+shared uint code[2 * ROWS * PITCH];
+shared float row_scale[2 * ROWS];  // what a step's sums are multiplied with
+shared float number[256];
+
+#define MATRIX(R, C, USE) coopmat<float16_t, gl_ScopeSubgroup, R, C, gl_MatrixUse##USE>
+#define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+const uint OWN = 8;  // elements of a 16 x 16 matrix an invocation of 32 holds
+
+struct Raw { uint q[16]; };  // 32 columns of a row
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, sg = gl_SubgroupID, segments = (p.k + 127) / 128;
+    // Which elements of a matrix an invocation holds is not specified: ask, with a matrix of the elements' numbers.
+    number[id] = float(id);
+    if (LANES == 128) number[128 + id] = float(128 + id);
+    barrier();
+    SUMS numbers;
+    coopMatLoad(numbers, number, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    uint er[OWN], ec[OWN];
+    [[unroll]] for (uint e = 0; e < OWN; ++e) {
+        er[e] = uint(numbers[e]) / 16;
+        ec[e] = uint(numbers[e]) % 16;
+    }
+
+    const uint r0 = gl_WorkGroupID.x * (ROWS / MATS), z = gl_WorkGroupID.z, read = z / p.splits, split = z % p.splits;
+    uint mine[UNITS], part[UNITS], row[UNITS];  // what it converts of a step: group `part` of row `mine`
+    [[unroll]] for (uint u = 0; u < UNITS; ++u) {
+        mine[u] = (id * UNITS + u) / STEP;
+        part[u] = (id * UNITS + u) % STEP;
+        row[u] = (read * p.n + min(r0 + mine[u] / (16 * MATS) * 16 + mine[u] % 16, p.n - 1)) * p.k;
+    }
+    const uint rows = sg / ACROSS * 16 * HIGH, g0 = gl_WorkGroupID.y * GROUPS * ACROSS + sg % ACROSS * GROUPS, groups = (p.m + 15) / 16;
+    const uint first = segments * split / p.splits, last = segments * (split + 1) / p.splits;
+
+    float sum[HIGH][GROUPS][OWN];
+    [[unroll]] for (uint h = 0; h < HIGH; ++h)
+        [[unroll]] for (uint g = 0; g < GROUPS; ++g)
+            [[unroll]] for (uint e = 0; e < OWN; ++e) sum[h][g][e] = 0.0;
+
+#ifdef GATE
+#define WORD(u, c) (mine[u] / 16 % 2 == 0 ? PAIR_BITS(forget, row[u], c) : PAIR_BITS(gain, row[u], c))
+#else
+#define WORD(u, c) PAIR_BITS(words, row[u], c)
+#endif
+#define LOAD(C)                                 \
+    [[unroll]] for (uint u = 0; u < UNITS; ++u) \
+        [[unroll]] for (uint i = 0; i < 16; ++i) raw[u].q[i] = (C) + 32 * part[u] < p.k && mine[0] < ROWS ? WORD(u, (C) + 32 * part[u] + 2 * i) : 0;
+#define CONVERT(STAGE)                                                                                                                  \
+    if (!IDLE || mine[0] < ROWS) {                                                                                                      \
+        vec2 v[UNITS][16];                                                                                                              \
+        uint top = 0;                                                                                                                   \
+        [[unroll]] for (uint u = 0; u < UNITS; ++u)                                                                                     \
+            [[unroll]] for (uint i = 0; i < 16; ++i) {                                                                                  \
+                v[u][i] = two(raw[u].q[i]);                                                                                             \
+                const uvec2 size = floatBitsToUint(v[u][i]) & 0x7fffffffu;                                                              \
+                top = max(top, max(size.x, size.y));                                                                                    \
+            }                                                                                                                           \
+        if (STEP > UNITS) top = max(top, subgroupShuffleXor(top, 1));                                                                   \
+        const bool bad = top >= 0x7f800000u;                                                                                            \
+        const int up = clamp(141 - int(top >> 23), -126, 126);                                                                          \
+        const float by = uintBitsToFloat(uint(127 + up) << 23);                                                                         \
+        [[unroll]] for (uint u = 0; u < UNITS; ++u)                                                                                     \
+            [[unroll]] for (uint i = 0; i < 16; ++i)                                                                                    \
+                code[((STAGE) * ROWS + mine[u]) * PITCH + part[u] * 16 + i] = bad ? 0 : packHalf2x16(v[u][i] * by);                     \
+        if (part[0] == 0) row_scale[(STAGE) * ROWS + mine[0]] = uintBitsToFloat(bad ? 0x7fc00000u : uint(127 - up) << 23);              \
+    }
+    // Rows are often a power of two apart, so tiles that read the same columns would all wait for one memory channel: each
+    // begins at another segment.
+    const uint count = last - first, start = gl_WorkGroupID.x % count;
+    Raw raw[UNITS];
+    LOAD((first + start) * 128)
+    CONVERT(0)
+    uint now = 0;
+    for (uint i = 0; i < count; ++i) {
+        const uint s = first + (start + i) % count, after = first + (start + i + 1) % count;
+        [[unroll]] for (uint q = 0; q < 4 / STEP; ++q) {
+            const uint next = q + 1 == 4 / STEP ? after * 128 : s * 128 + (q + 1) * STEP * 32;
+            LOAD(next)
+            barrier();
+            SUMS c[HIGH][GROUPS];
+            [[unroll]] for (uint h = 0; h < HIGH; ++h)
+                [[unroll]] for (uint g = 0; g < GROUPS; ++g)
+                    c[h][g] = SUMS(0.0);
+            [[unroll]] for (uint i = 0; i < 2 * STEP; ++i) {  // 16 columns each
+                MATRIX(16, 16, A) w[HIGH];
+                [[unroll]] for (uint h = 0; h < HIGH; ++h)
+                    coopMatLoad(w[h], code, (now * ROWS + rows + 16 * h) * PITCH + i * 8, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint g = 0; g < GROUPS; ++g) {
+                    const uint at = ((read * groups + min(g0 + g, groups - 1)) * segments + s) * 4 + q * STEP + i / 2;
+                    MATRIX(16, 16, B) x;
+                    coopMatLoad(x, parts, at * 256 + i % 2 * 8, 16, gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (uint h = 0; h < HIGH; ++h) c[h][g] = coopMatMulAdd(w[h], x, c[h][g]);
+                }
+            }
+            [[unroll]] for (uint g = 0; g < GROUPS; ++g)
+                [[unroll]] for (uint e = 0; e < OWN; ++e) {
+                    const float scale = scales[((read * groups + min(g0 + g, groups - 1)) * segments + s) * 16 + ec[e]];
+                    [[unroll]] for (uint h = 0; h < HIGH; ++h) {
+                        const float v = c[h][g][e];
+                        // One scale after the other: their product may be too small or too large for a float32.
+                        sum[h][g][e] = fma(v * scale, row_scale[now * ROWS + rows + 16 * h + er[e]], sum[h][g][e]);
+                    }
+                }
+            now ^= 1;
+            CONVERT(now)
+        }
+    }
+#ifdef GATE
+    [[unroll]] for (uint h = 0; h < HIGH; h += 2)
+        [[unroll]] for (uint e = 0; e < OWN; ++e) {
+            const uint r = r0 + rows / 2 + 8 * h + er[e];
+            if (r >= p.n) continue;
+            [[unroll]] for (uint g = 0; g < GROUPS; ++g) {
+                const uint t = (g0 + g) * 16 + ec[e], at = (read * p.m + t) * p.n + r;
+                if (t < p.m)
+                    merged[at] = (1.0 - tanh(sum[h][g][e])) * dest[((p.dests == 1 ? 0 : read) * p.m + t) * p.n + r] + tanh(sum[h + 1][g][e]) * msg[at];
+            }
+        }
+#else
+    [[unroll]] for (uint h = 0; h < HIGH; ++h)
+        [[unroll]] for (uint e = 0; e < OWN; ++e) {
+            const uint r = r0 + rows + 16 * h + er[e];
+            if (r >= p.n) continue;
+            [[unroll]] for (uint g = 0; g < GROUPS; ++g) {
+                const uint t = (g0 + g) * 16 + ec[e];
+                if (t < p.m) y[(z * p.m + t) * p.n + r] = sum[h][g][e];
+            }
+        }
+#endif
+}

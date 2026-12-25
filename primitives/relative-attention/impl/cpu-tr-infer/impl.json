@@ -1,0 +1,16 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "All logits, then their softmax, then the values, for a few tokens at a time on one thread; straight from the cache for up to 8 queries a cache head, from float32 copies for more",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/exec/pipeline/attn_rel.rs at 038d46ce5: the steps QkClip and KvAppend (here prepare) and RelBiasAttend (attend), with l2_clip, log_scale and rms_normalize of crates/tr-kernels/src/attnres.rs. Kept from them: the passes and the arithmetic, that is the bias profile of a head over the distance, the logits of all positions, exponentials relative to the largest, their sum, the values, and the sink and the gate at the end. New here: the loops, in C++. The original reads the cache once for every head of every token and takes exponentials one by one; here the queries that share a head of the cache share its rows, exponentials are vectors, and values are added up in groups. The loops over the cache follow kv-attention's cpu-avx512, by the same author. The original's split of one head among several threads was left out. The rule by which Q8_0 is written is llama.cpp's, as described in kv-cache-quant; no code was taken. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {},
+    "prepare": {}
+  }
+}

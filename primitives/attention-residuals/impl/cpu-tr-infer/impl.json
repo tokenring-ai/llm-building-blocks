@@ -1,0 +1,15 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "Two passes over the sources side by side; the merge's gate on AVX-512 BF16 for few tokens and on AMX for many",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512 F, BW, VL and BF16; AMX-BF16 (Linux) for the fast path of merge_bf16 for many tokens",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 038d46ce5 (MIT), translated from Rust to C++: crates/tr-kernels/src/attnres.rs (the read, the gate's input and the mix), elem.rs (sums of products, RMS norm) and, for the order of the steps, crates/tr-model/src/exec/pipeline/attnres.rs. New here: a read goes over all its sources side by side and puts their normalisation into the weights, where the original writes the normalised sources to memory first; the length of the result comes from the same pass as the result; tanh with AVX-512, where the original calls the C library for each channel; the gate's products in bfloat16, up to 4 tokens with 16 rows at a time and the mix in the same loop, beyond that with this repository's port of tr-infer's bfloat16 products (dense-matmul/impl/cpu-tr-infer, copied unchanged), where the original widens the matrices to float32; any width and rank, and 16 sources instead of 8. Left out: the division into jobs for threads. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "read": {"n_src": {"min": 1, "max": 16}},
+    "read_norm": {"n_src": {"min": 1, "max": 16}},
+    "merge_bf16": {"n_src": {"min": 1, "max": 16}}
+  }
+}

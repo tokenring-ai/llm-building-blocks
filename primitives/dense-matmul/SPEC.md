@@ -113,3 +113,9 @@ reading the matrix from memory, whatever the operation. The CPU reads most of th
 For batches with bfloat16 weights, `mul` costs 1.4 to 3 times as much as `mul_bf16` from 16 tokens on: both implementations
 then multiply three bfloat16 for each activation. For float32 and float16 weights they have no such units, and from 64 tokens
 on `mul` takes 5 to 10 times as long with these as `mul_bf16` does.
+
+**On an NVIDIA Thor the times at 4096 x 4096 have two levels**, up to 2.5 times apart, and one program stays on one of them for a
+given case. That matrix is about as large as the card's cache, and the level probably follows from where it lies in memory. In eight
+runs of `cuda-tcgen05`, in microseconds: `mul` with one activation 39 to 41 twice and 100 to 105 six times; `mul_bf16` with 4
+activations 41 or 42 four times and 135 to 142 four times; with 256 the spread was 5% (`mul`) to 17%. The recorded times are from
+one run. Compare implementations there over several runs, or with a larger matrix.

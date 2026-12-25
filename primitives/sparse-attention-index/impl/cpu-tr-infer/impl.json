@@ -1,0 +1,15 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "Exact float32 on one thread, for indexers of few heads: one dot product a head and key, six keys against four heads at a time. From about 16 heads cpu-avx512 is faster",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F and BMI2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/exec/pipeline/dsa_mqa.rs (the index of dsa_mqa_batch) with dot of crates/tr-kernels/src/elem.rs, both at 7f35110d0, translated from Rust to C++: one dot product along the channels for every head and key. Changed: six keys against four heads at a time, keys in chunks that several tokens share, and a prefetch. The choice of the k best is that of cpu-avx512, written for this repository, where the original sorts pairs of score and position partly. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "score": {},
+    "select": {},
+    "index": {}
+  }
+}

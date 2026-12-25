@@ -121,7 +121,8 @@ __device__ __forceinline__ void token(const GatedDeltaNetArgs& a, int t, int col
     bool low = false;
 #pragma unroll
     for (int i = 0; i < 1; ++i) {
-        fade[i] *= 1.f + expm1f(x.g[i]);  // near 1, where errors add up over many tokens, better than expf
+        // expm1f near 1, where errors add up over many tokens; where much is forgotten the sum would lose digits
+        fade[i] *= x.g[i] > -0.5f ? 1.f + expm1f(x.g[i]) : expf(x.g[i]);
         low |= fade[i] < FADED;
     }
     if (__builtin_amdgcn_ballot_w32(low)) {

@@ -1,0 +1,64 @@
+{
+ "implementation": "cpu-neon",
+ "source_sha256": "feb93085c6fa2a50b9d18f9e76259ee9653151cc07026fef104bfd7d6f3479b9",
+ "date": "2026-12-24",
+ "hardware": {
+  "cpu": "Apple M5 Ultra"
+ },
+ "largest_error": {
+  "delta": {
+   "y": 1.073146798481476e-06,
+   "state": 9.708472420992629e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "delta",
+   "params": {
+    "m": 1,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 512,
+   "median_us": 67.025,
+   "min_us": 66.967,
+   "max_us": 67.109
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 16,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 64,
+   "median_us": 514.643,
+   "min_us": 513.864,
+   "max_us": 515.133
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 64,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 16,
+   "median_us": 2105.359,
+   "min_us": 2104.268,
+   "max_us": 2154.495
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 512,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 2,
+   "median_us": 17438.417,
+   "min_us": 17388.312,
+   "max_us": 17501.146
+  }
+ ]
+}

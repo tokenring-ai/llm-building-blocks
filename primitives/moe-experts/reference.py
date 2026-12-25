@@ -7,12 +7,14 @@ import numpy as np
 
 SOFTMAX, SIGMOID = 0, 1
 
-# `type`: ggml's numbers for GGUF blocks (../quantized-matmul), and these two
-BF16, NVFP4 = 30, 100
+# `type`: ggml's numbers for GGUF blocks (../quantized-matmul), bfloat16, 100 + `format` of ../float-quant-matmul, and 200 +
+# `format` of ../integer-matmul
+BF16, NVFP4, FP8_EXPERT, FP8_ROW, FP8_BLOCK, MXFP4 = 30, 100, 101, 102, 103, 104
+AWQ, GPTQ, CT_PACKED, CT_INT8, MLX = 200, 201, 202, 203, 204
 
-# The weights are decoded, and activations rounded to NVFP4, as in the two matrix products beside this.
+# The weights are decoded, and activations rounded to NVFP4, as in the matrix products beside this.
 beside = lambda name: runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1] / name / "reference.py"))
-decode, FLOAT_QUANT = beside("quantized-matmul")["decode"], beside("float-quant-matmul")
+decode, FLOAT_QUANT, INTEGER = beside("quantized-matmul")["decode"], beside("float-quant-matmul"), beside("integer-matmul")
 
 
 def sigmoid(v):
@@ -54,7 +56,26 @@ def matrix(p, t, name, e):
     if p["type"] == NVFP4:
         parts = {"W": w, "scale": own(t[name + "_scale"]), "global_scale": own(t[name + "_global"])}
         return FLOAT_QUANT["decode"]({"n": rows, "k": cols, "format": FLOAT_QUANT["NVFP4"]}, parts)
+    if p["type"] >= AWQ:
+        q = {"n": rows, "k": cols, "bits": p["bits"], "group": p["group"] or cols, "format": p["type"] - AWQ, "scale_type": p["scale_type"]}
+        parts = {"W": w, "scales": own(t[name + "_scale"])}
+        if p["type"] == MLX:
+            parts["biases"] = own(t[name + "_bias"])
+        elif p["zeros"]:
+            parts["zeros"] = own(t[name + "_zero"])
+        return INTEGER["weights"]({**q, "zeros": p["zeros"], "order": 0}, parts)
+    if p["type"] > NVFP4:
+        return FLOAT_QUANT["decode"]({"n": rows, "k": cols, "format": p["type"] - NVFP4}, {"W": w, "scale": own(t[name + "_scale"])})
     return decode(p["type"], w, rows, cols)
+
+
+def activation(p, project):
+    """What `down` gets: silu(gate) * up, or with `act` 1 the clamped squared ReLU of up alone. `project` gives a projection of the inputs."""
+    up = project("up")
+    if p.get("act"):
+        return (p["limit"] * np.tanh(np.maximum(up, 0) / p["limit"])) ** 2
+    gate = project("gate")
+    return gate * sigmoid(gate) * up
 
 
 def experts(p, t):
@@ -63,9 +84,8 @@ def experts(p, t):
     for e in range(p["n"]):
         token, pick = np.nonzero(idx == e)  # an idx that is no expert is never equal to one: it adds nothing
         if len(token):
-            gate = x[token] @ matrix(p, t, "gate", e).T
-            up = x[token] @ matrix(p, t, "up", e).T
-            down = (gate * sigmoid(gate) * up) @ matrix(p, t, "down", e).T
+            f = activation(p, lambda name: x[token] @ matrix(p, t, name, e).T)
+            down = f @ matrix(p, t, "down", e).T
             np.add.at(y, token, weight[token, pick][:, None] * down)
     return {"y": y}
 
@@ -95,4 +115,28 @@ def experts_quant(p, t):
     return {"y": y}
 
 
-OPS = {"route": route, "experts": experts, "experts_quant": experts_quant}
+def f16(v):
+    """The nearest float32, then the nearest float16."""
+    return v.astype(np.float32).astype(np.float16).astype(np.float64)
+
+
+def scaled_f16(v):
+    """Rows rounded to float16 after a power of two brought their largest value into [2^13, 2^14)."""
+    peak = abs(v).max(axis=1, keepdims=True)
+    e = np.where(peak > 0, np.frexp(peak)[1] - 14, 0)
+    return np.ldexp(f16(np.ldexp(v, -e)), e)
+
+
+def experts_f16(p, t):
+    x, idx, weight = scaled_f16(t["x"]), t["idx"], t["weight"]
+    y = np.zeros((p["m"], p["h"]))
+    for e in range(p["n"]):
+        token, pick = np.nonzero(idx == e)
+        if len(token):
+            f = activation(p, lambda name: x[token] @ f16(matrix(p, t, name, e)).T)
+            down = scaled_f16(f) @ f16(matrix(p, t, "down", e)).T
+            np.add.at(y, token, weight[token, pick][:, None] * down)
+    return {"y": y}
+
+
+OPS = {"route": route, "experts": experts, "experts_quant": experts_quant, "experts_f16": experts_f16}

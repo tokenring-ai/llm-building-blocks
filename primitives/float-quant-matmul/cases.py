@@ -96,6 +96,9 @@ def mx_tensors(op, p, rng):
     if m > 2:
         x[m // 2] = 0
         x[m - 1, : k // 64 * 32] = 0
+    if p.get("far"):  # tiny activations with the largest scales whose weights float32 still holds: products of ordinary size
+        top = 251 if format == MXFP4 else 245
+        t["scale"] = np.clip(scale.astype(int) + top - int(scale.max()), 200, top).astype(np.uint8)
     t["x"] = x
     return finish(t)
 
@@ -234,6 +237,8 @@ TESTS += (
     # reach 4.5e-6 with MXFP8, for they round toward zero. A plain float32 sum stays below 6e-7.
     + [mx("mul_mxfp8", f, 1024, 8192, 1536, 0.5, real=1) for f in (MXFP4, MXFP8)]
 )
+TESTS += [(op, {**p, "far": 1}) for op, p in (mx(op, f, 100, 1280, m, gain=1e-30, peak=1.0) for op, f in MX[:2] for m in (1, 2, 5, 20, 70))]
+TESTS += [case("mul", f, 100, 1277, m, nan=1) for f in FORMATS[1:] for m in (1, 3, 20)]  # NaN in what is left after whole vectors
 BENCH = (  # FP8 per tensor or per row takes about as long as by blocks; mul_quant per row reads x twice
     [case(op, f, 4096, 4096, m) for op in OPS for f in (NVFP4, FP8_BLOCK) for m in (1, 16, 256)]
     + [case("mul_quant", FP8_ROW, 4096, 4096, 16)]

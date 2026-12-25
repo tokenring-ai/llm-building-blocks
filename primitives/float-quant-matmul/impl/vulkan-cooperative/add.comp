@@ -1,10 +1,17 @@
 #version 460
 // Adds up the splits of tile.comp. A NaN is told by its bits: arithmetic with it need not keep it.
 // Dispatch (ceil(n / 256), m).
+#ifdef MX
+#extension GL_GOOGLE_include_directive : require
+#endif
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Push { uint n, m, splits; } p;
 layout(set = 0, binding = 0) readonly buffer Part { uint part[]; };  // [splits][m][n]
 layout(set = 0, binding = 1) writeonly buffer Y { uint y[]; };       // [m][n]
+#ifdef MX
+layout(set = 0, binding = 2) readonly buffer Peak { float peak[]; };  // [m], from peaks.comp
+#include "lift.glsl"
+#endif
 
 void main() {
     const uint r = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
@@ -16,5 +23,9 @@ void main() {
         nan = nan || v == 0x7fc00000u;
         s += nan ? 0.0 : uintBitsToFloat(v);
     }
+#ifdef MX
+    y[t * p.n + r] = nan ? 0x7fc00000u : lowered(s, lift_of(peak[t]));
+#else
     y[t * p.n + r] = nan ? 0x7fc00000u : floatBitsToUint(s);
+#endif
 }

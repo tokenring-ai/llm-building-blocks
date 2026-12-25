@@ -1,0 +1,13 @@
+{
+  "name": "cuda-tcgen05",
+  "summary": "mul_quant with NVFP4 weights on NVIDIA Thor: FP4 products of 128 x 128 x 64 on the 5th generation of tensor cores, fed by the copy engine; float16 blocks for a few tokens with a small matrix",
+  "backend": "cuda",
+  "requires": "NVIDIA Thor (compute capability 11.0); compiled for sm_110a, by CUDA 13.0 or later. Not built for other GPUs",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 7f35110d0 (MIT), files of crates/tr-model/src/cuda: nvfp4_tcgen05_ptx.cuh (nvfp4_dense_tcgen05_kernel, tcgen05_splitk_reduce_kernel, the instructions and descriptors) and, for a few tokens, w4a4_gemv and w4a4_quantize_swizzled of nvfp4_resident_block.cuh, block_dot of nvfp4_moe_m1.cuh. Changed: the tensor cores start a new sum every 512 or 1536 columns, where the original keeps one for all and drifts past the bound; results are float32, not rounded to bfloat16; three tiles of sums in tensor memory, and tiles of 128 rows only, where the original has 256 for large batches (no faster here); one kernel for every k, whose last tile is filled up with zeros, where the original wants a multiple of 128; any n; the copy engine brings only as many rows of activations as there are, not always 128; the tiles for few tokens, too, unless the matrix is small, where the original has them from 9 tokens on; activations are rounded in the order of operations of mul_quant. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul_quant": {"format": {"values": [0]}}
+  }
+}

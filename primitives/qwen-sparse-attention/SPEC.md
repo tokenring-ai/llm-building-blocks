@@ -147,6 +147,10 @@ about float32 precision. No `|q'|` may reach 65,520, where float16 ends.
 | Qwen3.8-Flash-Next | 4 | 128 | 4 | 2,048 | 24 / 2 / 256 |
 | Qwen4-35B-A3B | 4 | 128 | 4 | 2,048 | 16 / 2 / 256 |
 
+`attend` also serves Mistral Large 5, whose sparse attention has one key and value head for all query heads (`heads` / `kv_heads` / `dim`
+32 / 1 / 256 in Flash, 16 / 1 / 256 in Nano) and no rotary embedding. It chooses 2,048 single positions with
+[`sparse-attention-index`](../sparse-attention-index/SPEC.md), so its lists have `k` places.
+
 - **`fill`.** Transformers and vLLM take `k / ratio` whole blocks and the tail: `fill = 0`. llama.cpp's first version
   took the best `k + ratio - 1` *positions*, the tail among them, which gives a token with a shorter tail some positions of one block
   more; it was changed as a fault later. tr-infer does the same as that first version: `fill = 1`. With `ratio = 4` the two

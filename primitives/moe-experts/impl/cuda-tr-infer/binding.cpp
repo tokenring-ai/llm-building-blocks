@@ -48,17 +48,25 @@ struct Stack {
     MoeStack view() const { return {data.p, scale.p, global.p}; }
 };
 
+bool has(const lbb_case& c, const char* name) {
+    for (int i = 0; i < c.n_params; ++i)
+        if (!std::strcmp(c.params[i].name, name)) return true;
+    return false;
+}
+
 struct State {
     int device, m, n, k, h, ffn, type = 100;
-    bool quant;
+    bool quant, f16, strips = false;
+    moe_strips::Weights coded{};
+    float limit = 0;  // of the clamped squared ReLU; 0: SwiGLU
     Stack gate, up, down;
     Buffer<float> weight, x, y, x_scale, f_scale;
     Buffer<int> idx;
     Buffer<uint8_t> scratch;
     cudaStream_t stream = nullptr;
 
-    State(const lbb_case& c, int dev) : device(dev), quant(!std::strcmp(c.op, "experts_quant")) {
-        if (!quant && std::strcmp(c.op, "experts")) throw lbb::Unsupported(std::string("no operation ") + c.op);
+    State(const lbb_case& c, int dev) : device(dev), quant(!std::strcmp(c.op, "experts_quant")), f16(!std::strcmp(c.op, "experts_f16")) {
+        if (!quant && !f16 && std::strcmp(c.op, "experts")) throw lbb::Unsupported(std::string("no operation ") + c.op);
         int cards = 0;
         if (cudaGetDeviceCount(&cards) != cudaSuccess || device >= cards) throw lbb::Unavailable("no CUDA device " + std::to_string(device));
         check(cudaSetDevice(device), "cudaSetDevice");
@@ -75,14 +83,28 @@ struct State {
             static const int blocks[][3] = {{2, 32, 18},   {3, 32, 20},    {6, 32, 22},    {7, 32, 24},    {8, 32, 34},   {10, 256, 84},
                                             {11, 256, 110}, {12, 256, 144}, {13, 256, 176}, {14, 256, 210}, {30, 16, 32}, {100, 16, 8}};
             columns = 0;
+            strips = type > 100;
             for (const auto& b : blocks)
-                if (b[0] == type) columns = b[1], bytes = b[2];
+                if (b[0] == type && !f16) columns = b[1], bytes = b[2];
+            if (strips) {
+                coded.type = type;
+                if (moe_strips::is_integer(type)) {
+                    coded.bits = int(lbb::param(c, "bits")), coded.group = int(lbb::param(c, "group"));
+                    coded.scale_type = moe_strips::Number(int(lbb::param(c, "scale_type"))), coded.zeros = lbb::param(c, "zeros") != 0 && type != moe_strips::MLX;
+                }
+                columns = moe_strips::supported(moe_strips::Layout(coded, h, ffn)) && moe_strips::supported(moe_strips::Layout(coded, ffn, h)) ? 32 : 0;
+            }
             if (!columns) throw lbb::Unsupported("no type " + std::to_string(type));
         }
         if (n > 512) throw lbb::Unsupported("at most 512 experts");
         if (h < 1 || ffn < 1 || h % columns || ffn % columns) throw lbb::Unsupported("h or ffn is not a whole number of blocks");
+        if (has(c, "act") && lbb::param(c, "act") != 0) {
+            limit = float(lbb::param(c, "limit"));
+            if (type <= 100 || lbb::param(c, "act") != 1 || !(limit > 0)) throw lbb::Unsupported("no such activation for this type");
+        }
         const size_t weights = size_t(n) * h * ffn, picks = size_t(m) * k;
         const auto load = [&](Stack& s, const std::string& name) {
+            if (strips) return pack(c, s, name);
             const size_t size = weights / columns * bytes;
             if (type == 30) {
                 const uint16_t* bits = lbb::input<uint16_t>(c, name.c_str(), int64_t(weights));
@@ -95,14 +117,46 @@ struct State {
                 s.global.load(lbb::input(c, (name + "_global").c_str(), n), n);
             }
         };
-        load(gate, "gate"), load(up, "up"), load(down, "down");
+        if (limit == 0) load(gate, "gate");
+        load(up, "up"), load(down, "down");
         if (quant) x_scale.load(lbb::input(c, "x_scale", n), n), f_scale.load(lbb::input(c, "f_scale", n), n);
         idx.load(lbb::input<int32_t>(c, "idx", int64_t(picks)), picks);
         weight.load(lbb::input(c, "weight", int64_t(picks)), picks);
         x.load(lbb::input(c, "x", int64_t(m) * h), size_t(m) * h);
         y.alloc(size_t(m) * h);
-        scratch.alloc(quant ? moe_tr_experts_quant_scratch(n, k, h, ffn, m) : moe_tr_experts_scratch(n, k, h, ffn, m));
+        scratch.alloc(strips  ? moe_tr_experts_strips_scratch(n, k, h, ffn, m, f16)
+                      : quant ? moe_tr_experts_quant_scratch(n, k, h, ffn, m) : moe_tr_experts_scratch(n, k, h, ffn, m));
         check(cudaStreamCreate(&stream), "cudaStreamCreate");
+    }
+    // From a checkpoint's tensors to strips on the card.
+    void pack(const lbb_case& c, Stack& s, const std::string& name) {
+        using namespace moe_strips;
+        const Layout l = name == "down" ? Layout(coded, h, ffn) : Layout(coded, ffn, h);
+        const Strips to(l);
+        const int64_t weights = int64_t(n) * h * ffn, rows = int64_t(n) * l.rows, blocks = rows * to.groups;
+        const std::string scale = name + "_scale", zero = name + "_zero", bias = name + "_bias";
+        const auto numbers = [&](const std::string& tensor) -> const void* {
+            if (coded.scale_type == F32) return lbb::input(c, tensor.c_str(), blocks);
+            return lbb::input<uint16_t>(c, tensor.c_str(), blocks);
+        };
+        Checkpoint from{};
+        if (type < MXFP4) {
+            from.codes = lbb::input<uint8_t>(c, name.c_str(), weights);
+            from.scales = lbb::input(c, scale.c_str(), type == FP8_EXPERT ? n : type == FP8_ROW ? rows : int64_t(n) * ((l.rows + 127) / 128) * to.groups);
+        } else if (type == MXFP4) {
+            from.codes = lbb::input<uint8_t>(c, name.c_str(), weights / 2);
+            from.scales = lbb::input<uint8_t>(c, scale.c_str(), blocks);
+        } else {
+            if (type == CT_INT8) from.codes = lbb::input<int8_t>(c, name.c_str(), weights);
+            else from.codes = lbb::input<int32_t>(c, name.c_str(), weights * coded.bits / 32);
+            from.scales = numbers(scale);
+            if (type == MLX) from.biases = numbers(bias);
+            if (coded.zeros && type == CT_INT8) from.zeros = lbb::input<int8_t>(c, zero.c_str(), blocks);
+            else if (coded.zeros) from.zeros = lbb::input<int32_t>(c, zero.c_str(), blocks * coded.bits / 32);
+        }
+        std::vector<uint8_t> packed(packed_bytes(l, n));
+        moe_strips::pack(l, n, from, packed.data());
+        s.data.load(packed.data(), packed.size());
     }
     ~State() {
         if (stream) cudaStreamDestroy(stream);
@@ -111,8 +165,9 @@ struct State {
         check(cudaSetDevice(device), "cudaSetDevice");
         const MoeStack g = gate.view(), u = up.view(), d = down.view();
         for (int i = 0; i < reps; ++i)
-            if (quant ? moe_tr_experts_quant(&g, &u, &d, x_scale.p, f_scale.p, n, h, ffn, idx.p, weight.p, k, x.p, m, y.p, scratch.p, stream)
-                      : moe_tr_experts(type, &g, &u, &d, n, h, ffn, idx.p, weight.p, k, x.p, m, y.p, scratch.p, stream))
+            if (strips ? moe_tr_experts_strips(&coded, g.data, u.data, d.data, n, h, ffn, idx.p, weight.p, k, x.p, m, limit, f16, y.p, scratch.p, stream)
+                : quant ? moe_tr_experts_quant(&g, &u, &d, x_scale.p, f_scale.p, n, h, ffn, idx.p, weight.p, k, x.p, m, y.p, scratch.p, stream)
+                        : moe_tr_experts(type, &g, &u, &d, n, h, ffn, idx.p, weight.p, k, x.p, m, y.p, scratch.p, stream))
                 throw std::runtime_error(moe_tr_error());
         check(cudaStreamSynchronize(stream), "run");
     }

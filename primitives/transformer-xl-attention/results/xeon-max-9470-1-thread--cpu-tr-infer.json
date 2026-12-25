@@ -1,0 +1,108 @@
+{
+ "implementation": "cpu-tr-infer",
+ "source_sha256": "3b5046d96105bc6ebcc454c34fabec7d24a7aadd3162171a79cec284b93eb1a5",
+ "date": "2026-12-24",
+ "hardware": {
+  "cpu": "Intel(R) Xeon(R) CPU Max 9470"
+ },
+ "largest_error": {
+  "attend": {
+   "short": 3.2270429814964295e-07,
+   "y": 2.927483266636897e-07,
+   "long": 6.237591489120602e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "attend",
+   "params": {
+    "n": 125,
+    "valid": 125,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 64,
+   "median_us": 397.314,
+   "min_us": 395.411,
+   "max_us": 401.888
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 375,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 8,
+   "median_us": 3054.189,
+   "min_us": 3049.371,
+   "max_us": 3074.763
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 200,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 32,
+   "median_us": 1063.748,
+   "min_us": 1062.719,
+   "max_us": 1069.237
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1500,
+    "valid": 1500,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 1,
+   "median_us": 43158.637,
+   "min_us": 43088.327,
+   "max_us": 43313.035
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 125,
+    "valid": 125,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 32,
+   "median_us": 840.504,
+   "min_us": 836.158,
+   "max_us": 843.098
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 375,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 4,
+   "median_us": 5809.275,
+   "min_us": 5783.004,
+   "max_us": 5836.097
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1500,
+    "valid": 1500,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 1,
+   "median_us": 89420.57,
+   "min_us": 89283.021,
+   "max_us": 89661.476
+  }
+ ]
+}

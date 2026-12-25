@@ -5,7 +5,10 @@
 //
 // - One token: `rows_f32`, float32 multiply-adds that take the float16 weight as it is. A wave takes 8 rows of W.
 // - More: `tile`, float16 x float16 -> float32. For `mul` each activation is the sum of two float16 (`prepare`), so
-//   two products a tile; for `mul_quant` the rounded activation is one, NVFP4's FP8 scale included.
+//   two products a tile; for `mul_quant` and `mul_mxfp8` the rounded activation is one, NVFP4's FP8 scale included.
+//
+// The scales of the MX formats reach too far for a float16. There the codes alone are the operands, and each sum
+// over 32 columns is multiplied by its scale.
 //
 // The instruction rounds its float32 sums. So each sum over 128 columns starts at zero, and the sums are added in
 // float32.
@@ -17,7 +20,9 @@
 
 namespace {
 
-enum { NVFP4 = FQM_NVFP4, FP8_TENSOR = FQM_FP8_TENSOR, FP8_ROW = FQM_FP8_ROW, FP8_BLOCK = FQM_FP8_BLOCK };
+enum { NVFP4 = FQM_NVFP4, FP8_TENSOR = FQM_FP8_TENSOR, FP8_ROW = FQM_FP8_ROW, FP8_BLOCK = FQM_FP8_BLOCK, MXFP4 = FQM_MXFP4, MXFP8 = FQM_MXFP8 };
+constexpr bool is_mx(int format) { return format == MXFP4 || format == MXFP8; }
+constexpr bool is_fp4(int format) { return format == NVFP4 || format == MXFP4; }
 constexpr int SEG = 128;  // columns of a segment
 
 thread_local std::string g_err;
@@ -110,6 +115,11 @@ __device__ __forceinline__ _Float16 e4m3_scale(uint32_t code) {
     return (code & 0x7f) == 0x7f ? __builtin_nanf16("") : v;
 }
 
+// A scale of the MX formats
+__device__ __forceinline__ float e8m0(uint32_t b) {
+    return __uint_as_float(b == 0 ? 0x00400000u : b == 255 ? 0x7fc00000u : b << 23);
+}
+
 // FP4: of the lower halves of four bytes the upper bytes of the numbers as float16; the lower ones are zero.
 __device__ __forceinline__ uint32_t e2m1_upper(uint32_t v) {
     return __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, v & 0x07070707u) | (v & 0x08080808u) << 4;
@@ -117,11 +127,11 @@ __device__ __forceinline__ uint32_t e2m1_upper(uint32_t v) {
 __device__ __forceinline__ Half2 upper_even(uint32_t u) { return pair((u & 0x00ff00ffu) << 8); }
 __device__ __forceinline__ Half2 upper_odd(uint32_t u) { return pair(u & 0xff00ff00u); }
 
-// So the columns of a group of 8 come out in the order 0 4 2 6 1 5 3 7 (NVFP4) or 0 2 1 3 4 6 5 7 (FP8), and the
+// So the columns of a group of 8 come out in the order 0 4 2 6 1 5 3 7 (FP4) or 0 2 1 3 4 6 5 7 (FP8), and the
 // activations are brought into the same. -> where column c comes.
 template <int F>
 __device__ __forceinline__ int place(int c) {
-    return F == NVFP4 ? (c & ~7) | (c & 1) << 2 | (c & 2) | (c >> 2 & 1) : (c & ~3) | (c & 1) << 1 | (c >> 1 & 1);
+    return is_fp4(F) ? (c & ~7) | (c & 1) << 2 | (c & 2) | (c >> 2 & 1) : (c & ~3) | (c & 1) << 1 | (c >> 1 & 1);
 }
 
 // ---- One token ----
@@ -135,7 +145,7 @@ __global__ void __launch_bounds__(F_THREADS) rows_f32(fqm_matrix w, const float*
     __shared__ __align__(16) float xs[F_COLUMNS];
     const int n = w.n, k = w.k, tid = threadIdx.x, lane = tid & 31, wave = uniform(tid >> 5);
     const int r0 = (int(blockIdx.x) * F_WAVES + wave) * F_ROWS;
-    constexpr int WORDS = F == NVFP4 ? 4 : 8;
+    constexpr int WORDS = is_fp4(F) ? 4 : 8;
     float sum[F_ROWS] = {};
     uint32_t bad[F_ROWS] = {};
     for (int c0 = 0; c0 < k; c0 += F_COLUMNS) {
@@ -162,6 +172,9 @@ __global__ void __launch_bounds__(F_THREADS) rows_f32(fqm_matrix w, const float*
                     load_words<WORDS, WHOLE>(w.W + (row * k + c) / 2, (k - c) / 2, q[r]);
                     const uint8_t* s = w.scale8 + (row * k + c) / 16;
                     s8[r] = s[0] | (WHOLE || k - c > 16 ? uint32_t(s[1]) << 8 : 0);
+                } else if constexpr (is_mx(F)) {  // k is a multiple of 32
+                    load_words<WORDS, true>(w.W + (row * k + c) / (F == MXFP4 ? 2 : 1), 4 * WORDS, q[r]);
+                    s8[r] = w.scale8[(row * k + c) / 32];
                 } else {
                     load_words<WORDS, WHOLE>(w.W + row * k + c, k - c, q[r]);
                 }
@@ -175,8 +188,9 @@ __global__ void __launch_bounds__(F_THREADS) rows_f32(fqm_matrix w, const float*
 #pragma unroll
                 for (uint32_t& word : q[r]) loaded(word);
                 float s = 0.f;
-                if constexpr (F == NVFP4) {
-                    loaded(s8[r]);
+                if (is_mx(F)) loaded(s8[r]);
+                if constexpr (is_fp4(F)) {
+                    if (F == NVFP4) loaded(s8[r]);
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
                         float part = 0.f;
@@ -191,7 +205,7 @@ __global__ void __launch_bounds__(F_THREADS) rows_f32(fqm_matrix w, const float*
                             part = fmaf(float(c37.x), a.w, part), part = fmaf(float(c37.y), b.w, part);
                         }
                         // columns that are not there have a zero scale
-                        s = fmaf(part, float(e4m3_scale(s8[r] >> 8 * h & 255)), s);
+                        s = F == NVFP4 ? fmaf(part, float(e4m3_scale(s8[r] >> 8 * h & 255)), s) : s + part;
                     }
                 } else {
                     uint32_t nan = 0;
@@ -205,13 +219,14 @@ __global__ void __launch_bounds__(F_THREADS) rows_f32(fqm_matrix w, const float*
                     if (there) bad[r] |= nan;
                     if (F == FP8_BLOCK) loaded(block[r]), s *= block[r];
                 }
+                if (is_mx(F)) s *= e8m0(s8[r]);
                 if (there) sum[r] += s;
             }
         }
     }
 #pragma unroll
     for (int r = 0; r < F_ROWS; ++r) {
-        if (F != NVFP4 && bad[r] & NAN_BITS) sum[r] = NAN;
+        if (!is_fp4(F) && bad[r] & NAN_BITS) sum[r] = NAN;
         const float s = over_lanes(sum[r], [](float a, float b) { return a + b; });
         if (lane == 0 && r0 + r < n) y[r0 + r] = s * last_scale * (F == FP8_TENSOR ? w.scale[0] : F == FP8_ROW ? w.scale[r0 + r] : 1.f);
     }
@@ -254,6 +269,13 @@ __device__ __forceinline__ Rounded round_activation(float v, float x_scale) {
         most = larger(most, across<4>(most)), most = larger(most, across<8>(most));
         r.scale8 = nearest<3, -6>(fminf(most / 6.f * x_scale, 448.f));
         r.scale = r.scale8 / x_scale;
+    } else if (is_mx(F)) {
+        // the least e with a <= 448 * 2^e = 1.75 * 2^(e + 8); below -126 the group is zero
+        const uint32_t most = __float_as_uint(over_lanes(a, larger));
+        const int e = int(most >> 23) - 127 - 8 + ((most & 0x7fffffu) > 0x600000u);
+        if (e < -126) return r;
+        r.scale = __builtin_ldexpf(1.f, e), r.value = nearest<3, -6>(__builtin_ldexpf(a, -e));
+        return r;
     } else {
         r.scale = F == FP8_TENSOR ? x_scale : (F == FP8_ROW ? x_scale : segment_max(a)) / 448.f;
     }
@@ -276,7 +298,7 @@ __global__ void __launch_bounds__(256) row_peaks(const float* __restrict__ x, in
     }
 }
 
-// mul_quant for one token: the rounded activations as float32, for rows_f32.
+// mul_quant and mul_mxfp8 for one token: the rounded activations as float32, for rows_f32.
 template <int F>
 __global__ void __launch_bounds__(256) rounded_f32(const float* __restrict__ x, int k, float x_scale, const float* __restrict__ peak, float* __restrict__ out) {
     const int j = blockIdx.x * 256 + threadIdx.x;
@@ -286,13 +308,16 @@ __global__ void __launch_bounds__(256) rounded_f32(const float* __restrict__ x, 
 }
 
 // The tiles' activations, by 16 tokens and segment: float16 numbers [16 columns of][part][token][column], in the order
-// of WMMA's operands; and 16 scales, a lane's 8 tokens together.
+// of WMMA's operands; and 16 scales, a lane's 8 tokens together, or with activations in MXFP8 16 for each 32 columns.
 struct Input {
     _Float16* part;
     float* scale;
 };
 __host__ __device__ constexpr int segment_bytes(int parts) { return parts * 16 * SEG * 2; }
-size_t input_bytes(int k, int m, int parts) { return size_t(divide_up(m, 16)) * divide_up(k, SEG) * (segment_bytes(parts) + 64); }
+__host__ __device__ constexpr int scales_of(int format, int parts) { return is_mx(format) && parts == 1 ? SEG / 32 : 1; }
+size_t input_bytes(int format, int k, int m, int parts) {
+    return size_t(divide_up(m, 16)) * divide_up(k, SEG) * (segment_bytes(parts) + 64 * scales_of(format, parts));
+}
 Input carve(void* scratch, int k, int m, int parts) {
     uint8_t* p = static_cast<uint8_t*>(scratch);
     return {reinterpret_cast<_Float16*>(p), reinterpret_cast<float*>(p + size_t(divide_up(m, 16)) * divide_up(k, SEG) * segment_bytes(parts))};
@@ -304,8 +329,8 @@ __device__ __forceinline__ int flip(int token) { return token >> 2 & 1; }
 
 // Block (k / 256, tokens rounded up to 16): a thread a column.
 // PARTS 2, for `mul`: x = (a + b / 2^11) * scale, a and b float16 and scale a power of two, with the largest
-// a of the segment at least 2^14. PARTS 1, for `mul_quant`: the rounded activation, times its FP8 scale for
-// NVFP4.
+// a of the segment at least 2^14. PARTS 1, for `mul_quant` and `mul_mxfp8`: the rounded activation, times its FP8
+// scale for NVFP4.
 template <int F, int PARTS>
 __global__ void __launch_bounds__(256) prepare(const float* __restrict__ x, int k, int m, float x_scale, const float* __restrict__ peak, Input out) {
     const int t = blockIdx.y, token = t % 16, j = blockIdx.x * 256 + threadIdx.x, c = j % SEG;
@@ -329,7 +354,8 @@ __global__ void __launch_bounds__(256) prepare(const float* __restrict__ x, int 
 #pragma unroll
     for (int p = 0; p < PARTS; ++p)
         out.part[at * (segment_bytes(PARTS) / 2) + ((c / 16 * PARTS + p) * 16 + token) * 16 + (place<F>(c % 16) ^ flip(token) * 8)] = _Float16(part[p]);
-    if (c == 0) out.scale[at * 16 + token % 2 * 8 + token / 2] = scale;
+    constexpr int SCALES = scales_of(F, PARTS);
+    if (c % (SEG / SCALES) == 0) out.scale[(at * SCALES + c / (SEG / SCALES)) * 16 + token % 2 * 8 + token / 2] = scale;
 }
 
 // ---- Tiles ----
@@ -349,6 +375,10 @@ __device__ __forceinline__ void load(Raw& raw, const fqm_matrix& w, int row, int
         raw.scale8 = 0;
         if (WHOLE || valid > 0) raw.scale8 = w.scale8[at / 16];
         if (WHOLE || valid > 16) raw.scale8 |= uint32_t(w.scale8[at / 16 + 1]) << 8;
+    } else if constexpr (is_mx(F)) {
+        load_words<F == MXFP4 ? 4 : 8, WHOLE>(w.W + (F == MXFP4 ? at / 2 : at), F == MXFP4 ? valid / 2 : valid, raw.q);
+        raw.scale8 = 127;
+        if (WHOLE || valid > 0) raw.scale8 = w.scale8[at / 32];
     } else {
         load_words<8, WHOLE>(w.W + at, valid, raw.q);
     }
@@ -357,12 +387,18 @@ __device__ __forceinline__ void load(Raw& raw, const fqm_matrix& w, int row, int
 template <int F>
 __device__ __forceinline__ void decode(Raw& raw, Half16 (&codes)[2], uint32_t& bad) {
 #pragma unroll
-    for (int i = 0; i < (F == NVFP4 ? 4 : 8); ++i) loaded(raw.q[i]);
-    if (F == NVFP4) loaded(raw.scale8);
+    for (int i = 0; i < (is_fp4(F) ? 4 : 8); ++i) loaded(raw.q[i]);
+    if (F == NVFP4 || is_mx(F)) loaded(raw.scale8);
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
         Half2 part[8];
-        if constexpr (F == NVFP4) {
+        if constexpr (F == MXFP4) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const uint32_t even = e2m1_upper(raw.q[2 * h + i]), odd = e2m1_upper(raw.q[2 * h + i] >> 4);
+                part[4 * i] = upper_even(even), part[4 * i + 1] = upper_odd(even), part[4 * i + 2] = upper_even(odd), part[4 * i + 3] = upper_odd(odd);
+            }
+        } else if constexpr (F == NVFP4) {
             const Half2 scale = Half2(e4m3_scale(raw.scale8 >> 8 * h & 255));
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -389,9 +425,9 @@ __device__ __forceinline__ void decode(Raw& raw, Half16 (&codes)[2], uint32_t& b
 // multiplied by at the end.
 template <int F, int PARTS, int G, bool WHOLE>
 __global__ void __launch_bounds__(T_THREADS) tile(fqm_matrix w, Input x, int m, int splits, float last_scale, float* __restrict__ y, size_t ldy) {
-    constexpr int CHUNK = G * PARTS >= 4 ? 2 : 4;
+    constexpr int CHUNK = G * PARTS >= 4 ? 2 : 4, SCALES = scales_of(F, PARTS);
     __shared__ __align__(16) uint4 part[G][CHUNK][SEG / 16][PARTS][16][2];  // [16 columns of][part][token]
-    __shared__ __align__(16) float4 scales[G][CHUNK][2][2];                 // [odd tokens]
+    __shared__ __align__(16) float4 scales[G][CHUNK][SCALES][2][2];         // [odd tokens]
     const int n = w.n, k = w.k, segments = divide_up(k, SEG);
     const int tid = threadIdx.x, lane = tid & 31, r = lane & 15, odd = lane >> 4, wave = uniform(tid >> 5);
     const int first = int(size_t(segments) * blockIdx.z / splits), last = int(size_t(segments) * (blockIdx.z + 1) / splits);
@@ -416,7 +452,7 @@ __global__ void __launch_bounds__(T_THREADS) tile(fqm_matrix w, Input x, int m, 
             const size_t from = size_t(g0 + g) * segments + s0;
             const uint4* parts = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(x.part) + from * segment_bytes(PARTS));
             for (int i = tid; i < here * segment_bytes(PARTS) / 16; i += T_THREADS) reinterpret_cast<uint4*>(part[g])[i] = parts[i];
-            if (tid < here * 4) reinterpret_cast<float4*>(scales[g])[tid] = reinterpret_cast<const float4*>(x.scale + from * 16)[tid];
+            if (tid < here * SCALES * 4) reinterpret_cast<float4*>(scales[g])[tid] = reinterpret_cast<const float4*>(x.scale + from * SCALES * 16)[tid];
         }
         barrier();
 #pragma unroll
@@ -427,10 +463,22 @@ __global__ void __launch_bounds__(T_THREADS) tile(fqm_matrix w, Input x, int m, 
             Float8 c[G][PARTS];
 #pragma unroll
             for (int i = 0; i < G * PARTS; ++i) c[i / PARTS][i % PARTS] = Float8(0.f);
+            // Adds c times the scales, of which the activations' are number `set`, to the sums.
+            const auto add = [&](int set, float weights) {
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    if (g0 + g >= groups) break;
+                    const float4 two[2] = {scales[g][at][set][odd][0], scales[g][at][set][odd][1]};
+                    Float8 v = c[g][0];
+                    if (PARTS == 2) v = __builtin_elementwise_fma(c[g][PARTS - 1], Float8(1.f / 2048.f), v);
+                    sum[g] = __builtin_elementwise_fma(v, __builtin_bit_cast(Float8, two) * weights, sum[g]);
+                }
+            };
 #pragma unroll
             for (int q = 0; q < 2; ++q) {
                 Half16 mine[2];
                 decode<F>(raw, mine, bad);
+                const float scale = is_mx(F) ? e8m0(raw.scale8) : 1.f, others = is_mx(F) ? across<16>(scale) : 1.f;
                 const bool turn = q == 1 && (at == CHUNK - 1 || seg + 1 == last);
                 const int next = turn ? after * SEG : seg * SEG + 64 * (q + 1);
                 // past the end the activations are zero, and the codes of before do no harm
@@ -458,21 +506,19 @@ __global__ void __launch_bounds__(T_THREADS) tile(fqm_matrix w, Input x, int m, 
                             c[g][p] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(Half16, two), codes, c[g][p]);
                         }
                     }
+                    if (is_mx(F) && h % 2) {
+                        add(SCALES == 1 ? 0 : q * 2 + h / 2, h / 2 == odd ? scale : others);
+#pragma unroll
+                        for (int i = 0; i < G * PARTS; ++i) c[i / PARTS][i % PARTS] = Float8(0.f);
+                    }
                 }
             }
-#pragma unroll
-            for (int g = 0; g < G; ++g) {
-                if (g0 + g >= groups) break;
-                const float4 two[2] = {scales[g][at][odd][0], scales[g][at][odd][1]};
-                Float8 v = c[g][0];
-                if (PARTS == 2) v = __builtin_elementwise_fma(c[g][PARTS - 1], Float8(1.f / 2048.f), v);
-                sum[g] = __builtin_elementwise_fma(v, __builtin_bit_cast(Float8, two) * block, sum[g]);
-            }
+            if (!is_mx(F)) add(0, block);
         }
     }
     bad |= across<16>(bad);
     if (row >= n) return;
-    const float to = F != NVFP4 && bad & NAN_BITS ? NAN : F == FP8_TENSOR ? w.scale[0] : F == FP8_ROW ? w.scale[row] : last_scale;
+    const float to = !is_fp4(F) && bad & NAN_BITS ? NAN : F == FP8_TENSOR ? w.scale[0] : F == FP8_ROW ? w.scale[row] : last_scale;
     float* out = y + (splits > 1 ? size_t(blockIdx.z) * m * n : 0);
     const size_t ld = splits > 1 ? size_t(n) : ldy;
 #pragma unroll
@@ -517,7 +563,7 @@ template <int F, int PARTS>
 void run_tiles(const Call& c, const float* peak) {
     const int n = c.w.n, k = c.w.k, m = c.m, groups = tile_groups(m), splits = tile_splits(n, k, m);
     const Input in = carve(c.scratch, k, m, PARTS);
-    float* part = reinterpret_cast<float*>(static_cast<uint8_t*>(c.scratch) + input_bytes(k, m, PARTS));
+    float* part = reinterpret_cast<float*>(static_cast<uint8_t*>(c.scratch) + input_bytes(F, k, m, PARTS));
     prepare<F, PARTS><<<dim3(divide_up(k, 256), divide_up(m, 16) * 16), 256, 0, c.s>>>(c.x, k, m, c.x_scale, peak, in);
     const float last = F == NVFP4 ? 1.f / c.w.global_scale / (PARTS == 1 ? c.x_scale : 1.f) : 1.f;
     const auto launch = [&](auto kernel) {
@@ -539,7 +585,7 @@ size_t peak_bytes(const fqm_matrix& w, int m, bool quant) { return quant && w.fo
 size_t scratch_before_peaks(const fqm_matrix& w, int m, bool quant) {
     if (m == 1) return quant ? (size_t(w.k) * 4 + 15) & ~size_t(15) : 16;
     const int splits = tile_splits(w.n, w.k, m);
-    return input_bytes(w.k, m, quant ? 1 : 2) + (splits > 1 ? size_t(splits) * m * w.n * 4 : 0);
+    return input_bytes(w.format, w.k, m, quant ? 1 : 2) + (splits > 1 ? size_t(splits) * m * w.n * 4 : 0);
 }
 
 template <int F>
@@ -552,7 +598,7 @@ void run(bool quant, Call c) {
         c.x = static_cast<const float*>(c.scratch);
     }
     // the FP8 numbers in rows_f32 are divided by 256
-    const float last = F == NVFP4 ? 1.f / c.w.global_scale : 256.f;
+    const float last = F == NVFP4 ? 1.f / c.w.global_scale : F == MXFP4 ? 1.f : 256.f;
     const dim3 grid(divide_up(c.w.n, F_WAVES * F_ROWS));
     if (c.w.k % 32 == 0) rows_f32<F, true><<<grid, F_THREADS, 0, c.s>>>(c.w, c.x, last, c.y);
     else rows_f32<F, false><<<grid, F_THREADS, 0, c.s>>>(c.w, c.x, last, c.y);
@@ -561,11 +607,13 @@ void run(bool quant, Call c) {
 int guarded(bool quant, const Call& c) {
     try {
         const fqm_matrix& w = c.w;
-        if (w.format < NVFP4 || w.format > FP8_BLOCK) throw std::runtime_error("format 0 (NVFP4), 1, 2 or 3 (FP8)");
+        if (w.format < NVFP4 || w.format > MXFP8) throw std::runtime_error("format 0 (NVFP4), 1, 2 or 3 (FP8), 4 (MXFP4) or 5 (MXFP8)");
+        if (is_mx(w.format) && w.k % 32) throw std::runtime_error("k is not a whole number of groups of 32");
         if (w.n < 1 || w.k < 1 || c.m < 1 || (w.format == NVFP4 && w.k % 16)) throw std::runtime_error("k is not a whole number of groups of 16");
         if ((reinterpret_cast<uintptr_t>(c.x) | reinterpret_cast<uintptr_t>(c.scratch)) & 15) throw std::runtime_error("x and scratch must be aligned to 16 bytes");
         if (reinterpret_cast<uintptr_t>(w.scale) & 3) throw std::runtime_error("the scales must be aligned to 4 bytes");
-        (w.format == NVFP4 ? run<NVFP4> : w.format == FP8_TENSOR ? run<FP8_TENSOR> : w.format == FP8_ROW ? run<FP8_ROW> : run<FP8_BLOCK>)(quant, c);
+        (w.format == NVFP4 ? run<NVFP4> : w.format == FP8_TENSOR ? run<FP8_TENSOR> : w.format == FP8_ROW ? run<FP8_ROW> : w.format == FP8_BLOCK ? run<FP8_BLOCK>
+         : w.format == MXFP4 ? run<MXFP4> : run<MXFP8>)(quant, c);
         const hipError_t e = hipGetLastError();
         if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e));
         return 0;
@@ -588,6 +636,11 @@ int float_quant_matmul_rocm_mul(const fqm_matrix* w, const float* x, int m, floa
     return guarded(false, {*w, x, m, 1.f, y, ldy, scratch, stream});
 }
 int float_quant_matmul_rocm_mul_quant(const fqm_matrix* w, float x_scale, const float* x, int m, float* y, size_t ldy, void* scratch, hipStream_t stream) {
+    if (is_mx(w->format)) return g_err = "mul_quant is for the formats 0 to 3", 1;
     return guarded(true, {*w, x, m, x_scale, y, ldy, scratch, stream});
+}
+int float_quant_matmul_rocm_mul_mxfp8(const fqm_matrix* w, const float* x, int m, float* y, size_t ldy, void* scratch, hipStream_t stream) {
+    if (!is_mx(w->format)) return g_err = "mul_mxfp8 is for the formats 4 and 5", 1;
+    return guarded(true, {*w, x, m, 1.f, y, ldy, scratch, stream});
 }
 }

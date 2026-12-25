@@ -1,0 +1,37 @@
+#version 460
+// Adds up the splits of a product and rounds the sums to bfloat16; then makes the activations of the next product of them:
+// float16 numbers, which hold bfloat16's 8 bits, times a power of two that over 128 columns of a token brings the largest to
+// 2^14 or more. A segment with a NaN or an infinity has NaN for its scale.
+//
+// A workgroup takes 128 columns of one token. Dispatch (ceil(n / 128), m, reads).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint n, k, m, h, dests, splits; } p;
+layout(set = 0, binding = 0) readonly buffer Part { float part[]; };       // [reads][splits][m][n]
+layout(set = 0, binding = 1) writeonly buffer Parts { uint parts[]; };     // [reads][m / 16][n / 128][4][16 tokens][32 columns]
+layout(set = 0, binding = 2) writeonly buffer Scales { float scales[]; };  // [reads][m / 16][n / 128][16 tokens]
+shared uint tops[64];
+
+void main() {
+    const uint t = gl_WorkGroupID.y, id = gl_LocalInvocationIndex, c = gl_WorkGroupID.x * 128 + 2 * id, read = gl_WorkGroupID.z;
+    vec2 v = vec2(0.0);
+    for (uint i = 0; i < p.splits; ++i) {
+        const uint at = ((read * p.splits + i) * p.m + t) * p.n;
+        v += vec2(c < p.n ? part[at + min(c, p.n - 1)] : 0.0, c + 1 < p.n ? part[at + min(c + 1, p.n - 1)] : 0.0);
+    }
+    uvec2 u = floatBitsToUint(v);
+    u = mix(u, (u + 0x7fffu + (u >> 16 & 1)) & 0xffff0000u, lessThan(u & 0x7fffffffu, uvec2(0x7f800000u)));
+    uint top = subgroupMax(max(u.x & 0x7fffffffu, u.y & 0x7fffffffu));
+    if (subgroupElect()) tops[gl_SubgroupID] = top;
+    barrier();
+    top = 0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) top = max(top, tops[i]);
+    top >>= 23;
+    const bool bad = top == 255;
+    const int e = clamp(14 - (int(top) - 127), -126, 126);
+    const uint at = (read * ((p.m + 15) / 16) + t / 16) * ((p.n + 127) / 128) + gl_WorkGroupID.x;
+    parts[(at * 4 + id / 16) * 256 + t % 16 * 16 + id % 16] = bad ? 0 : packHalf2x16(uintBitsToFloat(u) * uintBitsToFloat(uint(e + 127) << 23));
+    if (id == 0) scales[at * 16 + t % 16] = uintBitsToFloat(bad ? 0x7fc00000u : uint(127 - e) << 23);
+}

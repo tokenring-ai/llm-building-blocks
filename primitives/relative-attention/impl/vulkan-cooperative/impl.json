@@ -1,0 +1,14 @@
+{
+  "name": "vulkan-cooperative",
+  "summary": "One walk over the cache in pieces that are merged: in float32 for a few queries, 16 queries by 16 or 32 positions at a time on float16 cooperative matrices with float32 sums for more; the bias is a third such product",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3 and subgroups of 32 (NVIDIA, AMD from RDNA). Float16 cooperative matrices of 16 x 16 with float32 results (VK_KHR_cooperative_matrix) are used if there are any and float16 keeps its subnormal numbers; without them everything runs in float32. prepare needs storage of 8-bit and 16-bit numbers",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "attend is kv-attention/impl/vulkan-cooperative of this repository: the walk on cooperative matrices, which is based on tr-infer's fattn_cm.comp, the walk in float32 and the merge. New there: the bias, a product of the relative inputs and the table's columns, of which distances.comp makes pairs of float16 numbers with a power of two for each distance; the sink, which joins once at the end, and the gate; caches that wrap around. prepare does in one pass what modes 2 and 3 of residual_rows.comp of tr-infer at 7f35110d0 (MIT), crates/tr-model/src/vulkan, do in four, and adds the sigmoid and the types of the cache. tr-infer's own shader for this attention, relative_head.comp, has a workgroup for each head of each token, which walks over 256 positions at a time in float32, and takes float32 caches only. That original against this, 24 heads on 8 of 128 channels, float32, microseconds: 1 token with 1024 and 16384 positions, on an RTX 4070 105 and 2270 against 16 and 297, on a Radeon 8060S 335 and 12100 against 18 and 719; 16 tokens with 1024 and 4096, 532 and 2120 against 51 and 153, and 3990 and 13700 against 61 and 200; 15 heads on 5, 16 tokens with 4096, 1500 against 95 and 4730 against 114; its errors are up to twenty times larger with long texts and up to four times smaller with short ones. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {"dim": {"min": 1, "max": 256}, "rel": {"min": 1, "max": 32}},
+    "prepare": {"dim": {"min": 1, "max": 256}, "rel": {"min": 1, "max": 32}}
+  }
+}

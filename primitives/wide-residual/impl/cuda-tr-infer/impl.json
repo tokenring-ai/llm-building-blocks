@@ -1,0 +1,16 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "One block a token: a write and the reads after it in one pass over the streams, sums kept in registers",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; dependent launch is used from compute capability 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda/ml5_block.cuh at 7f35110d0: wide_res_write_fused (here k_wide with WRITE), wide_res_read and wide_res_head_read (without), and the sum over a block of op_common.cuh. The arithmetic and its order are the original's, and the streams come out bit for bit the same. Changed: the reads are the same kernel as the write and keep their sums in registers, where the original writes them to memory and loads them again; all loads of a group of columns are under way before one is waited for; a block has as many threads as the width needs, and half of that for many tokens, where the original has 1024 or 256; both reads share one reduction; read_rows can make two reads. The arithmetic was checked against the published vLLM code of the models (Apache-2.0); no code was taken from it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "read": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "write": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "write_read": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "read_rows": {"hc": {"min": 1, "max": 8}, "n": {"max": 65535}}
+  }
+}

@@ -82,6 +82,12 @@ The error of `score` is the worst position's, in the same unit. The bounds are i
 |---|---|---|---|---|
 | DeepSeek-V3.2 | 64 | 128 | 2,048 | `1 / sqrt(heads * dim)` |
 | GLM-5 | 32 | 128 | 2,048 | the same |
+| Mistral Large 5 (Flash) | 8 | 128 | 2,048 | the same |
+| Mistral Large 5 (Nano) | 4 | 128 | 2,048 | the same |
+
+Mistral Large 5 uses no rotary embedding here. Its attention to the chosen positions has one key and value head for all query
+heads: `attend` of [`qwen-sparse-attention`](../qwen-sparse-attention/SPEC.md) with `kv_heads` 1. A token that sees at most `k`
+positions attends to all of them.
 
 - `scale` is written as `w * heads^-0.5` and `dot * dim^-0.5` in the published code. It cannot change a
   selection, only its scores.

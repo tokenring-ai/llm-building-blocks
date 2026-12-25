@@ -1,0 +1,16 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "A thread for each channel; the convolution computes 8 rows at a time in registers, with the norm and the SiLU in the same pass",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; tested on 12.0",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda/encoder_f32.cu at 7f35110d0: glu_mask_rows_kernel (here gate) and dwconv1d_bn_silu_kernel (convolve). The arithmetic and the order of the sums are unchanged. Changed: contiguous rows; 8 rows share what they read, and the weights stay in registers for 9 and for 31 taps; any number of taps before the row itself, where the original has half of an odd number. Left out: the form of the first kernel that masks without a gate. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "gate": {},
+    "convolve": {}
+  }
+}

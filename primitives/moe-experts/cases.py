@@ -3,13 +3,18 @@
 import itertools
 import pathlib
 import runpy
+import statistics
 
 import numpy as np
 
 REF = runpy.run_path(str(pathlib.Path(__file__).with_name("reference.py")))
 SOFTMAX, SIGMOID = REF["SOFTMAX"], REF["SIGMOID"]
 Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K = 2, 3, 6, 7, 8, 10, 11, 12, 13, 14
-BF16, NVFP4 = REF["BF16"], REF["NVFP4"]
+BF16, NVFP4, FP8_EXPERT, FP8_ROW, FP8_BLOCK, MXFP4 = (REF[name] for name in ("BF16", "NVFP4", "FP8_EXPERT", "FP8_ROW", "FP8_BLOCK", "MXFP4"))
+FP8 = (FP8_EXPERT, FP8_ROW, FP8_BLOCK)
+AWQ, GPTQ, CT_PACKED, CT_INT8, MLX = (REF[name] for name in ("AWQ", "GPTQ", "CT_PACKED", "CT_INT8", "MLX"))
+F16, BF16_SCALES, F32 = 0, 1, 2  # `scale_type`
+PACKING = runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1] / "integer-matmul" / "cases.py"))
 BLOCK = {Q8_0: (32, 34), Q4_K: (256, 144)}  # columns and bytes of a block
 # The other GGUF formats: columns and bytes of a block, where its scale and its offset are, the offset's
 # usual size in scales, and the size of a weight of random bits in scales.
@@ -27,8 +32,9 @@ BLOCKS = {
 # y goes through two matrix products in a row, each a sum of thousands of products with a huge column
 # among them, and errors of the first are multiplied by the slope of the silu and by `up x`.
 # experts_quant is judged by what its roundings leave open (quant_error below).
-BOUNDS = {"route": {"idx": 4e-7, "weight": 3e-7}, "experts": {"y": 3e-6}, "experts_quant": {"y": 3e-7}}
-BENCH_PARAMS = ("m", "n", "k", "h", "ffn", "type", "score")  # what tells the benchmark's rows apart
+# experts_f16 likewise (f16_error). Its first implementation reaches 6e-7: the float16 tensor cores' additions cut digits off.
+BOUNDS = {"route": {"idx": 4e-7, "weight": 3e-7}, "experts": {"y": 3e-6}, "experts_quant": {"y": 3e-7}, "experts_f16": {"y": 2e-6}}
+BENCH_PARAMS = ("m", "n", "k", "h", "ffn", "type", "bits", "group", "act", "score")  # what tells the benchmark's rows apart
 
 TINY = float(np.finfo(np.float32).tiny)
 
@@ -81,9 +87,85 @@ def nvfp4_weights(name, n, rows, cols, rng):
     }
 
 
+def fp8_weights(type, name, n, rows, cols, rng):
+    """FP8 matrices of n experts, weights about 1.5 / sqrt(cols) in size. Of the rows that share a scale, most have codes as a
+    quantizer writes them, the others every code there is but the two NaNs."""
+    size = statistics.NormalDist(72, 8)  # codes around 4, give or take a power of two
+    usual = np.array([min(126, round(size.inv_cdf((i + 0.5) / 128))) for i in range(128)], np.uint8)
+    code = rng.integers(0, 256, (n, rows, cols), np.uint8)
+    sharing = {FP8_EXPERT: rows, FP8_ROW: 1, FP8_BLOCK: 128}[type]
+    wild = rng.random((n, -(-rows // sharing), 1)) < 0.3
+    code = np.where(wild.repeat(sharing, axis=1)[:, :rows], np.where(code & 127 == 127, code - 1, code), usual[code & 127] | code & 128).astype(np.uint8)
+    shape = (n, wild.shape[1], -(-cols // 128) if type == FP8_BLOCK else 1)
+    scale = 1.5 / cols**0.5 / 5 * np.exp(rng.normal(0, 0.3, shape)) / np.where(wild, 30, 1)
+    if type != FP8_EXPERT:
+        kind = rng.integers(0, 32, shape)
+        scale[kind == 0] = 0
+        scale[kind == 1] = 1e-6  # with this the weights are subnormal in float16
+    return {name: code.reshape(-1), name + "_scale": scale.astype(np.float32).reshape(-1)}
+
+
+def mxfp4_weights(name, n, rows, cols, rng):
+    """The same for MXFP4: codes as a quantizer writes them in most blocks, which reach 4 or 6, and any in the others.
+    Quantizers write the scale 2^-127 for blocks of zeros only. The benchmarks' large matrices keep to that: anything else there
+    is a subnormal weight, and times a CPU's slow way with those. The small ones have it with any codes."""
+    code = rng.integers(0, 16, (n, rows, cols // 32, 32), np.uint8)
+    usual = np.array([0, 0, 1, 1, 1, 2, 2, 2, 8, 9, 9, 9, 10, 10, 11, 3], np.uint8)
+    code = np.where(rng.random((n, rows, cols // 32, 1)) < 0.3, code, usual[code])
+    code[..., 5] |= 6
+    power = 127 + round(np.log2(1.5 / cols**0.5 / 1.5)) + rng.integers(-1, 2, (n, rows, cols // 32))
+    kind = rng.integers(0, 64, power.shape)
+    power[kind == 0] = 0  # 2^-127
+    power[kind == 1] = 107  # with this the weights are subnormal in float16
+    if code.size > 1e8:
+        code[power == 0] = 0
+    code = code.reshape(-1)
+    return {name: code[::2] | code[1::2] << 4, name + "_scale": power.astype(np.uint8).reshape(-1)}
+
+
+def integer_weights(p, name, n, rows, cols, rng):
+    """The same for grouped integers. To be fast in large cases, only 12 experts have codes of their own; scales, zero points and biases are all different."""
+    type, bits, group = p["type"], p["bits"], p["group"] or cols
+    pack, pack_awq, store = PACKING["pack"], PACKING["pack_awq"], PACKING["store"]
+    g, top, own = cols // group, (1 << bits) - 1, min(n, 12)
+    size = statistics.NormalDist((top + 1) / 2, (top + 1) / 6)
+    usual = np.array([min(top, max(0, round(size.inv_cdf((i + 0.5) / 256)))) for i in range(256)], np.uint8)
+    q = rng.integers(0, 256, (own, rows, cols), np.uint8)
+    q = np.where(rng.random((own, rows, 1)) < 0.3, q >> (8 - bits), usual[q])
+    s = 1.5 / cols**0.5 * 6 / (top + 1) * np.exp(rng.normal(0, 0.3, (n, rows, g)))
+    kind = rng.integers(0, 32, s.shape)
+    s[kind == 0] = 0
+    if p["scale_type"] == F32:
+        s[kind == 1] = 1e-6
+    z = np.clip(np.rint(rng.normal((top + 1) / 2, (top + 1) / 8, s.shape)), 0, top).astype(np.int64)
+    z[rng.integers(0, 16, s.shape) == 0] = 0
+    z[rng.integers(0, 16, s.shape) == 0] = top
+    t = {}
+    if type == CT_INT8:
+        code, zero = (q ^ 128).view(np.int8), (z - 128).astype(np.int8)
+    elif type == AWQ:
+        code, zero = [pack_awq(v.T) for v in q], [pack_awq(v.T) for v in z]
+    elif type == GPTQ:
+        code, zero = [pack(v, bits).T for v in q], [pack(v.T, bits) for v in z]
+    else:
+        code, zero = [pack(v, bits) for v in q], [pack(v.T, bits).T for v in z] if type == CT_PACKED else None
+    if type in (AWQ, GPTQ):
+        s = s.transpose(0, 2, 1)
+    if type == MLX:
+        s = s * rng.choice([-1, 1], s.shape)
+        t[name + "_bias"] = store((-s * z * rng.uniform(0.98, 1, s.shape)).reshape(-1), p["scale_type"])
+    elif p["zeros"]:
+        t[name + "_zero"] = np.stack(zero).reshape(-1)
+    return {name: np.concatenate([np.ravel(code[e % own]) for e in range(n)]), name + "_scale": store(s.reshape(-1), p["scale_type"]), **t}
+
+
 def weights(type, name, n, rows, cols, spread, rng):
     if type == NVFP4:
         return nvfp4_weights(name, n, rows, cols, rng)
+    if type in FP8:
+        return fp8_weights(type, name, n, rows, cols, rng)
+    if type == MXFP4:
+        return mxfp4_weights(name, n, rows, cols, rng)
     if type == BF16:
         w = rng.normal(0, 1.5 / cols**0.5, (n * rows, cols)) * np.exp(rng.normal(0, spread / 2, (n * rows, 1)))
         w *= rng.random(w.shape) > 0.02
@@ -172,8 +254,8 @@ def tensors(op, p, rng):
     if p.get("ties"):
         x = tie(x.shape, rng)
     t = {"idx": picks(p, rng).astype(np.int32), "weight": weight.astype(np.float32), "x": x.astype(np.float32)}
-    for name, rows, cols in (("gate", ffn, h), ("up", ffn, h), ("down", h, ffn)):
-        t.update(weights(type, name, n, rows, cols, spread, rng))
+    for name, rows, cols in (("gate", ffn, h), ("up", ffn, h), ("down", h, ffn))[1 if p.get("act") else 0 :]:
+        t.update(integer_weights(p, name, n, rows, cols, rng) if type >= AWQ else weights(type, name, n, rows, cols, spread, rng))
     if op == "experts_quant":
         t.update(activation_scales(p, t, rng))
     return t
@@ -192,6 +274,8 @@ def errors(op, p, inputs, got, want):
         return {"y": relative(got["y"], want["y"])}
     if op == "experts_quant":
         return {"y": quant_error(p, inputs, got["y"])}
+    if op == "experts_f16":
+        return {"y": f16_error(p, inputs, got["y"])}
     logits, bias, idx = inputs["logits"].astype(np.float64), inputs["bias"].astype(np.float64), got["idx"]
     score = REF["scores"](p, logits)
     if not all(choice_ok(p["n"], *row) for row in zip(idx, logits)):
@@ -208,6 +292,8 @@ def errors(op, p, inputs, got, want):
 # rounded activation and a rounded scale (3 * 2^-23 seen). A result below TINY_F may also become zero, as
 # silu does in float32 where exp(-v) overflows.
 SUM, GLU, TINY_F = 2.0**-21, 2.0**-21, 2.0**-96
+# The same for a sum on float16 tensor cores, one running sum of a row: their additions cut digits off (2^-20 seen).
+SUM_F16 = 2.0**-19
 
 
 def quant_error(p, t, got):
@@ -255,6 +341,39 @@ def quant_error(p, t, got):
         np.add.at(y, token, by * bf16(v))
     outside = np.maximum(np.maximum(low - got, got - high), 0)
     return relative(outside + y, y)
+
+
+def f16_error(p, t, got):
+    """The same for experts_f16. There one rounding is open, that of the gated activations: a value next to the middle
+    between two float16 may be rounded either way, and `down` carries the difference on."""
+    got = np.asarray(got, np.float64)
+    if not np.isfinite(got).all():
+        return float("inf")
+    t = {name: v.astype(np.float64) if v.dtype.kind == "f" else v for name, v in t.items()}
+    f16, scaled_f16 = REF["f16"], REF["scaled_f16"]
+    x = scaled_f16(t["x"])
+    off, y = np.zeros((p["m"], p["h"])), np.zeros((p["m"], p["h"]))
+    for e in range(p["n"]):
+        token, pick = np.nonzero(t["idx"] == e)
+        if not len(token):
+            continue
+        three = {}  # of gate and of up: the least, the right and the largest sum
+        for name in ("up",) if p.get("act") else ("gate", "up"):
+            w = f16(REF["matrix"](p, t, name, e))
+            v, wide = x[token] @ w.T, SUM_F16 * (abs(x[token]) @ abs(w).T)
+            three[name] = v - wide, v, v + wide
+        corners = itertools.product(*(range(3) for _ in three))
+        f = np.stack([REF["activation"](p, lambda name: three[name][at[-1 if name == "up" else 0]]) for at in corners])
+        middle = f[len(f) // 2]
+        f = [f.min(axis=0) - GLU * abs(middle), middle, f.max(axis=0) + GLU * abs(middle)]
+        peak = abs(f[1]).max(axis=1, keepdims=True)
+        power = np.where(peak > 0, np.frexp(peak)[1] - 14, 0)
+        least, right, most = (np.ldexp(f16(np.ldexp(v, -power)), power) for v in f)
+        w = f16(REF["matrix"](p, t, "down", e))
+        by = t["weight"][token, pick][:, None]
+        np.add.at(off, token, abs(by) * (np.maximum(right - least, most - right) @ abs(w).T))
+        np.add.at(y, token, by * (right @ w.T))
+    return relative(np.maximum(abs(got - y) - off, 0) + y, y)
 
 
 def choice_ok(n, idx, logits):
@@ -319,17 +438,74 @@ def route(m, n, k, score=SOFTMAX, data=RANDOM, **p):
 
 
 def experts(type, m, n, k, h, ffn, data=ROUTED, spread=1.0, peak=100.0):
-    return "experts", {"type": type, "m": m, "n": n, "k": k, "h": h, "ffn": ffn, "data": data, "spread": spread, "peak": peak}
+    """`type` may be a layout of integers: type, bits, columns a scale (0: all), type of the scales, zero points or not."""
+    p = {"m": m, "n": n, "k": k, "h": h, "ffn": ffn, "data": data, "spread": spread, "peak": peak}
+    if isinstance(type, int):
+        return "experts", {"type": type, **p}
+    return "experts", {**dict(zip(("type", "bits", "group", "scale_type", "zeros"), type)), **p}
+
+
+def relu2(case, limit=16.0):
+    """The same case with the clamped squared ReLU."""
+    return case[0], {**case[1], "act": 1, "limit": limit}
 
 
 def experts_quant(m, n, k, h, ffn, data=ROUTED, spread=1.0, peak=100.0, ties=0):
     return "experts_quant", {**experts(NVFP4, m, n, k, h, ffn, data, spread, peak)[1], "ties": ties}
 
 
+def experts_f16(*args, **p):
+    return "experts_f16", experts(*args, **p)[1]
+
+
 NARROW = {Q8_0: (96, 64), Q4_K: (256, 256)}
 LATER = (NVFP4, BF16)
 QWEN3_30B = dict(n=128, k=8, h=2048, ffn=768)  # Qwen3-30B-A3B: a whole layer
 DEEPSEEK_V3 = dict(n=32, k=8, h=7168, ffn=2048)  # DeepSeek-V3: an eighth of its 256 experts
+
+
+INTEGERS = (
+    (AWQ, 4, 128, F16, 1),
+    (GPTQ, 4, 128, F16, 1),
+    (CT_PACKED, 4, 32, F32, 0),
+    (CT_INT8, 8, 0, F32, 0),
+    (MLX, 4, 64, F16, 1),
+)
+OTHER_INTEGERS = (
+    (AWQ, 4, 32, F16, 0),
+    (GPTQ, 8, 32, F16, 1),
+    (GPTQ, 3, 32, F16, 1),
+    (GPTQ, 2, 64, BF16_SCALES, 0),
+    (CT_PACKED, 5, 0, F16, 1),
+    (CT_PACKED, 8, 128, BF16_SCALES, 1),
+    (CT_INT8, 8, 128, BF16_SCALES, 1),
+    (MLX, 8, 64, BF16_SCALES, 1),
+    (MLX, 2, 64, F16, 1),
+    (MLX, 3, 32, BF16_SCALES, 1),
+    (MLX, 6, 32, F32, 1),
+    (MLX, 5, 64, F16, 1),
+)
+
+
+def of_a_type(t, all=True):
+    """The cases of `experts` and `experts_f16` for a type of weights; without `all`, a few small ones."""
+    narrow = ((32, 32), (288, 544)) if isinstance(t, int) or t[2] in (0, 32) else ((128, 128), (384, 640))
+    small = [op(t, m, n, k, h, f) for op in (experts, experts_f16) for h, f in narrow for m, n, k in ((1, 1, 1), (3, 6, 2), (40, 7, 3))]
+    small += [op(t, m, 9, 4, 128, 256, d) for op in (experts, experts_f16) for d, m in ((ABSENT, 9), (REPEATED, 90))]
+    if not all:
+        return small
+    return (
+        small
+        + [op(t, m, 7, 3, 128, 384) for op in (experts, experts_f16) for m in (2, 50)]
+        + [op(t, 190, 20, 1, 128, 128, LADDER) for op in (experts, experts_f16)]
+        + [experts(t, m, 2, 1, 256, 128, SAME) for m in (1, 2, 7, 8, 9, 31, 33, 63, 65, 130)]
+        + [experts_f16(t, m, 2, 1, 256, 128, SAME) for m in (1, 9, 17, 33, 49, 65, 130)]
+        + [experts(t, m, 24, 4, 512, 256) for m in (1, 2, 4, 5, 8, 9, 48)]
+        + [experts_f16(t, m, 24, 4, 512, 256) for m in (5, 48)]
+        + [op(t, 20, 5, 2, 512, 512, ROUTED, s, v) for op in (experts, experts_f16) for s, v in ((0.0, 1.0), (0.5, 1e4), (2.0, 100.0))]
+        + [op(t, 12, 5, 4, 2048, 768) for op in (experts, experts_f16)]
+    )  # fmt: skip
+
 
 TESTS = (
     # one expert, all experts, sizes around a vector's, the largest pools
@@ -386,6 +562,17 @@ TESTS = (
     + [experts_quant(m, 512, 16, 128, 256) for m in (3, 12)]
     + [experts_quant(m, 16, 8, 2048, 768) for m in (1, 100)]
     + [experts_quant(3, 5, 2, 7168, 2048)]
+    + [experts_quant(m, 6, 2, h, 256) for h in (2688, 4096) for m in (1, 8)]  # small experts of a wide model
+    # FP8 and MXFP4 weights
+    + of_a_type(MXFP4)
+    + [case for t in FP8 for case in of_a_type(t, t == FP8_BLOCK)]
+    + [experts(FP8_BLOCK, 3, 5, 2, 7168, 512)]
+    # grouped integers
+    + [case for t in INTEGERS for case in of_a_type(t, t[0] in (AWQ, MLX))]
+    + [case for t in OTHER_INTEGERS for case in of_a_type(t, False)]
+    # the clamped squared ReLU
+    + [relu2(case) for t in (MXFP4, FP8_ROW) for case in of_a_type(t, t == MXFP4)]
+    + [relu2(op(t, m, 9, 4, 128, 256), 2.5) for op in (experts, experts_f16) for t in (FP8_EXPERT, FP8_BLOCK, *INTEGERS) for m in (1, 30)]
 )  # fmt: skip
 
 BENCH = (
@@ -396,4 +583,14 @@ BENCH = (
     + [experts(t, m, **QWEN3_30B) for t in (*LATER, Q6_K, Q4_0) for m in (1, 16, 256)]
     + [experts_quant(m, **QWEN3_30B) for m in (1, 4, 16, 256, 2048)]
     + [experts_quant(m, **DEEPSEEK_V3) for m in (1, 32)]
+    + [experts(FP8_BLOCK, m, **QWEN3_30B) for m in (1, 16, 256)]
+    + [experts(FP8_BLOCK, m, **DEEPSEEK_V3) for m in (1, 32)]
+    + [experts_f16(FP8_BLOCK, m, **QWEN3_30B) for m in (16, 256)]
+    + [experts_f16(FP8_BLOCK, 32, **DEEPSEEK_V3)]
+    + [experts(MXFP4, m, **QWEN3_30B) for m in (1, 16, 256)]
+    + [experts_f16(MXFP4, m, **QWEN3_30B) for m in (16, 256)]
+    + [experts(t, m, **QWEN3_30B) for t in (INTEGERS[0], INTEGERS[3], INTEGERS[4]) for m in (1, 16, 256)]
+    + [experts_f16(t, m, **QWEN3_30B) for t in (INTEGERS[0], INTEGERS[3], INTEGERS[4]) for m in (16, 256)]
+    + [relu2(experts(MXFP4, m, **QWEN3_30B)) for m in (1, 16, 256)]
+    + [relu2(experts_f16(MXFP4, m, **QWEN3_30B)) for m in (16, 256)]
 )

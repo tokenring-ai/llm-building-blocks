@@ -172,10 +172,15 @@ TESTS = (
     + [case("index", m=40, n=2500, k=300, mixed=1)]
     + [case("index", m=2, n=32768, k=2048, data=d) for d in (RANDOM, FEW_VALUES, NEAR_TIES)]
     + [case("index", m=3, n=100000, k=2048), case("index", m=130, n=5000, k=2048)]
+    # few heads, as in Mistral Large 5
+    + [case("score", m=m, n=n, heads=h, dim=d) for h, d in ((2, 48), (3, 128), (7, 100), (8, 128), (9, 16)) for m, n in ((1, 5), (8, 481), (17, 1450))]
+    + [case("index", m=m, n=n, k=2048, heads=h) for h in (4, 8) for m, n in ((1, 2049), (1, 32768), (19, 5003))]
+    + [case("index", m=9, n=3000, k=700, heads=h, mixed=mix, data=d) for h in (4, 8) for mix in (0, 1) for d in (FEW_VALUES, NEAR_TIES)]
 )
 
 BENCH = (
     [case("index", m=m, n=n, k=2048) for m, n in ((1, 8192), (16, 8192), (1, 32768), (16, 32768), (64, 32768), (1, 131072))]
+    + [case("index", m=m, n=n, k=2048, heads=h) for h in (4, 8) for m, n in ((1, 8192), (16, 8192), (1, 32768), (16, 32768))]
     + [case("score", m=m, n=32768) for m in (1, 16)]
     + [case("select", m=m, n=n, k=2048) for m, n in ((1, 32768), (16, 32768), (64, 32768), (1, 131072))]
 )

@@ -1,0 +1,15 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "Logits of 32 heads by 32 rows and the weighted rows on the M5's tensor operations, float32 for attend, float16 for the E4M3 codes of attend_fp8, whose chunks need no walk and go side by side; the choice by digits of 10 bits, one threadgroup a token",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Four sources, all MIT. pla_weigh, pla_share, pla_sum and pla_add follow mla_mpp_weigh, _share, _sum and _add of tr-infer at 038d46ce5, crates/tr-model/src/metal/tensor_ops.metal, which are its path for Hy4-flash on an M5 and are themselves adapted from latent-attention/metal-tensor-ops of this repository. Changed: attend also reads Q8_0 and FP8 rows, which pla_gather decodes; a window that the end of the ring cuts in two is gathered as a list is, once for all tokens of a batch; a chunk starts at a token's first row, as attend_fp8 needs it, where the original starts one at the batch's first row and lets a tile of 32 heads go over from one token to the next; batches are smaller, for rows that fit a cache are read faster. pla_select follows qsa_select of qwen-sparse-attention in this repository, not tr-infer's pl_select_topk, which sorts by four digits of 8 bits and puts -0 below 0. attend_fp8 (pla_quantize, the rounding in pla_weigh, pla_share_fp8) is written from the specification: tr-infer has no Metal kernel for it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "select": {},
+    "attend": {"latent": {"multiple_of": 16}, "rope": {"multiple_of": 16}},
+    "attend_fp8": {"latent": {"multiple_of": 16}, "rope": {"multiple_of": 16}, "parts": {"min": 1}}
+  }
+}

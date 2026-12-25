@@ -1,0 +1,16 @@
+{
+  "name": "cpu-neon",
+  "summary": "One thread of an Arm CPU, every GGUF format here: 8-bit products of codes and activation digits with sdot, and smmla from two tokens; mul and mul_q8 straight from the file's bytes, the others from strips of 16 rows",
+  "backend": "cpu",
+  "requires": "AArch64 with the 8-bit dot products (FEAT_DotProd: Armv8.4, or an option before that); the matrix products (FEAT_I8MM) are used where there are any",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (crates/tr-kernels/src/ggml_neon.rs, ggml_gemv.rs, quant_dot.rs, q8_0.rs, code_strips_neon.rs, code_strips.rs and quant.rs at 7f35110d0, MIT, the same copyright holder; not public, contributed by its copyright holder), from Rust to C++. gguf_rows.cpp has its row products for mul_q8: the same rounding, integers and scales; gguf_strips.cpp its strips of 16 rows and the kernels for one and for four tokens. Changed: products of two rows by two tokens with smmla (tr-infer has sdot only); a block is decoded once for up to 32 tokens in every format; third and fifth bits lie in planes of 32 bytes; small integers become floats by an addition, for scvtf is slow on Arm's Neoverse cores; activations are rounded with NEON (Q8_K's and Q8_0's are scalar loops there); mul_q8x2's second digit has a 256th of the first one's scale, as SPEC.md has it, where tr-infer gives it a scale of its own. Added for this repository: mul, by three or four 8-bit digits; vector code for Q4_0, Q5_0 and Q5_1 (loops over single codes in tr-infer) and integer products for Q4_1, IQ1_S and IQ1_M (float32 there). The tables of the IQ formats, the block layouts and the rounding of mul_q8 follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
+  "ops": {
+    "mul": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29]}, "k": {"multiple_of": 32}},
+    "mul_q8": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29]}, "k": {"multiple_of": 32}},
+    "mul_q8x1": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23]}, "k": {"multiple_of": 32}},
+    "mul_q8x2": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23]}, "k": {"multiple_of": 32}}
+  }
+}

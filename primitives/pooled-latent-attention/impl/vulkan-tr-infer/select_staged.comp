@@ -1,0 +1,98 @@
+#version 460
+// `select` of pooled latent attention (../../SPEC.md), a workgroup a token, for as many groups as fit in shared memory.
+//
+// Four passes over 8-bit digits, the highest first, narrow the cut down to one score; sums over what each invocation's groups
+// contribute then say where in the list they go.
+//
+// Needs subgroups of exactly 32. Dispatch (x, y, 1) with x * y at least m.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint STAGED = 8192;  // room for groups, a multiple of 256: 4 STAGED + 2,080 bytes of shared memory
+layout(push_constant) uniform Push { uint m, n, ratio, top; } p;
+layout(set = 0, binding = 0) readonly buffer Scores { uint scores[]; };   // [m][n], float32 bits
+layout(set = 0, binding = 1) readonly buffer Pos { int pos[]; };          // [m]
+layout(set = 0, binding = 2) writeonly buffer Idx { int idx[]; };         // [m][(top + 1) * ratio]
+
+shared uint keys[STAGED];
+shared uint bins[2][256];  // the digits of this pass; the next one's are zero already
+shared uint parts[8];
+
+// Unsigned numbers in the order of the floats, -0 with 0. By their bits: a float comparison may take subnormal numbers for zero.
+uint order(uint u) { return u == 0x80000000u ? u : (u & 0x80000000u) != 0 ? ~u : u | 0x80000000u; }
+
+// The sum of x over the invocations before this one.
+uint before(uint x) {
+    const uint here = subgroupExclusiveAdd(x), all = subgroupAdd(x);
+    if (subgroupElect()) parts[gl_SubgroupID] = all;
+    barrier();
+    uint sum = here;
+    [[unroll]] for (uint s = 0; s < 8; ++s) sum += s < gl_SubgroupID ? parts[s] : 0;
+    barrier();
+    return sum;
+}
+
+void main() {
+    const uint id = gl_SubgroupID * 32 + gl_SubgroupInvocationID, t = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (t >= p.m) return;
+    const uint here = uint(pos[t]), whole = here / p.ratio, width = (p.top + 1) * p.ratio, to = t * width;  // `whole`: the groups in the ranking
+    // The token's own group follows the chosen ones, or everything is listed.
+    const uint room = whole <= p.top ? 0 : p.top * p.ratio, from = whole <= p.top ? 0 : whole * p.ratio;
+    for (uint i = room + id; i < width; i += 256) idx[to + i] = from + i - room <= here ? int(from + i - room) : -1;
+    if (whole <= p.top) return;
+    const uint row = t * p.n;
+    // The first digit is counted while the scores arrive, eight at a time.
+    [[unroll]] for (uint i = 0; i < 2; ++i) bins[i][id] = 0;
+    barrier();
+    for (uint b = id; b < whole; b += 2048) {
+        uint v[8];
+        [[unroll]] for (uint i = 0; i < 8; ++i) v[i] = scores[row + min(b + 256 * i, p.n - 1)];
+        [[unroll]] for (uint i = 0; i < 8; ++i)
+            if (b + 256 * i < whole) {
+                const uint key = order(v[i]);
+                keys[b + 256 * i] = key;
+                atomicAdd(bins[0][key >> 24], 1);
+            }
+    }
+    uint known = 0, need = p.top;
+    [[unroll]] for (uint pass = 0; pass < 4; ++pass) {
+        const uint shift = 24 - 8 * pass;
+        if (pass != 0) {
+            for (uint b = id; b < whole; b += 256) {
+                const uint key = keys[b];
+                if (key >> shift + 8 == known) atomicAdd(bins[pass % 2][key >> shift & 255], 1);
+            }
+        }
+        barrier();
+        // Invocation 255 - d has digit d and learns how many keys have a higher one: exactly one digit holds the cut.
+        const uint digit = 255 - id, count = bins[pass % 2][digit], above = before(count);
+        const bool cut = above < need && need <= above + count;
+        const uint found = subgroupAdd(cut ? digit + 1 : 0), left = subgroupAdd(cut ? need - above : 0);
+        bins[pass % 2][digit] = 0;
+        if (subgroupElect()) parts[gl_SubgroupID] = found << 16 | left;  // `left` is at most the number of groups
+        barrier();
+        uint all = 0;
+        [[unroll]] for (uint s = 0; s < 8; ++s) all |= parts[s];
+        known = known << 8 | (all >> 16) - 1;
+        need = all & 0xffffu;
+        barrier();
+    }
+    // Chosen are the keys above `known` and, of those equal to it, the first `need`.
+    const uint per = (whole + 255) / 256, lo = min(id * per, whole), hi = min(lo + per, whole);
+    uint more = 0, ties = 0;
+    for (uint b = lo; b < hi; ++b) {
+        const uint key = keys[b];
+        more += key > known ? 1 : 0;
+        ties += key == known ? 1 : 0;
+    }
+    const uint both = before(more << 16 | ties);
+    uint rank = both & 0xffffu;
+    uint at = to + ((both >> 16) + min(rank, need)) * p.ratio;
+    for (uint b = lo; b < hi; ++b) {
+        const uint key = keys[b];
+        if (key < known) continue;
+        if (key == known && ++rank > need) continue;
+        for (uint i = 0; i < p.ratio; ++i) idx[at++] = int(b * p.ratio + i);
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "Masks and ReLU within the convolution. A depthwise one computes each number for itself, others are products of 64 channels by 256 places in shared memory; float32 throughout",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; tested on 12.0",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda/encoder_f32.cu at 7f35110d0: conv2d_subsample_kernel and mask_time_relu_kernel. Kept: the arithmetic and, in depthwise convolutions, the loops. Changed: the masks before and after and the ReLU, which were launches of their own, are part of the convolution, and the input is not written; convolutions over several channels are computed in tiles, where the original reads the input and the weights again for each number of the output; padding of a different size at the end. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "convolve": {}
+  }
+}

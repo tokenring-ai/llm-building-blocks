@@ -1,0 +1,53 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "A read, with the normalisation or the gate's input behind it, in one threadgroup a token that goes over the slots once for all reads; the gate's products on the M5's tensor operations",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "From tr-infer at 7f35110d0 (MIT), crates/tr-model/src/metal: ar_read of sinkhorn.metal, and the steps that runtime.mm runs after it, rmsnorm_rows, round_bf16_f32 and ar_merge. Kept: a threadgroup a token whose threads own columns. Changed in ar_read: one pass over the slots for all sources and all reads, with one reduction, where the original has two barriers for each source and a kernel for each read; the normalisations and the gate's input in the same kernel; up to 16 sources instead of 8, and rows of any length. Written for this repository: ar_down, ar_round, ar_gate and ar_gate_few, on the tensor operations of the M5 or, for a small gate, with a thread for each channel, which join the products with the two matrices and the mix; the original multiplies with its general bfloat16 kernels. Original against this on an M5 Ultra, microseconds, h = 2304: a read of 5 sources by 1 and 256 tokens, 22.6 and 22.4 against 4.5 and 10.0; three of them 65 and 66 against 6.7 and 14.3; three merges, 109 and 668 against 25 and 67, with errors of the same size. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "read": {
+      "n_src": {
+        "min": 1,
+        "max": 16
+      },
+      "reads": {
+        "min": 1,
+        "max": 4
+      },
+      "h": {
+        "max": 32768
+      }
+    },
+    "read_norm": {
+      "n_src": {
+        "min": 1,
+        "max": 16
+      },
+      "reads": {
+        "min": 1,
+        "max": 4
+      },
+      "h": {
+        "max": 32768
+      }
+    },
+    "merge_bf16": {
+      "n_src": {
+        "min": 1,
+        "max": 16
+      },
+      "reads": {
+        "min": 1,
+        "max": 4
+      },
+      "h": {
+        "max": 32768
+      }
+    }
+  }
+}

@@ -1,0 +1,130 @@
+#version 460
+// What comes before attend: clips, norms, the sigmoid of the gates, and the conversion to the cache's types (../../SPEC.md).
+//
+// A subgroup of 32 takes a query head of a token, with its q, r and gate, or a head of its keys and values. Dispatch
+// (x, y) with x * y * 8 at least m * (heads + kv_heads).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 256) in;
+const uint F32 = 0, F16 = 1, Q8_0 = 8, BF16 = 30;  // ggml's numbers
+layout(constant_id = 0) const uint K = 1;      // type of the keys
+layout(constant_id = 1) const uint V = 1;      // and of the values
+layout(constant_id = 2) const uint DIM = 128;  // channels of a head
+layout(push_constant) uniform Push {
+    uint m, n, cap, heads, kv_heads, dim, rel;
+    float qk_max, rel_max, norm_eps, log_floor, log_alpha;
+} p;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };            // [m][heads][DIM]
+layout(set = 0, binding = 1) readonly buffer R { float r[]; };            // [m][heads][rel]
+layout(set = 0, binding = 2) readonly buffer Gate { float gate[]; };      // [m][heads][DIM]
+layout(set = 0, binding = 3) readonly buffer NewK { float k_new[]; };     // [m][kv_heads][DIM]
+layout(set = 0, binding = 4) readonly buffer NewV { float v_new[]; };
+layout(set = 0, binding = 5) readonly buffer QScale { float q_scale[]; };  // [heads][DIM]
+layout(set = 0, binding = 6) readonly buffer RScale { float r_scale[]; };  // [heads][rel]
+layout(set = 0, binding = 7) writeonly buffer QOut { float q_out[]; };
+layout(set = 0, binding = 8) writeonly buffer ROut { float r_out[]; };
+layout(set = 0, binding = 9) writeonly buffer GateOut { float gate_out[]; };
+// The cache [cap][kv_heads][DIM], as floats, 16-bit numbers or codes, and its scales
+layout(set = 0, binding = 10) writeonly buffer K4 { float k4[]; };
+layout(set = 0, binding = 10) writeonly buffer K2 { uint16_t k2[]; };
+layout(set = 0, binding = 10) writeonly buffer K1 { int8_t k1[]; };
+layout(set = 0, binding = 11) writeonly buffer KScale { uint16_t k_scale[]; };
+layout(set = 0, binding = 12) writeonly buffer V4 { float v4[]; };
+layout(set = 0, binding = 12) writeonly buffer V2 { uint16_t v2[]; };
+layout(set = 0, binding = 12) writeonly buffer V1 { int8_t v1[]; };
+layout(set = 0, binding = 13) writeonly buffer VScale { uint16_t v_scale[]; };
+
+const uint LOADS = (DIM + 31) / 32;  // an invocation has channels 32 i + lane of a vector
+#define EACH_CHANNEL [[unroll]] for (uint i = 0; i < LOADS; ++i) if (DIM % 32 == 0 || 32 * i + lane < DIM)
+
+// To float16, halves to even, by hand: how packHalf2x16 rounds is up to the GPU.
+uint to_half(float v) {
+    const uint b = floatBitsToUint(v), sign = b >> 16 & 0x8000u, a = b & 0x7fffffffu;
+    if (a >= 0x7f800000u) return sign | (a > 0x7f800000u ? 0x7e00u : 0x7c00u);
+    if (a < 0x38800000u) return sign | uint(roundEven(uintBitsToFloat(a) * 16777216.0));
+    return sign | min((a - 0x38000000u + 0xfffu + (a >> 13 & 1u)) >> 13, 0x7c00u);
+}
+uint to_bf16(float v) {
+    const uint b = floatBitsToUint(v);
+    return (b + 0x7fffu + (b >> 16 & 1u)) >> 16;
+}
+
+// e^x for x <= 0. The built-in one may be off by (3 + 2 |x|) units in the last place.
+float exp_of(float x) {
+    const float n = max(roundEven(x * 1.44269504), -126.0), f = fma(n, -1.42860677e-6, fma(n, -0.693145752, max(x, -87.3)));
+    float s = 1.0 / 720.0;
+    s = fma(s, f, 1.0 / 120.0);
+    s = fma(s, f, 1.0 / 24.0);
+    s = fma(s, f, 1.0 / 6.0);
+    s = fma(s, f, 0.5);
+    s = fma(s, f, 1.0);
+    s = fma(s, f, 1.0);
+    return s * uintBitsToFloat(uint(int(n) + 127) << 23);
+}
+
+void put(bool key, uint at, float v) {
+    const uint type = key ? K : V;
+    if (type == F32) {
+        if (key) k4[at] = v;
+        else v4[at] = v;
+    } else if (type == Q8_0) {
+        const float d = subgroupMax(abs(v)) / 127.0, c = d >= 1.17549435e-38 ? v / d : 0.0;
+        const int8_t code = int8_t(sign(c) * floor(abs(c) + 0.5));  // halves away from zero
+        if (key) k1[at] = code;
+        else v1[at] = code;
+        if (subgroupElect()) {
+            if (key) k_scale[at / 32] = uint16_t(to_half(d));
+            else v_scale[at / 32] = uint16_t(to_half(d));
+        }
+    } else {
+        const uint16_t bits = uint16_t(type == F16 ? to_half(v) : to_bf16(v));
+        if (key) k2[at] = bits;
+        else v2[at] = bits;
+    }
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, all = p.heads + p.kv_heads;
+    const uint item = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 8 + gl_SubgroupID;
+    const uint t = item / all, head = item % all, position = p.n - p.m + t;
+    if (t >= p.m) return;
+    if (head >= p.heads) {
+        const uint h = head - p.heads, from = (t * p.kv_heads + h) * DIM, to = (position % p.cap * p.kv_heads + h) * DIM;
+        float x[LOADS], y[LOADS];
+        vec2 sum = vec2(0.0);
+        EACH_CHANNEL {
+            x[i] = k_new[from + 32 * i + lane], y[i] = v_new[from + 32 * i + lane];
+            sum += vec2(x[i] * x[i], y[i] * y[i]);
+        }
+        sum = subgroupAdd(sum);
+        const float fk = min(1.0, p.qk_max / (sqrt(sum.x) + 1e-6)), fv = 1.0 / sqrt(sum.y / float(DIM) + p.norm_eps);
+        EACH_CHANNEL {
+            put(true, to + 32 * i + lane, x[i] * fk);
+            put(false, to + 32 * i + lane, y[i] * fv);
+        }
+        return;
+    }
+    const uint row = t * p.heads + head;
+    float x[LOADS], z = 0.0;
+    vec2 sum = vec2(0.0);
+    EACH_CHANNEL {
+        x[i] = q[row * DIM + 32 * i + lane] * q_scale[head * DIM + 32 * i + lane];
+        sum.x += x[i] * x[i];
+    }
+    if (lane < p.rel) z = r[row * p.rel + lane] * r_scale[head * p.rel + lane];
+    sum.y = z * z;
+    sum = subgroupAdd(sum);
+    const float tau = 1.0 + p.log_alpha * log(max(1.0, float(position + 1) / p.log_floor));
+    const vec2 f = tau * min(vec2(1.0), vec2(p.qk_max, p.rel_max) / (sqrt(sum) + 1e-6));
+    EACH_CHANNEL {
+        const float g = gate[row * DIM + 32 * i + lane], e = exp_of(-abs(g));
+        q_out[row * DIM + 32 * i + lane] = x[i] * f.x;
+        gate_out[row * DIM + 32 * i + lane] = (g < 0.0 ? e : 1.0) / (1.0 + e);
+    }
+    if (lane < p.rel) r_out[row * p.rel + lane] = z * f.y;
+}

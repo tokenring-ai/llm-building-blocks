@@ -1,0 +1,13 @@
+# Only for NVIDIA Thor: the instructions are in the architecture's "a" variant alone.
+if(CMAKE_CUDA_COMPILER)
+  if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native")
+    set(architectures ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+  else()
+    set(architectures ${CMAKE_CUDA_ARCHITECTURES})
+  endif()
+  if(architectures MATCHES "(^|;)110")
+    lbb_implementation(experts_tcgen05.cu binding.cpp)
+    target_link_libraries(${LBB_TARGET} PRIVATE CUDA::cudart_static)
+    set_target_properties(${LBB_TARGET} PROPERTIES CUDA_ARCHITECTURES 110a)
+  endif()
+endif()

@@ -1,0 +1,21 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "One thread, AVX-512: four tokens at a time where rows of weights are multiplied, one pass over the streams elsewhere",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 038d46ce5, from Rust to C++: crates/tr-kernels/src/sigmoid_hc.rs (pre, norm_post), crates/tr-model/src/exec/pipeline/hc.rs (norm_inject, mix, post), with the vector operations of crates/tr-kernels/src/elem.rs (exp512, sums of squares, the RMS norm) and the four tokens by four rows of crates/tr-kernels/src/smallgemm.rs. Changed: that product serves pre as well, which there takes nine passes over a token, and sums are put aside every 1024 columns; norm_post adds to the streams in one pass, where the original first mixes them with an identity matrix; mix does a channel's streams together instead of going over a copy of the gates once for each step; post and norm_inject can be one pass; ends of rows are masked vectors instead of scalar loops; the rounding to bfloat16 is in the pass of the norm and in AVX-512F. mix_bf16 is new. The division of the work among threads is left out. The arithmetic was checked against the published code of both models in transformers (Apache-2.0); no code was taken from it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "pre": {"hc": {"min": 1, "max": 8}},
+    "norm_post": {"hc": {"min": 1, "max": 8}},
+    "norm_inject": {"hc": {"min": 1, "max": 8}},
+    "mix": {"hc": {"min": 1, "max": 8}},
+    "post": {"hc": {"min": 1, "max": 8}},
+    "post_norm_inject": {"hc": {"min": 1, "max": 8}},
+    "norm_inject_bf16": {"hc": {"min": 1, "max": 8}},
+    "post_norm_inject_bf16": {"hc": {"min": 1, "max": 8}},
+    "mix_bf16": {"hc": {"min": 1, "max": 8}}
+  }
+}

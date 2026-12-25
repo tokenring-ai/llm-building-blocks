@@ -6,6 +6,9 @@
 //   -DROUNDED  for `mul_quant`: the nearest FP4 or FP8 number, NVFP4's times its scale's FP8 part, as float16
 //   -DFLOATS   the same as float32, scale included, for rows.comp
 //
+// With -DMX, for MXFP4 and MXFP8 weights, a scale belongs to 32 columns and not to 128, `mul_mxfp8` takes the place of `mul_quant`,
+// and -DFLOATS leaves the scale apart, for the product may be subnormal.
+//
 // The rounding is defined to the bit, but a division in Vulkan is not: `divide` below is exact.
 //
 // A workgroup takes 256 columns of one token. Dispatch (ceil(k / 256), m; for tiles m rounded up to a multiple of 16).
@@ -13,13 +16,24 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef MX
+#extension GL_GOOGLE_include_directive : require
+#endif
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint FORMAT = 0;  // as in SPEC.md
 layout(push_constant) uniform Push { uint k, m; float x_scale; } p;
 layout(set = 0, binding = 0) readonly buffer X { float x[]; };           // [m][k]
 layout(set = 0, binding = 1) writeonly buffer Parts { uint parts[]; };  // [m / 16][k / 128][4][PARTS][16 tokens][32 columns], or floats [m][k]
 layout(set = 0, binding = 2) writeonly buffer Scales { float scales[]; };  // [m / 16][k / 128][16 tokens]
-layout(set = 0, binding = 3) readonly buffer Peak { float peak[]; };      // [m], for FP8 by rows
+layout(set = 0, binding = 3) readonly buffer Peak { float peak[]; };      // [m], for FP8 by rows, and for MX tiles
+
+#ifdef MX
+#define FP4 (FORMAT == 4)  // the order of columns
+#include "lift.glsl"
+layout(set = 0, binding = 0) readonly buffer Bits { uint x_bits[]; };  // the same memory: float arithmetic may flush subnormal numbers
+#else
+#define FP4 (FORMAT == 0)
+#endif
 
 shared float tops[8];
 
@@ -29,6 +43,9 @@ float larger(float v, uint lanes) {
 }
 float segment_max(float v) {  // over the 128 columns
     v = larger(v, 32);
+#ifdef MX
+    return v;
+#endif
     if (gl_SubgroupInvocationID == 0) tops[gl_SubgroupID] = v;
     barrier();
     const uint s = gl_SubgroupID / 4 * 4;
@@ -81,14 +98,35 @@ void main() {
     const uint PARTS = 2;
     const float top = segment_max(abs(v));
     const int e = clamp(14 - (int(floatBitsToUint(top) >> 23) - 127), -126, 126);
-    precise const float a = abs(v) * uintBitsToFloat(uint(e + 127) << 23), high = nearest(a, 10, -14), low = a - high;  // exact
+#ifdef MX
+    const uint all = j < p.k && t < p.m ? x_bits[t * p.k + j] : 0, bits = all & 0x7fffffff;
+    precise const float a = bits < 0x800000 ? float(bits) * uintBitsToFloat(uint(max(e - 149, -126) + 127) << 23) : abs(v) * uintBitsToFloat(uint(e + 127) << 23);
+#else
+    precise const float a = abs(v) * uintBitsToFloat(uint(e + 127) << 23);
+#endif
+    precise const float high = nearest(a, 10, -14), low = a - high;  // exact
     part = vec2(high, low * 2048.0);
+#ifdef MX
+    if (all >> 31 != 0) part = -part;
+#else
     if (v < 0.0) part = -part;
+#endif
     scale = uintBitsToFloat(uint(127 - e) << 23);
 #else
     const uint PARTS = 1;
     const float a = abs(v);
     float value = 0.0, scale8 = 1.0;
+#ifdef MX
+    // The least e with top <= 448 * 2^e = 1.75 * 2^(e + 8)
+    const uint top = floatBitsToUint(segment_max(a)), all = j < p.k && t < p.m ? x_bits[t * p.k + j] : 0, bits = all & 0x7fffffff;
+    const int e = int(top >> 23) - 127 - 8 + int((top & 0x7fffff) > 0x600000);
+    scale = 0.0;
+    if (e >= -126) {
+        const float at_scale = bits < 0x800000 ? float(bits) * uintBitsToFloat(uint(max(-149 - e, -126) + 127) << 23) : a * uintBitsToFloat(uint(127 - e) << 23);
+        value = nearest(at_scale, 3, -6);
+        scale = uintBitsToFloat(uint(127 + e) << 23);
+    }
+#else
     if (FORMAT == 0) {
         scale8 = nearest(min(divide(larger(a, 16), 6.0) * p.x_scale, 448.0), 3, -6);
         scale = divide(scale8, p.x_scale);
@@ -97,12 +135,22 @@ void main() {
         scale = FORMAT == 1 ? p.x_scale : divide(FORMAT == 2 ? peak[min(t, p.m - 1)] : segment_max(a), 448.0);
         if (scale > 0.0) value = nearest(min(divide(a, scale), 448.0), 3, -6);
     }
-#ifdef FLOATS
+#endif
+#if defined(FLOATS) && defined(MX)
+    if (j >= p.k) return;
+    parts[t * p.k + j] = floatBitsToUint(value) | (all & 0x80000000u);
+    if (lane == 0) scales[t * (p.k / 32) + j / 32] = scale;
+    return;
+#elif defined(FLOATS)
     if (j < p.k) parts[t * p.k + j] = floatBitsToUint(value * scale) | (floatBitsToUint(v) & 0x80000000u);
     return;
 #else
     part.x = FORMAT == 0 ? value * scale8 : value;
+#ifdef MX
+    part.x = uintBitsToFloat(floatBitsToUint(value) | (all & 0x80000000u));
+#else
     if (v < 0.0) part.x = -part.x;
+#endif
     if (FORMAT == 0) scale = 1.0;
 #endif
 #endif
@@ -111,11 +159,15 @@ void main() {
     if (j / 128 >= segments) return;  // whole subgroups
     const uint at = t / 16 * segments + j / 128;
     [[unroll]] for (uint d = 0; d < PARTS; ++d) {
-        const float other = FORMAT == 0 ? subgroupShuffleXor(part[d], 4) : subgroupShuffleXor(part[d], 2);
+        const float other = FP4 ? subgroupShuffleXor(part[d], 4) : subgroupShuffleXor(part[d], 2);
         // the order of weights.glsl
-        const uint to = FORMAT == 0 ? lane / 8 * 4 + lane % 4 : lane / 4 * 2 + lane % 2;
-        if ((lane & (FORMAT == 0 ? 4 : 2)) == 0) parts[((at * 4 + c / 32) * PARTS + d) * 256 + t % 16 * 16 + to] = packHalf2x16(vec2(part[d], other));
+        const uint to = FP4 ? lane / 8 * 4 + lane % 4 : lane / 4 * 2 + lane % 2;
+        if ((lane & (FP4 ? 4 : 2)) == 0) parts[((at * 4 + c / 32) * PARTS + d) * 256 + t % 16 * 16 + to] = packHalf2x16(vec2(part[d], other));
     }
+#ifdef MX
+    if (lane == 0) scales[(at * 4 + c / 32) * 16 + t % 16] = scale * lift_of(peak[min(t, p.m - 1)]);
+#else
     if (c == 0) scales[at * 16 + t % 16] = scale;
+#endif
 #endif
 }
