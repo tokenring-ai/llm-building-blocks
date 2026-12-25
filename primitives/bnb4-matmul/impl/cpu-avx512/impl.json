@@ -1,0 +1,15 @@
+{
+  "name": "cpu-avx512",
+  "summary": "One thread, straight from the checkpoint's bytes: row by row for a few tokens, decoded panels of 32 rows for more",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Ported to C++ from tr-infer, crates/tr-kernels/src/bnb4.rs (decode and the product of one row) and crates/tr-format/src/bnb4.rs (scales) at commit a96a6804a667853f5c86c822e1a03d423d950c4f. tr-infer is not public; its copyright holder contributed this under MIT. Changed: the codes are unpacked with one shift instead of three operations, a row is multiplied with up to four tokens, and batches go by panels, whose shape, transposition and tile product are from this repository's quantized-matmul/cpu-avx512 (MIT, same author).",
+  "ops": {
+    "mul": {"block": {"multiple_of": 32}},
+    "decode": {"block": {"multiple_of": 32}},
+    "scales": {}
+  }
+}

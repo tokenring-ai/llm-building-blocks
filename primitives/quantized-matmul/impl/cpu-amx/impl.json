@@ -1,0 +1,13 @@
+{
+  "name": "cpu-amx",
+  "summary": "One thread, straight from the GGUF bytes: AMX-INT8 tiles for two and more tokens, AVX-512 (VNNI or not) for one and for other CPUs, where cpu-avx512 is faster for batches, all with the same bits",
+  "backend": "cpu",
+  "requires": "x86-64 Linux with AVX-512F, BW, DQ and VL; faster with VNNI, and for batches with AMX-INT8",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Ported to C++ from tr-infer, crates/tr-kernels/src/ggml_q8_amx.rs at commit 6497516914ba1c1d35f1c41c695ecb6089d32bca. tr-infer is not public; its copyright holder contributed this under MIT. Changed: the activations are rounded here and laid out by blocks, a block of weights is packed once for up to 256 tokens instead of 32, and the VNNI and BW paths take four tokens or four rows at a time; the tiles start at 2 tokens instead of 4. The rounding is from cpu-avx512 beside it (MIT, same author); it and the block layout follow ggml (MIT).",
+  "ops": {
+    "mul_q8": {"type": {"values": [8]}, "k": {"multiple_of": 32}}
+  }
+}

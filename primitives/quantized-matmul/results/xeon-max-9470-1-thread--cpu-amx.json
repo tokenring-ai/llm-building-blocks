@@ -1,0 +1,93 @@
+{
+ "implementation": "cpu-amx",
+ "source_sha256": "2809ff53b1bef8c2cc8b3eb97a0552cbfff9ce78d6b3c85777ae66f1095bd3cb",
+ "date": "2026-12-25",
+ "hardware": {
+  "cpu": "Intel(R) Xeon(R) CPU Max 9470"
+ },
+ "largest_error": {
+  "mul_q8": {
+   "y": 5.002440341879876e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "mul_q8",
+   "params": {
+    "m": 1,
+    "type": 8,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 32,
+   "median_us": 689.93,
+   "min_us": 688.824,
+   "max_us": 704.802
+  },
+  {
+   "op": "mul_q8",
+   "params": {
+    "m": 16,
+    "type": 8,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 16,
+   "median_us": 1705.554,
+   "min_us": 1701.128,
+   "max_us": 1726.043
+  },
+  {
+   "op": "mul_q8",
+   "params": {
+    "m": 256,
+    "type": 8,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 2,
+   "median_us": 15875.046,
+   "min_us": 15788.998,
+   "max_us": 16133.012
+  },
+  {
+   "op": "mul_q8",
+   "params": {
+    "m": 1,
+    "type": 8,
+    "n": 4096,
+    "k": 12288
+   },
+   "calls_per_batch": 8,
+   "median_us": 2952.826,
+   "min_us": 2891.528,
+   "max_us": 3059.681
+  },
+  {
+   "op": "mul_q8",
+   "params": {
+    "m": 16,
+    "type": 8,
+    "n": 4096,
+    "k": 12288
+   },
+   "calls_per_batch": 4,
+   "median_us": 5023.431,
+   "min_us": 4979.922,
+   "max_us": 5044.653
+  },
+  {
+   "op": "mul_q8",
+   "params": {
+    "m": 256,
+    "type": 8,
+    "n": 4096,
+    "k": 12288
+   },
+   "calls_per_batch": 1,
+   "median_us": 48610.696,
+   "min_us": 48325.463,
+   "max_us": 48751.698
+  }
+ ]
+}
