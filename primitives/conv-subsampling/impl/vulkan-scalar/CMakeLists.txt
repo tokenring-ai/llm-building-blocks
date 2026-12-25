@@ -1,0 +1,6 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  lbb_vulkan_shader(each each.comp)
+  lbb_vulkan_shader(few few.comp)
+  lbb_vulkan_shader(full full.comp)
+endif()

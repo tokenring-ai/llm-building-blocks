@@ -1,0 +1,49 @@
+#version 460
+// Rotary positions in two dimensions (../../SPEC.md). An invocation takes a pair of channels of a row through all heads, with one sine
+// and cosine. Dispatch (x, 1, z) with x * z * 64 at least n * dim / 2.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint n, heads, dim, sections, adjacent, split; } p;
+layout(set = 0, binding = 0) buffer X { float x[]; };                // [n][heads][dim], in place
+layout(set = 0, binding = 1) readonly buffer Pos { int pos[]; };     // [n][2]
+layout(set = 0, binding = 2) readonly buffer Freq { float freq[]; };  // [dim / 2]
+
+// Vulkan promises little of sin() and cos(). This is good to about 1e-7 for angles up to some 2^22: minus k quarter turns, in three
+// parts of pi / 2, then the series, whose coefficients are fitted to |x| <= pi / 4.
+vec2 cos_sin(float t) {
+    precise const float k = roundEven(t * 0.636619772);
+    precise float x = fma(k, -uintBitsToFloat(0x3fc90fdbu), t);
+    x = fma(k, -uintBitsToFloat(0xb33bbd2eu), x);
+    x = fma(k, -uintBitsToFloat(0xa6f72cedu), x);
+    precise const float z = x * x;
+    precise float s = fma(z, 2.86567956e-6, -1.98559923e-4), c = fma(z, 2.44677067e-5, -1.38877297e-3);
+    s = fma(s, z, 8.33338592e-3), c = fma(c, z, 4.16666567e-2);
+    s = fma(s, z, -1.66666672e-1), c = fma(c, z, -0.5);
+    s = fma(s * z, x, x), c = fma(c, z, 1.0);
+    const int turn = int(k) & 3;
+    const vec2 y = (turn & 1) == 0 ? vec2(c, s) : vec2(s, c);
+    return vec2(turn == 1 || turn == 2 ? -y.x : y.x, turn >= 2 ? -y.y : y.y);
+}
+
+const uint MOST = 4;  // heads at once
+void main() {
+    const uint pairs = p.dim / 2, width = p.dim / p.sections, half_ = width / 2;
+    const uint e = (gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64 + gl_LocalInvocationIndex;
+    if (e >= p.n * pairs) return;
+    const uint row = e / pairs, j = e % pairs, section = j / half_, i = j % half_;
+    const uint a = section * width + (p.adjacent != 0 ? 2 * i : i), b = p.adjacent != 0 ? a + 1 : a + half_;
+    const vec2 t = cos_sin(float(pos[2 * row + (j >= p.split ? 1 : 0)]) * freq[j]);
+    for (uint h0 = 0; h0 < p.heads; h0 += MOST) {
+        float u[MOST], v[MOST];
+        [[unroll]] for (uint i = 0; i < MOST; ++i) {
+            const uint head = (row * p.heads + min(h0 + i, p.heads - 1)) * p.dim;
+            u[i] = x[head + a], v[i] = x[head + b];
+        }
+        [[unroll]] for (uint i = 0; i < MOST; ++i)
+            if (h0 + i < p.heads) {
+                const uint head = (row * p.heads + h0 + i) * p.dim;
+                x[head + a] = fma(u[i], t.x, -(v[i] * t.y));
+                x[head + b] = fma(u[i], t.y, v[i] * t.x);
+            }
+    }
+}

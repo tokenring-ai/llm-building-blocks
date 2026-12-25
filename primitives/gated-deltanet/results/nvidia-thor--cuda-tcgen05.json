@@ -1,0 +1,65 @@
+{
+ "implementation": "cuda-tcgen05",
+ "source_sha256": "0c135ff480468c6add6b05de999087de10c2635926d7e3d4cd0fc5e364096b78",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "NVIDIA Thor",
+  "driver": "580.00"
+ },
+ "largest_error": {
+  "delta": {
+   "y": 8.407158750097599e-07,
+   "state": 7.562056389182528e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "delta",
+   "params": {
+    "m": 1,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 512,
+   "median_us": 48.69,
+   "min_us": 48.422,
+   "max_us": 49.22
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 16,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 512,
+   "median_us": 49.923,
+   "min_us": 49.479,
+   "max_us": 50.251
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 64,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 512,
+   "median_us": 55.986,
+   "min_us": 55.76,
+   "max_us": 56.22
+  },
+  {
+   "op": "delta",
+   "params": {
+    "m": 512,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 128,
+   "median_us": 304.083,
+   "min_us": 303.027,
+   "max_us": 306.367
+  }
+ ]
+}

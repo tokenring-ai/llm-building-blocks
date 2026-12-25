@@ -375,6 +375,9 @@ __device__ __forceinline__ void barrier_wait(uint64_t* b, uint32_t phase) {
                               shared_address(b)),
                           "r"(phase) : "memory");)
 }
+// Before a copy into a buffer whose last contents were read with ordinary loads: the barrier alone does not keep a late
+// load from seeing the new contents.
+__device__ __forceinline__ void copy_after_loads() { ON_SM120(asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");) }
 __device__ __forceinline__ void load_box(uint32_t shared, const CUtensorMap* map, int byte, int row, uint64_t* b) {
     ON_SM120(asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];\n" ::"r"(shared),
                           "l"(map), "r"(byte), "r"(row), "r"(shared_address(b)) : "memory");)
@@ -498,6 +501,7 @@ tile_product(const __grid_constant__ CUtensorMap a_map, const __grid_constant__ 
                 const int stage = step % Steps;
                 if (step >= Steps) barrier_wait(&empty[stage], uint32_t((step / Steps - 1) & 1));
                 const uint32_t at = base + stage * STAGE;
+                copy_after_loads();
                 barrier_expect(&full[stage], STAGE);
                 load_box(at, &a_map, i * STEP / 2, row, &full[stage]);
                 load_box(at + A, &b_map, i * STEP / 2, t.expert * rows + piece * WEIGHT_ROWS, &full[stage]);

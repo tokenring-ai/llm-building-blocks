@@ -115,6 +115,9 @@ __device__ __forceinline__ void bar_wait(uint64_t* bar, uint32_t phase) {
                  "@!P1 bra LAB_WAIT_%=;\n"
                  "}" ::"r"(shared_address(bar)), "r"(phase) : "memory");
 }
+// Before a copy into a buffer whose last contents were read with ordinary loads: the barrier alone does not keep a late
+// load from seeing the new contents.
+__device__ __forceinline__ void copy_after_loads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
 // The tile of matrix `map` at (byte column, row) to shared memory; its bytes count for `bar`.
 __device__ __forceinline__ void copy_tile(uint32_t to, const CUtensorMap* map, int col, int row, uint64_t* bar) {
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(to),
@@ -145,6 +148,7 @@ struct Ring {
     }
     __device__ __forceinline__ void fill(const CUtensorMap& x, const CUtensorMap& W, int step, int t0, int r0) {
         if (issued++ >= STAGES) bar_wait(empty + stage, phase);
+        copy_after_loads();
         bar_expect(full + stage, BYTES);
         const uint32_t to = shared_address(memory) + stage * BYTES;
         copy_tile(to, &x, step * STEP_BYTES, t0, full + stage);

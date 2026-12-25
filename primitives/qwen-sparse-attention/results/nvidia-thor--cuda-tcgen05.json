@@ -1,0 +1,101 @@
+{
+ "implementation": "cuda-tcgen05",
+ "source_sha256": "d5671b2a13c1ea3e2972c66fe0d4c0561bd53083f275009e7c67ae3d5f3debfb",
+ "date": "2026-12-24",
+ "hardware": {
+  "gpu": "NVIDIA Thor",
+  "driver": "580.00"
+ },
+ "largest_error": {
+  "attend": {
+   "y": 4.596378392468677e-08
+  }
+ },
+ "timings": [
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 256,
+   "median_us": 145.55,
+   "min_us": 144.87,
+   "max_us": 145.798
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 8,
+    "v_type": 8
+   },
+   "calls_per_batch": 64,
+   "median_us": 332.52,
+   "min_us": 327.054,
+   "max_us": 333.167
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 8,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 256,
+   "median_us": 147.484,
+   "min_us": 146.99,
+   "max_us": 147.774
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 31,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 128,
+   "median_us": 209.879,
+   "min_us": 208.75,
+   "max_us": 210.48
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 8,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 8,
+    "v_type": 8
+   },
+   "calls_per_batch": 64,
+   "median_us": 334.654,
+   "min_us": 332.093,
+   "max_us": 335.831
+  }
+ ]
+}

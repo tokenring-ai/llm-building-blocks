@@ -1,0 +1,13 @@
+{
+  "name": "cuda-tcgen05",
+  "summary": "For prompts: 64 tokens at a time as matrix products on the tensor cores of NVIDIA Thor (tcgen05), with float16 pairs for float32's accuracy; faster than cuda-chunked from about 17 to 32 tokens on",
+  "backend": "cuda",
+  "requires": "NVIDIA Thor (compute capability 11.0); compiled for sm_110a, by CUDA 13.0 or later. Not built for other GPUs",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda/gdn_prefill_tcgen05.cu at 358104260: gdn_chunk_prep and gdn_chunk_tcgen05. The chunks as matrix products follow the design of llama.cpp's ggml/src/ggml-cuda/gated-delta-net-mma.cu (MIT, the ggml authors; https://github.com/ggml-org/llama.cpp/blob/1e7cca681d74feb5306a33ad7a13779bc7e3fcbb/ggml/src/ggml-cuda/gated-delta-net-mma.cu), which llama.cpp ported from https://github.com/tetherto/qvac-fabric-llm.cpp at 53f0027d8070 (MIT, the same copyright line), so their notice is kept. Changed for this repository: every operand is a pair of float16 numbers scaled by powers of two instead of single bfloat16 numbers for q, k and the state, which brings the error down to float32's; decays are multiplied up; one thread of a warp of its own starts the products, whose first matrices are in tensor memory, while the others write the output; separate q, k and v with the norm optional, the state as [key][value], any ratio of heads and either order of them, and scratch memory from the caller. Prompts of several sequences in one call are not included. The instructions follow NVIDIA's PTX manual. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "delta": {"dk": {"values": [128]}, "dv": {"values": [128]}}
+  }
+}

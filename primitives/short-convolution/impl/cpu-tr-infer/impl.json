@@ -1,0 +1,18 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "Token after token over 512 channels at a time with the weights turned once; one or two tokens 16 channels after another; on one thread",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 358104260, translated from Rust: conv_silu_seq16_raw and shortconv_seq16_raw of crates/tr-kernels/src/conv.rs (here by_channels), exp512 and silu512 of crates/tr-kernels/src/elem.rs, conv_side of crates/tr-model/src/dflash2.rs (here convolve of a Block), and the rounding to bfloat16 around the convolution of crates/tr-model/src/gdn_precision.rs. silu, silu_bf16 and block give the original's numbers to the bit; gated uses fused multiply-adds in the order of silu, where the original multiplies and adds apart. New here: by_tokens, for more than 32 tokens; weights turned with permutes and gathers; any number of channels, not only multiples of 16; blocks of tokens in one call. Left out: the copies of the history that let a rejected draft be taken back, and the centred form of an encoder. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "silu": {"taps": {"min": 2, "max": 8}},
+    "silu_bf16": {"taps": {"min": 2, "max": 8}},
+    "gated": {"taps": {"min": 2, "max": 8}},
+    "block": {"taps": {"min": 1, "max": 8}}
+  }
+}

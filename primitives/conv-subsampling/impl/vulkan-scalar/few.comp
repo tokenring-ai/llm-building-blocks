@@ -1,0 +1,23 @@
+#version 460
+// A convolution whose sums have at most 16 terms, as over the one channel of a spectrogram, see ../../SPEC.md: an invocation keeps what
+// the kernel sees at its 4 places in registers and computes up to 64 output channels of it. The weights are the same for the whole
+// workgroup, so an AMD GPU reads them into scalar registers. Dispatch (ceil(fours of all lines / 64), ceil(out / 64), 1).
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "conv.glsl"
+const int CHANNELS = 64;
+
+void main() {
+    const int line = PLAIN ? p.to_frames * p.to_bins : p.to_bins, fours = up(line, 4), e = int(gl_GlobalInvocationID.x);
+    if (e >= (PLAIN ? 1 : p.to_frames) * fours) return;
+    const int t = PLAIN ? 0 : e / fours, first = begins(e % fours, line);
+    const int counted = PLAIN ? p.to_valid * p.to_bins : t < p.to_valid ? line : 0;
+    vec4 v[TERMS];
+    [[unroll]] for (int j = 0; j < TERMS; ++j) v[j] = term(j, t, first, line);
+    const int o0 = int(gl_WorkGroupID.y) * CHANNELS;
+    for (int o = o0; o < min(o0 + CHANNELS, p.out_); ++o) {
+        vec4 sum = vec4(0.0);
+        [[unroll]] for (int j = 0; j < TERMS; ++j) sum = fma(vec4(weight[uint(o) * TERMS + j]), v[j], sum);
+        store((uint(o) * p.to_frames + t) * p.to_bins, first, line, counted, sum + bias[o]);
+    }
+}

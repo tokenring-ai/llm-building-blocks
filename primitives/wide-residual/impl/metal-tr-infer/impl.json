@@ -1,0 +1,16 @@
+{
+  "name": "metal-tr-infer",
+  "summary": "One threadgroup a token, whose threads own a few columns of all streams: write, up to two reads and their norms in one pass, with the sums in registers",
+  "backend": "metal",
+  "requires": "an Apple M1 or later (GPU family Apple7) and macOS 14",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 358104260, crates/tr-model/src/metal/wide_res_ml5.metal: ml5_wide_res_post (here wide_write, and the first half of a write_read) and ml5_wide_res_pre (wide_read), each a threadgroup of 256 threads for a token. Changed: write and read in one pass, as in hyper-connections/impl/metal-fused of this repository; a thread takes four columns at a time and keeps their sums in registers, where the original wrote them to its output and read them again for the norm; larger threadgroups for few tokens; the sigmoids are computed once for a dispatch, and more exactly. New: two addends, two reads, read_rows, up to 8 streams. On an M5 Ultra, microseconds, original against this, 3 streams of 3072: write_read of 1 token 37 and 4.8, of 256 31 and 15, of 1024 81 and 45. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "read": {"hc": {"min": 1, "max": 8}, "h": {"max": 32768}},
+    "write": {"hc": {"min": 1, "max": 8}, "h": {"max": 32768}},
+    "write_read": {"hc": {"min": 1, "max": 8}, "h": {"max": 32768}},
+    "read_rows": {"hc": {"min": 1, "max": 8}, "h": {"max": 32768}}
+  }
+}

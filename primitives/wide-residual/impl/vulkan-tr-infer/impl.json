@@ -1,0 +1,16 @@
+{
+  "name": "vulkan-tr-infer",
+  "summary": "A workgroup for a token, whose invocations own a few columns of all streams: write, up to two reads and their norms in one pass, with the sums in registers",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3 and subgroups of 32 (NVIDIA, AMD from RDNA)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 358104260, crates/tr-model/src/vulkan/wide_res_ml5.comp: its two modes, the write and a read, each a workgroup of 256 invocations for a token. Changed: write and read in one pass; an invocation takes 4 columns at a time, more of them at once if there are few, and keeps their sums in registers, where the original wrote them to its output and read them again for the norm; the sigmoids are computed once, an invocation each, and do not rely on Vulkan's exp() and division, which cost the original up to 3.0e-7 of the streams; more workgroups for a token if there are few tokens. New: two addends, two reads in one pass, read_rows, up to 8 streams. Microseconds, original against this, 3 streams of 3072, write_read of 1, 256 and 1024 tokens: on an RTX 4070 17.1 and 5.6, 28.6 and 18.2, 317 and 226; on a Radeon 8060S 17.2 and 3.3, 61 and 28, 1294 and 504. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "read": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "write": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "write_read": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}},
+    "read_rows": {"hc": {"min": 1, "max": 8}, "m": {"max": 65535}}
+  }
+}

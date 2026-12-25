@@ -1,0 +1,109 @@
+{
+ "implementation": "vulkan-cooperative",
+ "source_sha256": "978c8cc44bf203bed0b35e001e89c35c50c6516c448bc281a3ef88d0c95a89e0",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "NVIDIA GeForce RTX 4070",
+  "driver": "NVIDIA 615.71.10"
+ },
+ "largest_error": {
+  "attend": {
+   "short": 2.553158203032859e-07,
+   "y": 4.110679440823499e-07,
+   "long": 6.278987763839165e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "attend",
+   "params": {
+    "n": 125,
+    "valid": 125,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 1024,
+   "median_us": 24.183,
+   "min_us": 24.081,
+   "max_us": 24.421
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 375,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 256,
+   "median_us": 86.401,
+   "min_us": 85.258,
+   "max_us": 86.688
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 200,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 512,
+   "median_us": 53.397,
+   "min_us": 53.273,
+   "max_us": 53.565
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1500,
+    "valid": 1500,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 32,
+   "median_us": 765.171,
+   "min_us": 760.953,
+   "max_us": 766.97
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 125,
+    "valid": 125,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 512,
+   "median_us": 44.457,
+   "min_us": 44.167,
+   "max_us": 44.596
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 375,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 128,
+   "median_us": 172.077,
+   "min_us": 171.168,
+   "max_us": 172.969
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1500,
+    "valid": 1500,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 16,
+   "median_us": 1850.147,
+   "min_us": 1844.127,
+   "max_us": 1856.485
+  }
+ ]
+}

@@ -1,0 +1,13 @@
+{
+  "name": "vulkan-cooperative",
+  "summary": "Pairs of float16 numbers on cooperative matrices with float32 sums: a subgroup has 16 queries of a head and walks over the keys once; 16 positions serve 16 keys and the keys after them; the keys in pieces side by side when there are few queries",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3, subgroups of 32 (NVIDIA, AMD from RDNA), float16 cooperative matrices of 16 x 16 with float32 results (VK_KHR_cooperative_matrix) and float16 numbers that keep their subnormals",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After tr-infer at 358104260 (MIT), crates/tr-model/src/vulkan/tower.comp and tgemm.comp. The attention there is a chain: the two biased queries, a matrix product with the keys and one with all 2n - 1 positions, a softmax that adds the two with the rows of the second shifted, and a product for the sums, with all logits of a head in memory. Kept: the formulas and the masks. Here one walk does all of it, as in kv-attention/impl/vulkan-cooperative of this repository, which came from tr-infer too. New: the products by distance, of which a step computes one group and has the other from the step before; a pass before the walk that cuts the operands into pairs and lays them out for the matrices; the pieces. Microseconds, original against this, 8 heads of 64, 125, 375 and 1500 rows: on an RTX 4070 47 and 25, 163 and 89, 2068 and 786; on a Radeon 8060S 47 and 21, 209 and 63, 5109 and 759. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {"dim": {"min": 1, "max": 256}}
+  }
+}

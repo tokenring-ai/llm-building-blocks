@@ -1,0 +1,13 @@
+{
+  "name": "rocm-scalar",
+  "summary": "Convolutions as a matrix product in float32: a thread has 16 output channels at 4 places of a line in registers, and the weights, the same for the whole wave, come from scalar registers",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After tr-infer at 358104260 (MIT), crates/tr-model/src/hip/tower.hip. Its k_conv3s2 and k_dwconv compute one output number per thread, and its pointwise convolution is k_gemm on transposed copies of the maps. Kept: the kernels' formulas and the treatment of the padding's frames. Changed: threads take many output numbers at a time, weights are read once for a wave, and pointwise convolutions need no transposed copies. New: any kernel size, stride and padding. On a Radeon 8060S, microseconds, original against this: the first convolution (1 to 256 channels, 3000 frames of 128 bins) 2259 and 575, depthwise on 1500 frames of 64 bins 1661 and 565, pointwise on 750 of 32 4682 and 491, on 375 of 16 692 and 92. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "convolve": {}
+  }
+}

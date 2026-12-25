@@ -1,0 +1,149 @@
+{
+ "implementation": "cpu-tr-infer",
+ "source_sha256": "561a4769d98d2454f967a3a7d79917eb388ce94dda43be1e16b0e83d1564dc9f",
+ "date": "2026-12-25",
+ "hardware": {
+  "cpu": "Intel(R) Xeon(R) CPU Max 9470"
+ },
+ "largest_error": {
+  "inputs": {
+   "inputs": 1.825055869760056e-07
+  },
+  "gate": {
+   "a": 1.1316954551785391e-07
+  },
+  "add": {
+   "x": 1.281119161761267e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "inputs",
+   "params": {
+    "m": 1,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 16384,
+   "median_us": 1.444,
+   "min_us": 1.42,
+   "max_us": 1.453
+  },
+  {
+   "op": "inputs",
+   "params": {
+    "m": 16,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 1024,
+   "median_us": 27.51,
+   "min_us": 27.379,
+   "max_us": 27.718
+  },
+  {
+   "op": "inputs",
+   "params": {
+    "m": 256,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 32,
+   "median_us": 869.047,
+   "min_us": 865.709,
+   "max_us": 871.927
+  },
+  {
+   "op": "gate",
+   "params": {
+    "m": 1,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 262144,
+   "median_us": 0.143,
+   "min_us": 0.143,
+   "max_us": 0.144
+  },
+  {
+   "op": "gate",
+   "params": {
+    "m": 16,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.525,
+   "min_us": 3.522,
+   "max_us": 3.575
+  },
+  {
+   "op": "gate",
+   "params": {
+    "m": 256,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 1024,
+   "median_us": 37.557,
+   "min_us": 37.484,
+   "max_us": 37.803
+  },
+  {
+   "op": "gate",
+   "params": {
+    "m": 1024,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 128,
+   "median_us": 167.912,
+   "min_us": 167.616,
+   "max_us": 168.674
+  },
+  {
+   "op": "add",
+   "params": {
+    "m": 1,
+    "h": 1536
+   },
+   "calls_per_batch": 262144,
+   "median_us": 0.139,
+   "min_us": 0.139,
+   "max_us": 0.14
+  },
+  {
+   "op": "add",
+   "params": {
+    "m": 16,
+    "h": 1536
+   },
+   "calls_per_batch": 8192,
+   "median_us": 2.796,
+   "min_us": 2.785,
+   "max_us": 2.807
+  },
+  {
+   "op": "add",
+   "params": {
+    "m": 256,
+    "h": 1536
+   },
+   "calls_per_batch": 256,
+   "median_us": 86.879,
+   "min_us": 86.751,
+   "max_us": 87.778
+  },
+  {
+   "op": "add",
+   "params": {
+    "m": 1024,
+    "h": 1536
+   },
+   "calls_per_batch": 64,
+   "median_us": 373.388,
+   "min_us": 372.539,
+   "max_us": 374.644
+  }
+ ]
+}

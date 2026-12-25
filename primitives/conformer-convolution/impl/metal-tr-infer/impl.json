@@ -1,0 +1,14 @@
+{
+  "name": "metal-tr-infer",
+  "summary": "A thread takes 4 channels by 4 or 8 rows, and slides a window of the input through its registers, 8 taps at a time",
+  "backend": "metal",
+  "requires": "an Apple M1 or later (GPU family Apple7) and macOS 14",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 358104260, crates/tr-model/src/metal/encoder.metal: enc_conformer_glu (here cc_gate) and enc_conformer_dw (cc_convolve). Changed: a thread computes four channels, and in cc_convolve 4 or 8 rows of them, where the original has a thread for each number of the output; the bias is added after the products; the sigmoid of the gate is more exact. New: any number of taps before the row. Left out: a gate without a sigmoid. On an M5 Ultra, microseconds, original against this: gate of 1500 rows of 1024 channels 11.4 and 10.3; convolve with 9 taps for 375 rows of 512 channels 8.2 and 5.3, for 1500 of 1024 33 and 11; with 31 taps for 375 of 512 19 and 8.1. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "gate": {},
+    "convolve": {}
+  }
+}

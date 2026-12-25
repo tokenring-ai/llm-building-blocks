@@ -1,0 +1,6 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  lbb_vulkan_shader(prepare prepare.comp)
+  lbb_vulkan_shader(attend attend.comp)
+  lbb_vulkan_shader(merge merge.comp)
+endif()

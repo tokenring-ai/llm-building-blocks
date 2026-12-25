@@ -1,0 +1,13 @@
+{
+  "name": "metal-tr-infer",
+  "summary": "A kernel for each shape: four bins of a depthwise channel, 16 channels of a sum of few terms, and matrix products of 32 channels by 32 bins on the M5's tensor operations for the rest",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 358104260, crates/tr-model/src/metal/encoder.metal: enc_conv2d_subsample (here cs_each and cs_few) and enc_conv1x1_chw (cs_tile), with enc_mask_time, which runs before and after them there. Changed: the masks are part of the convolution; a thread computes 4 bins, or 16 channels by 4 bins, where the original has a thread for each number of the output; the 1 x 1 convolution is a matrix product on the tensor operations, in parts of 64 terms. New: cs_tile for kernels larger than 1 over many channels, for which four simdgroups gather what the kernel sees; padding of its own at the end; the ReLU can be left out. On an M5 Ultra, microseconds, original against this, 256 channels: 1 to 256 channels over 3000 x 128, 606 and 56; depthwise over 1500 x 64, 254 and 90; 1 x 1 over 750 x 32, 2025 and 130. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "convolve": {}
+  }
+}

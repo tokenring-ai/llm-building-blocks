@@ -1,0 +1,24 @@
+#version 460
+// Adds up the pieces of attend.comp. An invocation takes a channel of a head of a row; as many heads as fit share a workgroup.
+// Dispatch (x, 1, z) with x * z at least the rows over 256 / dim, rounded up.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint rows, dim, pieces; } p;          // rows: n * heads; dim: at most 256
+layout(set = 0, binding = 0) readonly buffer Part { float part[]; };       // [pieces][rows][dim]
+layout(set = 0, binding = 1) readonly buffer Heads { vec2 heads[]; };      // [pieces][rows]: exponent, sum of the weights
+layout(set = 0, binding = 2) writeonly buffer Result { float result[]; };  // [rows][dim]
+
+void main() {
+    const uint fit = 256 / p.dim, i = gl_LocalInvocationIndex, channel = i % p.dim;
+    const uint row = (gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x) * fit + i / p.dim;
+    if (i / p.dim >= fit || row >= p.rows) return;
+    float exponent = -1e30;
+    for (uint s = 0; s < p.pieces; ++s) exponent = max(exponent, heads[s * p.rows + row].x);
+    float sum = 0.0, total = 0.0;
+    for (uint s = 0; s < p.pieces; ++s) {
+        const vec2 head = heads[s * p.rows + row];
+        const float f = uintBitsToFloat(uint(int(max(head.x - exponent, -127.0)) + 127) << 23);
+        total = fma(head.y, f, total);
+        sum = fma(part[(s * p.rows + row) * p.dim + channel], f, sum);
+    }
+    result[row * p.dim + channel] = total > 0.0 ? sum / total : 0.0;
+}

@@ -1,0 +1,161 @@
+{
+ "implementation": "metal-tensor-ops",
+ "source_sha256": "fab2cacee8bc33d188b2c3b34b5312e0461ce5a17372c19a04d774aea428ea3f",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "Apple M5 Ultra",
+  "driver": "macOS Version 27.0.1 (Build 26A434)"
+ },
+ "largest_error": {
+  "rotate": {
+   "x": 5.259560775166186e-08
+  },
+  "attend": {
+   "short": 3.487559586194122e-07,
+   "y": 3.189813373602812e-07,
+   "long": 3.1417930653210715e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "rotate",
+   "params": {
+    "n": 1024,
+    "heads": 16,
+    "dim": 72,
+    "sections": 1,
+    "adjacent": 0
+   },
+   "calls_per_batch": 4096,
+   "median_us": 8.923,
+   "min_us": 8.86,
+   "max_us": 8.969
+  },
+  {
+   "op": "rotate",
+   "params": {
+    "n": 4096,
+    "heads": 16,
+    "dim": 72,
+    "sections": 1,
+    "adjacent": 0
+   },
+   "calls_per_batch": 1024,
+   "median_us": 20.394,
+   "min_us": 20.319,
+   "max_us": 20.449
+  },
+  {
+   "op": "rotate",
+   "params": {
+    "n": 4096,
+    "heads": 12,
+    "dim": 64,
+    "sections": 2,
+    "adjacent": 0
+   },
+   "calls_per_batch": 2048,
+   "median_us": 13.589,
+   "min_us": 13.528,
+   "max_us": 13.674
+  },
+  {
+   "op": "rotate",
+   "params": {
+    "n": 2304,
+    "heads": 16,
+    "dim": 96,
+    "sections": 2,
+    "adjacent": 1
+   },
+   "calls_per_batch": 2048,
+   "median_us": 15.061,
+   "min_us": 15.021,
+   "max_us": 15.098
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 256,
+    "heads": 16,
+    "dim": 72,
+    "ranges": 0,
+    "window": 0
+   },
+   "calls_per_batch": 1024,
+   "median_us": 38.455,
+   "min_us": 38.42,
+   "max_us": 38.487
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1024,
+    "heads": 16,
+    "dim": 72,
+    "ranges": 0,
+    "window": 0
+   },
+   "calls_per_batch": 128,
+   "median_us": 295.526,
+   "min_us": 294.609,
+   "max_us": 297.106
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1024,
+    "heads": 12,
+    "dim": 64,
+    "ranges": 0,
+    "window": 0
+   },
+   "calls_per_batch": 128,
+   "median_us": 179.471,
+   "min_us": 179.238,
+   "max_us": 179.838
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 2304,
+    "heads": 16,
+    "dim": 72,
+    "ranges": 0,
+    "window": 0
+   },
+   "calls_per_batch": 16,
+   "median_us": 1332.669,
+   "min_us": 1328.841,
+   "max_us": 1333.883
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 2304,
+    "heads": 16,
+    "dim": 96,
+    "ranges": 2,
+    "window": 32
+   },
+   "calls_per_batch": 64,
+   "median_us": 518.033,
+   "min_us": 512.14,
+   "max_us": 522.122
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1024,
+    "heads": 16,
+    "dim": 72,
+    "ranges": 1,
+    "window": 700
+   },
+   "calls_per_batch": 128,
+   "median_us": 218.851,
+   "min_us": 218.285,
+   "max_us": 219.538
+  }
+ ]
+}

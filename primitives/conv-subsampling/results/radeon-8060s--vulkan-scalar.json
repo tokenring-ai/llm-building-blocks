@@ -1,0 +1,118 @@
+{
+ "implementation": "vulkan-scalar",
+ "source_sha256": "dcb9318bf722047bef14883605e8b52de8dffbabf12a5a2bd46fe08c92d4828a",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "AMD Radeon Graphics (RADV GFX1151)",
+  "driver": "radv Mesa 25.0.7-2+deb13u1"
+ },
+ "largest_error": {
+  "convolve": {
+   "y": 1.520346865515089e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "convolve",
+   "params": {
+    "in": 1,
+    "out": 256,
+    "frames": 3000,
+    "bins": 128,
+    "kernel": 3,
+    "stride": 2,
+    "depthwise": 0,
+    "valid": 3000
+   },
+   "calls_per_batch": 64,
+   "median_us": 455.936,
+   "min_us": 455.682,
+   "max_us": 464.538
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "in": 256,
+    "out": 256,
+    "frames": 1500,
+    "bins": 64,
+    "kernel": 3,
+    "stride": 2,
+    "depthwise": 1,
+    "valid": 1500
+   },
+   "calls_per_batch": 64,
+   "median_us": 569.43,
+   "min_us": 568.79,
+   "max_us": 571.719
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "in": 256,
+    "out": 256,
+    "frames": 750,
+    "bins": 32,
+    "kernel": 1,
+    "stride": 1,
+    "depthwise": 0,
+    "valid": 750
+   },
+   "calls_per_batch": 64,
+   "median_us": 385.246,
+   "min_us": 367.631,
+   "max_us": 386.993
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "in": 256,
+    "out": 256,
+    "frames": 750,
+    "bins": 32,
+    "kernel": 3,
+    "stride": 2,
+    "depthwise": 1,
+    "valid": 750
+   },
+   "calls_per_batch": 1024,
+   "median_us": 37.226,
+   "min_us": 35.607,
+   "max_us": 38.252
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "in": 256,
+    "out": 256,
+    "frames": 375,
+    "bins": 16,
+    "kernel": 1,
+    "stride": 1,
+    "depthwise": 0,
+    "valid": 375
+   },
+   "calls_per_batch": 256,
+   "median_us": 89.448,
+   "min_us": 78.121,
+   "max_us": 92.131
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "in": 256,
+    "out": 256,
+    "frames": 200,
+    "bins": 32,
+    "kernel": 1,
+    "stride": 1,
+    "depthwise": 0,
+    "valid": 150
+   },
+   "calls_per_batch": 256,
+   "median_us": 92.883,
+   "min_us": 80.913,
+   "max_us": 95.402
+  }
+ ]
+}

@@ -1,0 +1,17 @@
+#version 460
+// `write`: an invocation takes four channels of one token through all streams. Needs subgroups of 32.
+// Dispatch (ceil(h / 256), m, 1).
+#extension GL_GOOGLE_include_directive : require
+#include "wide.glsl"
+layout(local_size_x = 64) in;
+
+void main() {
+    const uint d = gl_GlobalInvocationID.x * 4, t = gl_WorkGroupID.y, h = p.h;
+    const bool mine = d < h;
+    const uint at = mine ? d : 0, left = h - at;
+    vec4 v[HC], more = READ(y, t * h + at, left);
+    EACH(s, HC) v[s] = READ(streams, (t * HC + s) * h + at, left);
+    if (ADDS == 2) more += READ(y, (p.m + t) * h + at, left);
+    weights();
+    if (mine) EACH(s, HC) WRITE(streams, (t * HC + s) * h + d, left, fma(vec4(keep[s]), v[s], take[s] * more));
+}

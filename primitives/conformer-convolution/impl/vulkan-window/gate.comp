@@ -1,0 +1,30 @@
+#version 460
+// The gate, see ../../SPEC.md. Dispatch (x, 1, z) with x * z * 64 at least the fours of channels of all rows.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "common.glsl"
+layout(push_constant) uniform Push { int n, channels, valid; } p;
+layout(set = 0, binding = 0) readonly restrict buffer X { float x[]; };  // [n][2 * channels]
+layout(set = 0, binding = 0) readonly restrict buffer X4 { vec4 x4[]; };
+layout(set = 0, binding = 1) writeonly restrict buffer Y { float y[]; };  // [n][channels]
+
+vec4 load(uint at) {
+    if (FOURS) return x4[at / 4];
+    vec4 v;
+    EACH(i, 4) v[i] = x[at + (NARROW ? min(i, p.channels - 1) : i)];
+    return v;
+}
+
+void main() {
+    const uint e = (gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64 + gl_LocalInvocationIndex;
+    const uint fours = (p.channels + 3) / 4, r = e / fours;
+    if (r >= p.n) return;
+    const int c = begins(e % fours, p.channels);
+    vec4 v = vec4(0.0);
+    if (r < p.valid) {
+        const uint row = r * 2 * p.channels + c;
+        v = load(row) * sigmoid(load(row + p.channels));
+    }
+    const uint to = r * p.channels + c;
+    STORE(y, to, p.channels, v);
+}

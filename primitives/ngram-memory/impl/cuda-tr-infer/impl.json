@@ -1,0 +1,15 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "One block a stream of a token: all sums in one pass over its row, kept in registers; the filter in small blocks, from the values and two numbers a stream",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; dependent launch is used from compute capability 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 358104260: crates/tr-model/src/cuda/ngram_injection.cu (engram_inject, engram_inject_v41), nvfp4_resident_ple.cuh (ple_gate, ple_conv, ple_history) and resident_hc_norm of nvfp4_resident_helpers.cuh, with the sum over a block of op_common.cuh. The formulas are the original's. Changed: a block takes one stream, where engram_inject takes a token's streams one after the other; the norm of the query, the gate and the norm of the gated value are one kernel, where the original has three; it leaves two numbers a stream, and the filter makes the normed rows of all tokens from their values, where the original stores them; for one token the filter also moves the history on; all rows of a channel's history are loaded before one is waited for; columns are read four at a time and stay in registers; the double-precision sum of Hy4 is single; sign(0) is a parameter. Left out: the products with matrices, the check for numbers that are not finite. The arithmetic was checked against the published code of DeepSeek (MIT), of vLLM and of Transformers (Apache-2.0); no code was taken from them. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "inject": {},
+    "inject_norm": {},
+    "inject_conv": {}
+  }
+}

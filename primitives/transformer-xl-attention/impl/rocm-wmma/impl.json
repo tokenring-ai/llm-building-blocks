@@ -1,0 +1,13 @@
+{
+  "name": "rocm-wmma",
+  "summary": "Pairs of float16 numbers on the WMMA matrix instructions with float32 sums: a wave has 16 queries of a head and walks over the keys once; 16 positions serve 16 keys and the keys after them; the keys in pieces side by side when there are few queries",
+  "backend": "rocm",
+  "requires": "an AMD GPU with matrix instructions for float16 and waves of 32 lanes (RDNA 3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After tr-infer at 358104260 (MIT), crates/tr-model/src/hip/tower.hip. The attention there is a chain: the two biased queries, a matrix product with the keys and one with all 2n - 1 positions, a softmax that adds the two with the rows of the second shifted, and a product for the sums, with all logits of a head in memory. Kept: the formulas and the masks. Here one walk does all of it, as in kv-attention/impl/rocm-wmma of this repository, which came from tr-infer too. New: the products by distance, of which a step computes one group and has the other from the step before; a pass before the walk that cuts the operands into pairs and lays them out as the instructions want them; the pieces. The lane layout of the matrix instructions follows kernels that tr-infer ported from llama.cpp (MIT; its notice is in LICENSE). On a Radeon 8060S, microseconds, original against this, 8 heads of 64: 125 rows 52 and 26, 375 rows 251 and 77, 1500 rows 5691 and 981; of 128: 1500 rows 7657 and 2433. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {"dim": {"min": 1, "max": 256}}
+  }
+}

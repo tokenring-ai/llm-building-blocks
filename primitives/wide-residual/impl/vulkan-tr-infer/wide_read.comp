@@ -1,0 +1,85 @@
+#version 460
+// `read`, `read_rows` and `write_read`.
+//
+// What takes the time is memory. A workgroup takes a token, and an invocation owns the same few columns of all its streams: it loads
+// them once, writes them back with the new output in them, and keeps only their sums for the reads, in registers, until the
+// workgroup has the sum of the squares. Needs subgroups of 32. Dispatch (m, 1, 1).
+#extension GL_GOOGLE_include_directive : require
+#include "wide.glsl"
+layout(local_size_x_id = 3) in;
+layout(constant_id = 3) const uint GROUP = 256;
+layout(constant_id = 4) const uint V = 3;         // ceil(h / (4 GROUP)): vec4 of a row that an invocation owns
+layout(constant_id = 5) const bool KEEP = true;   // their sums stay in registers; else they wait in x
+layout(constant_id = 6) const bool ROWS = false;  // read_rows
+layout(set = 0, binding = 5) readonly buffer Norm { ROW norm[]; };  // [reads][h]
+layout(set = 0, binding = 6) buffer X { ROW x[]; };                 // [reads][m][h]
+layout(set = 0, binding = 7) readonly buffer Rows { int rows[]; };  // [m]
+
+shared vec2 by_subgroup[GROUP / 32];
+
+vec4 v[HC], more = vec4(0.0);  // columns at .. at + 3
+void load(uint t, uint token, uint at) {
+    const uint h = p.h, left = h - at;
+    EACH(s, HC) v[s] = READ(streams, (token * HC + s) * h + at, left);
+    if (ADDS > 0) more = READ(y, t * h + at, left);
+    if (ADDS == 2) more += READ(y, (p.m + t) * h + at, left);
+}
+
+vec2 squares = vec2(0.0);
+vec4 z[2];
+void columns(uint token, uint d) {
+    z[0] = z[1] = vec4(0.0);
+    EACH(s, HC) {
+        if (ADDS > 0) {
+            v[s] = fma(vec4(keep[s]), v[s], take[s] * more);
+            WRITE(streams, (token * HC + s) * p.h + d, p.h - d, v[s]);
+        }
+        EACH(r, READS) z[r] = fma(vec4(mix_[r * HC + s]), v[s], z[r]);
+    }
+    EACH(r, READS) squares[r] += dot(z[r], z[r]);
+}
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, t = gl_WorkGroupID.x, h = p.h, token = ROWS ? uint(rows[t]) : t;
+    // The first loads are on their way while the weights are computed.
+    load(t, token, id * 4 < h ? id * 4 : 0);
+    weights();
+    vec4 kept[KEEP ? 2 * V : 1];
+    if (KEEP) {
+        EACH(i, V) {
+            const uint d = (i * GROUP + id) * 4;
+            if (d < h) {
+                if (i > 0) load(t, token, d);
+                columns(token, d);
+                EACH(r, READS) kept[2 * i + r] = z[r];
+            }
+        }
+    } else {
+        for (uint d = id * 4; d < h; d += GROUP * 4) {
+            if (d >= GROUP * 4) load(t, token, d);
+            columns(token, d);
+            EACH(r, READS) WRITE(x, (r * p.m + t) * h + d, h - d, z[r]);
+        }
+    }
+    squares = subgroupAdd(squares);
+    if (subgroupElect()) by_subgroup[gl_SubgroupID] = squares;
+    barrier();
+    squares = vec2(0.0);
+    EACH(i, GROUP / 32) squares += by_subgroup[i];
+    EACH(r, READS) {
+        const float mean = squares[r] / float(h) + p.eps;
+        float by = inversesqrt(mean);
+        by = fma(0.5 * by, fma(-mean * by, by, 1.0), by);
+        if (KEEP) {
+            EACH(i, V) {
+                const uint d = (i * GROUP + id) * 4;
+                if (d < h) WRITE(x, (r * p.m + t) * h + d, h - d, kept[2 * i + r] * by * READ(norm, r * h + d, h - d));
+            }
+        } else {
+            for (uint d = id * 4; d < h; d += GROUP * 4) {
+                const uint at = (r * p.m + t) * h + d;
+                WRITE(x, at, h - d, READ(x, at, h - d) * by * READ(norm, r * h + d, h - d));
+            }
+        }
+    }
+}

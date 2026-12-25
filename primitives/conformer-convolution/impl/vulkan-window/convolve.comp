@@ -1,0 +1,69 @@
+#version 460
+// The depthwise convolution with the norm and SiLU, see ../../SPEC.md. An invocation computes ROWS rows of its channels together and goes over the
+// taps 8 at a time, with a window of the input in registers. So it reads a number of the input once for all the rows that need it, and
+// any number of taps takes the same registers. The terms of a row are added in the order of the taps, the bias last.
+// Dispatch (x, 1, z) with x * z * 64 at least the fours of channels of ceil(n / ROWS) rows.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "common.glsl"
+layout(constant_id = 2) const int TAPS = 9;
+layout(constant_id = 3) const bool NORM = true;
+layout(constant_id = 4) const bool SILU = true;
+layout(constant_id = 5) const int ROWS = 8;
+layout(push_constant) uniform Push { int n, channels, before; } p;
+layout(set = 0, binding = 0) readonly restrict buffer X { float x[]; };  // [n][channels]
+layout(set = 0, binding = 0) readonly restrict buffer X4 { vec4 x4[]; };
+layout(set = 0, binding = 1) readonly restrict buffer Weight { float weight[]; };     // [channels][TAPS]
+layout(set = 0, binding = 2) readonly restrict buffer Bias { float bias[]; };         // [channels]
+layout(set = 0, binding = 3) readonly restrict buffer NormScale { float norm_scale[]; };  // [channels], if NORM
+layout(set = 0, binding = 4) readonly restrict buffer NormShift { float norm_shift[]; };
+layout(set = 0, binding = 5) writeonly restrict buffer Y { float y[]; };  // [n][channels]
+
+int c;
+uvec4 channel;
+vec4 row(int r) {  // zero outside of the clip
+    if (r < 0 || r >= p.n) return vec4(0.0);
+    const uint at = uint(r) * p.channels;
+    if (FOURS) return x4[(at + c) / 4];
+    vec4 v;
+    EACH(i, 4) v[i] = x[at + channel[i]];
+    return v;
+}
+
+void main() {
+    const uint e = (gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64 + gl_LocalInvocationIndex;
+    const uint fours = (p.channels + 3) / 4;
+    const int r0 = int(e / fours) * ROWS, first = r0 - p.before;
+    if (r0 >= p.n) return;
+    c = begins(e % fours, p.channels);
+    channel = min(uvec4(c) + uvec4(0, 1, 2, 3), uvec4(p.channels - 1));
+    vec4 window[ROWS + 7], sum[ROWS];
+    EACH(i, ROWS) sum[i] = vec4(0.0);
+    EACH(i, ROWS - 1) window[i] = row(first + i);
+    for (int j0 = 0; j0 < TAPS; j0 += 8) {
+        EACH(j, 8) {
+            vec4 w = vec4(0.0);
+            window[ROWS - 1 + j] = vec4(0.0);
+            if (j0 + j < TAPS) {
+                window[ROWS - 1 + j] = row(first + ROWS - 1 + j0 + j);
+                EACH(k, 4) w[k] = weight[channel[k] * TAPS + j0 + j];
+                EACH(i, ROWS) sum[i] = fma(w, window[i + j], sum[i]);
+            }
+        }
+        EACH(i, ROWS - 1) window[i] = window[i + 8];
+    }
+    vec4 b, scale = vec4(1.0), shift = vec4(0.0);
+    EACH(k, 4) {
+        b[k] = bias[channel[k]];
+        if (NORM) scale[k] = norm_scale[channel[k]], shift[k] = norm_shift[channel[k]];
+    }
+    EACH(i, ROWS) {
+        if (r0 + i < p.n) {
+            vec4 z = sum[i] + b;
+            if (NORM) z = fma(z, scale, shift);
+            if (SILU) z *= sigmoid(z);
+            const uint to = uint(r0 + i) * p.channels + c;
+            STORE(y, to, p.channels, z);
+        }
+    }
+}

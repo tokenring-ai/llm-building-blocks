@@ -1,0 +1,5 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  lbb_vulkan_shader(gate gate.comp)
+  lbb_vulkan_shader(convolve convolve.comp)
+endif()

@@ -1,0 +1,118 @@
+{
+ "implementation": "vulkan-scalar",
+ "source_sha256": "dcb9318bf722047bef14883605e8b52de8dffbabf12a5a2bd46fe08c92d4828a",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "NVIDIA GeForce RTX 4070",
+  "driver": "NVIDIA 615.71.10"
+ },
+ "largest_error": {
+  "convolve": {
+   "y": 1.520346865515089e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "convolve",
+   "params": {
+    "in": 1,
+    "out": 256,
+    "frames": 3000,
+    "bins": 128,
+    "kernel": 3,
+    "stride": 2,
+    "depthwise": 0,
+    "valid": 3000
+   },
+   "calls_per_batch": 128,
+   "median_us": 222.167,
+   "min_us": 221.761,
+   "max_us": 224.561
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "in": 256,
+    "out": 256,
+    "frames": 1500,
+    "bins": 64,
+    "kernel": 3,
+    "stride": 2,
+    "depthwise": 1,
+    "valid": 1500
+   },
+   "calls_per_batch": 128,
+   "median_us": 263.88,
+   "min_us": 263.632,
+   "max_us": 264.8
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "in": 256,
+    "out": 256,
+    "frames": 750,
+    "bins": 32,
+    "kernel": 1,
+    "stride": 1,
+    "depthwise": 0,
+    "valid": 750
+   },
+   "calls_per_batch": 64,
+   "median_us": 354.897,
+   "min_us": 350.138,
+   "max_us": 357.15
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "in": 256,
+    "out": 256,
+    "frames": 750,
+    "bins": 32,
+    "kernel": 3,
+    "stride": 2,
+    "depthwise": 1,
+    "valid": 750
+   },
+   "calls_per_batch": 1024,
+   "median_us": 29.001,
+   "min_us": 28.839,
+   "max_us": 29.121
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "in": 256,
+    "out": 256,
+    "frames": 375,
+    "bins": 16,
+    "kernel": 1,
+    "stride": 1,
+    "depthwise": 0,
+    "valid": 375
+   },
+   "calls_per_batch": 256,
+   "median_us": 98.515,
+   "min_us": 97.935,
+   "max_us": 99.012
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "in": 256,
+    "out": 256,
+    "frames": 200,
+    "bins": 32,
+    "kernel": 1,
+    "stride": 1,
+    "depthwise": 0,
+    "valid": 150
+   },
+   "calls_per_batch": 256,
+   "median_us": 106.598,
+   "min_us": 106.33,
+   "max_us": 106.759
+  }
+ ]
+}

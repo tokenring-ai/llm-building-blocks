@@ -1,0 +1,74 @@
+#version 460
+// Cuts queries, keys and values into two float16 numbers each, x = high + low, 16 rows of a head at a time, and lays them out as the
+// cooperative matrices of attend.comp want them. Before that they are scaled by a power of two that brings the largest channel near
+// float16's largest: for each query by one of its own, for 16 rows of keys or values together.
+//
+// An invocation takes 4 rows by 4 channels. Dispatch (ceil(n / 16), heads, 3).
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);  // DenormPreserve
+layout(local_size_x_id = 1) in;                  // WIDTH
+layout(constant_id = 0) const uint DIM = 64;     // channels of a head
+layout(constant_id = 1) const uint WIDTH = 64;   // and what they are filled up to, a multiple of 16
+layout(constant_id = 2) const bool RANGES = false;
+layout(push_constant) uniform Push { uint n, heads; } p;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float k[]; };
+layout(set = 0, binding = 2) readonly buffer V { float v[]; };
+layout(set = 0, binding = 3) readonly buffer Seen { uint seen[]; };     // [n], if RANGES
+layout(set = 0, binding = 4) writeonly buffer Parts { uint parts[]; };  // [q, k, v][heads][ceil(n / 16)][high, low][16 * WIDTH / 2]
+layout(set = 0, binding = 5) writeonly buffer Lifts { int lifts[]; };   // [q, k, v][heads][rows, a multiple of 16]: the exponents
+
+shared uint peaks[16];
+
+// x at 11 significant bits, which a float16 holds. By hand: compilers take float(float16_t(x)) for x and lose the rest.
+vec4 upper(vec4 x) { return uintBitsToFloat((floatBitsToUint(x) + 0x1000u) & 0xffffe000u); }
+float times(int e) { return uintBitsToFloat(uint(e + 127) << 23); }
+
+void main() {
+    const uint me = gl_LocalInvocationIndex, kind = gl_WorkGroupID.z, h = gl_WorkGroupID.y, group = gl_WorkGroupID.x, groups = gl_NumWorkGroups.x;
+    const uint row0 = me / (WIDTH / 4) * 4, c = me % (WIDTH / 4) * 4;
+    if (me < 16) peaks[me] = 0;
+    barrier();
+    vec4 x[4];
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const uint row = group * 16 + row0 + i;
+        bool counts = row < p.n;
+        if (RANGES && counts && kind > 0) counts = seen[row] != 0;
+        x[i] = vec4(0.0);
+        if (counts) {
+            const uint at = (row * p.heads + h) * DIM + c;
+            [[unroll]] for (uint e = 0; e < 4; ++e)
+                if (c + e < DIM) x[i][e] = kind == 0 ? q[at + e] : kind == 1 ? k[at + e] : v[at + e];
+        }
+        const vec4 a = abs(x[i]);
+        atomicMax(peaks[row0 + i], floatBitsToUint(max(max(a.x, a.y), max(a.z, a.w))));
+    }
+    barrier();
+    uint all = 0;
+    [[unroll]] for (uint i = 0; i < 16; ++i) all = max(all, peaks[i]);
+    const uint base = ((kind * p.heads + h) * groups + group) * 16 * WIDTH;
+    f16vec4 high[4], low[4];
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        // The power of two that brings the peak into [2^14, 2^15), within what a float32 can be
+        const uint peak = kind == 0 ? peaks[row0 + i] : all;
+        const int up = clamp(14 - (int(peak >> 23 & 255) - 127), -126, 126);
+        if (c == 0) lifts[((kind * p.heads + h) * groups + group) * 16 + row0 + i] = up;
+        const vec4 y = x[i] * times(up);
+        high[i] = f16vec4(upper(y)), low[i] = f16vec4(y - upper(y));
+    }
+    [[unroll]] for (uint part = 0; part < 2; ++part) {
+        const f16vec4 y[4] = part == 0 ? high : low;
+        const uint to = base + part * 8 * WIDTH;
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            if (kind < 2) {  // [row][channel]
+                parts[to + (row0 + i) * WIDTH / 2 + c / 2] = packFloat2x16(y[i].xy);
+                parts[to + (row0 + i) * WIDTH / 2 + c / 2 + 1] = packFloat2x16(y[i].zw);
+            } else {  // [channel][row]
+                parts[to + (c + i) * 8 + row0 / 2] = packFloat2x16(f16vec2(y[0][i], y[1][i]));
+                parts[to + (c + i) * 8 + row0 / 2 + 1] = packFloat2x16(f16vec2(y[2][i], y[3][i]));
+            }
+        }
+    }
+}

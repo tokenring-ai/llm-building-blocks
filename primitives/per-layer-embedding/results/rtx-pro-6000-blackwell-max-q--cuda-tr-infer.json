@@ -1,0 +1,150 @@
+{
+ "implementation": "cuda-tr-infer",
+ "source_sha256": "6fdc8a7ec555e3a33901f9d228a5139f7c3dead92351be6358e46e7f353bc6aa",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "driver": "620.70.06"
+ },
+ "largest_error": {
+  "inputs": {
+   "inputs": 1.9205928567009424e-07
+  },
+  "gate": {
+   "a": 1.1024467076734648e-07
+  },
+  "add": {
+   "x": 1.4314210841881988e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "inputs",
+   "params": {
+    "m": 1,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 16384,
+   "median_us": 1.459,
+   "min_us": 1.455,
+   "max_us": 1.464
+  },
+  {
+   "op": "inputs",
+   "params": {
+    "m": 16,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 16384,
+   "median_us": 1.534,
+   "min_us": 1.531,
+   "max_us": 1.539
+  },
+  {
+   "op": "inputs",
+   "params": {
+    "m": 256,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 4096,
+   "median_us": 9.261,
+   "min_us": 9.259,
+   "max_us": 9.272
+  },
+  {
+   "op": "gate",
+   "params": {
+    "m": 1,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 16384,
+   "median_us": 1.436,
+   "min_us": 1.431,
+   "max_us": 1.445
+  },
+  {
+   "op": "gate",
+   "params": {
+    "m": 16,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 16384,
+   "median_us": 1.45,
+   "min_us": 1.447,
+   "max_us": 1.456
+  },
+  {
+   "op": "gate",
+   "params": {
+    "m": 256,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 16384,
+   "median_us": 1.454,
+   "min_us": 1.448,
+   "max_us": 1.458
+  },
+  {
+   "op": "gate",
+   "params": {
+    "m": 1024,
+    "layers": 35,
+    "dim": 256
+   },
+   "calls_per_batch": 16384,
+   "median_us": 1.732,
+   "min_us": 1.684,
+   "max_us": 1.758
+  },
+  {
+   "op": "add",
+   "params": {
+    "m": 1,
+    "h": 1536
+   },
+   "calls_per_batch": 16384,
+   "median_us": 1.458,
+   "min_us": 1.454,
+   "max_us": 1.462
+  },
+  {
+   "op": "add",
+   "params": {
+    "m": 16,
+    "h": 1536
+   },
+   "calls_per_batch": 16384,
+   "median_us": 1.532,
+   "min_us": 1.529,
+   "max_us": 1.537
+  },
+  {
+   "op": "add",
+   "params": {
+    "m": 256,
+    "h": 1536
+   },
+   "calls_per_batch": 16384,
+   "median_us": 2.396,
+   "min_us": 2.337,
+   "max_us": 2.396
+  },
+  {
+   "op": "add",
+   "params": {
+    "m": 1024,
+    "h": 1536
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.418,
+   "min_us": 4.172,
+   "max_us": 4.428
+  }
+ ]
+}

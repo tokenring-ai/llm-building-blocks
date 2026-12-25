@@ -248,6 +248,10 @@ TESTS = (
     + [read(2, 30000, k, 8, 2, 128, t) for t in (F32, F16) for k in (2451, 2465, 6137, 6150, 9000)] + [read(1, 30000, 12000, 2, 1, 128, F16)]
     + [read(m, 6000, 2051, kt=t, **QWEN) for t in TYPES for m in (1, 3)] + [read(40, 6000, 2051, 16, 2, 256)]
     + [read(m, 6000, 2048, h, 1, 256, t) for h in (16, 32) for t in TYPES for m in (1, 9)]  # Mistral Large 5
+    # neighbouring tokens that share one pass over the union of their lists
+    + [read(m, 900, 200, h, kv, 256, t) for h, kv in ((8, 2), (24, 2)) for t in (F16, Q8_0) for m in (39, 40, 41, 64, 65, 131)]
+    + [read(70, 900, 200, 8, 2, 256, t, short=s, run=r) for t in (F16, Q8_0) for s, r in ((1, 4), (2, 4), (0, 1), (0, 16))]
+    + [read(50, 5000, 2051, 4, 2, 256, t, spread=s, trend=r) for t in (F16, Q8_0) for s, r in ((0.01, 0), (40, 0), (1, 200), (1, -200))]
 
     + [read_f16(m, n, k, dim=128) for m, n, k in SMALL] + [read_f16(3, 1200, k, 6, 2, 64) for k in LENGTHS]
     + [read_f16(m, 700, 300, dim=d) for d in (64, 128, 192, 256) for m in (1, 12)]

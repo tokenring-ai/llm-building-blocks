@@ -1,0 +1,16 @@
+{
+  "name": "rocm-tr-infer",
+  "summary": "A block for a token, whose threads own a few columns of all streams: write, up to two reads and their norms in one pass, with the sums in registers and the streams' weights in scalar registers",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 358104260, crates/tr-model/src/hip/wide_res_ml5.hip: hip_wide_res_post (the write) and hip_wide_res_pre (a read), each a block of 256 threads for a token. Kept: that shape, and the sum of squares over a block in two steps. Changed: write and read in one pass; a thread takes 4 columns at a time, more of them at once if there are few, and keeps their sums in registers, where the original wrote them to its output and read them again for the norm; the sigmoids are computed once, a lane each, and read from there as scalars; more blocks for a token if there are few tokens. New: two addends, read_rows, up to 8 streams. On a Radeon 8060S, microseconds, original against this, 3 streams of 3072: write_read of 1 token 14.9 and 3.2, of 256 65 and 32, of 1024 954 and 519. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "read": {"hc": {"min": 1, "max": 8}},
+    "write": {"hc": {"min": 1, "max": 8}},
+    "write_read": {"hc": {"min": 1, "max": 8}},
+    "read_rows": {"hc": {"min": 1, "max": 8}}
+  }
+}

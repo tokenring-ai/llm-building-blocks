@@ -1,0 +1,18 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "One launch for any number of tokens: a thread for each channel, a block for 4 or 8 tokens, the last inputs in registers",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; dependent launch is used from compute capability 9.0",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 358104260, crates/tr-model/src/cuda: gdn_conv of decoder_block.cuh (here causal) and bk_block_dynamic_conv of nvfp4_resident_block.cuh (here inside), launched as there. The outputs are the originals' to the bit. Changed: the number of taps is a template parameter and the last inputs stay in registers, a block takes 4 or 8 tokens instead of 32, and plain tensors stand in place of the engine's descriptors. Left out: several sequences in a launch, the copies of the history that let a rejected draft be taken back, and weights of the block form stored in other formats than float32. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "silu": {"m": {"max": 524280}, "taps": {"min": 2, "max": 8}},
+    "silu_bf16": {"m": {"max": 524280}, "taps": {"min": 2, "max": 8}},
+    "gated": {"m": {"max": 524280}, "taps": {"min": 2, "max": 8}},
+    "block": {"m": {"max": 65535}, "channels": {"max": 32768}, "taps": {"min": 1, "max": 8}}
+  }
+}

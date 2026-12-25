@@ -1,0 +1,17 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "One thread; plain C++ for the hash, AVX-512 for the rest: a stream's gate from one pass over its row, the filter from the values and one number a stream",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 358104260, from Rust to C++: crates/tr-kernels/src/ngram_embedding.rs (EngramHash::rows and rows_v41, engram_lookup_norm, engram_delta, engram_v41_delta), crates/tr-kernels/src/ple.rs (rows_from_slices, which follows llama.cpp's qwen4exp.cpp, MIT, see LICENSE) and ple_core of crates/tr-model/src/exec/pipeline/ple.rs, with exp and the RMS norm of crates/tr-kernels/src/elem.rs. The arithmetic is the original's. Changed: the three hashes are one, with parameters for what differs; the sums, the filter and its activation are AVX-512 where the original adds up one number at a time, in pieces of 1024 columns; the size of a stream, of its key and their product come from one pass; the result is added to the stream at once, without a buffer; the size of a gated value is the value's times the gate, and the filter makes the normed rows of all tokens from their values and one number a stream, where the original stores them; the original's double-precision sum of Hy4 is single; sign(0) is a parameter. Left out: the tables and their readers, the products with matrices, the division among threads. The arithmetic was checked against the published code of DeepSeek (MIT), of vLLM and of Transformers (Apache-2.0); no code was taken from them. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "hash": {},
+    "lookup_norm": {},
+    "inject": {},
+    "inject_norm": {},
+    "inject_conv": {"kernel": {"min": 2, "max": 32}}
+  }
+}

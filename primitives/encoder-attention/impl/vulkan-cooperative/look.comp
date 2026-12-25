@@ -1,0 +1,20 @@
+#version 460
+// Which rows does any row see? What the others hold must not enter the scale of these. Dispatch (ceil(n / 256), 1, 1).
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint n; } p;
+layout(set = 0, binding = 0) readonly buffer Begin { int begin[]; };  // [n]
+layout(set = 0, binding = 1) readonly buffer End { int end[]; };      // [n]
+layout(set = 0, binding = 2) writeonly buffer Seen { uint seen[]; };  // [n]
+
+void main() {
+    const uint j = gl_GlobalInvocationID.x;
+    if (j >= p.n) return;
+    bool any_ = false;
+    for (uint r = 0; r < p.n && !any_; r += 16)
+        [[unroll]] for (uint i = 0; i < 16; ++i) {
+            const uint row = min(r + i, p.n - 1);
+            any_ = any_ || (begin[row] <= int(j) && int(j) < end[row]);
+        }
+    seen[j] = any_ ? 1 : 0;
+}

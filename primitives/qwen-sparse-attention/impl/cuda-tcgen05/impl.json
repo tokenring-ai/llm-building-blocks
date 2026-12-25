@@ -1,0 +1,13 @@
+{
+  "name": "cuda-tcgen05",
+  "summary": "For prompts: from 40 tokens on, neighbouring tokens share one pass over the union of their lists on the tensor cores of NVIDIA Thor (tcgen05), with float32's accuracy; for fewer tokens, two warps for each token and up to 16 query heads",
+  "backend": "cuda",
+  "requires": "NVIDIA Thor (compute capability 11.0); compiled for sm_110a, by CUDA 13.0 or later. Not built for other GPUs",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda at 358104260: qsa_tc_group_union and qsa_tc_attend of qsa_tcgen05.cuh, and qsa_attend_rows of qsa_lists.cuh. Changed: lists end in -1 instead of having a count; one plain cache instead of several sequences and rings; Q8_0 in two arrays, and float16 keys with Q8_0 values or the reverse; no gate on the output; texts of any length, whose bitmaps are made in pieces; queries and weights are scaled by powers of two into float16's range; the threads that make the weights also decode Q8_0. The instructions follow NVIDIA's PTX manual. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {"dim": {"values": [256]}, "k_type": {"values": [1, 8]}, "v_type": {"values": [1, 8]}}
+  }
+}

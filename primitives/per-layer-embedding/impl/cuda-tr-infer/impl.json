@@ -1,0 +1,15 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "A block a row: scaled to a size of 1 and added to another one in one pass, kept in registers",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; dependent launch is used from compute capability 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 358104260, crates/tr-model/src/cuda/decoder_block.cuh: token_ple_inputs, glu_act and ple_tail, with the sum over a block of op_common.cuh. The formulas are the original's. Changed: inputs and add are one kernel, which reads four columns at a time, keeps them in registers and has as many threads as the width needs; the width of a per-layer embedding is not limited to 256; inputs without a table, which the original has on the CPU only; 1 + tanh(u) is 2 / (1 + exp(-2 u)). Left out: the table, the products with matrices, and the forms that also quantise their result to int8. The arithmetic was checked against the published code of Transformers (Apache-2.0); no code was taken from it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "inputs": {},
+    "gate": {},
+    "add": {}
+  }
+}

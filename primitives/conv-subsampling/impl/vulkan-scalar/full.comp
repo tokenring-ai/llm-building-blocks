@@ -1,0 +1,45 @@
+#version 460
+// All other convolutions, see ../../SPEC.md, as the matrix product of the weights [out][TERMS] with the numbers under the kernel at each
+// place. An invocation computes CHANNELS output channels at 4 places, STEP terms at a time. The weights are the same for the whole
+// workgroup, so an AMD GPU reads them into scalar registers. Dispatch (ceil(fours of all lines / 64), ceil(out / CHANNELS), 1).
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "conv.glsl"
+const int CHANNELS = 32, STEP = 8;
+
+int o0, line, t, first;
+vec4 sum[CHANNELS];
+
+// Terms j0 to j0 + STEP - 1; WHOLE: all of them exist. A new sum for each step: one over thousands of terms is not accurate enough.
+#define TAKE(WHOLE)                                                                                                           \
+    {                                                                                                                         \
+        vec4 v[STEP];                                                                                                         \
+        [[unroll]] for (int j = 0; j < STEP; ++j) v[j] = WHOLE || j0 + j < TERMS ? term(j0 + j, t, first, line) : vec4(0.0);   \
+        [[unroll]] for (int i = 0; i < CHANNELS; ++i) {                                                                       \
+            const uint from = uint(min(o0 + i, p.out_ - 1)) * TERMS + j0;                                                     \
+            vec4 w = vec4(0.0), part = vec4(0.0);                                                                             \
+            [[unroll]] for (int j = 0; j < STEP; ++j)                                                                         \
+                if (WHOLE || j0 + j < TERMS) {                                                                                \
+                    if (!WEIGHT_FOURS) w[j % 4] = weight[from + j];                                                           \
+                    else if (j % 4 == 0) w = weight4[(from + j) / 4];                                                         \
+                    part = fma(vec4(w[j % 4]), v[j], part);                                                                   \
+                }                                                                                                             \
+            sum[i] += part;                                                                                                   \
+        }                                                                                                                     \
+    }
+
+void main() {
+    const int e = int(gl_GlobalInvocationID.x);
+    line = PLAIN ? p.to_frames * p.to_bins : p.to_bins;
+    o0 = int(gl_WorkGroupID.y) * CHANNELS;
+    const int fours = up(line, 4);
+    if (e >= (PLAIN ? 1 : p.to_frames) * fours) return;
+    t = PLAIN ? 0 : e / fours, first = begins(e % fours, line);
+    [[unroll]] for (int i = 0; i < CHANNELS; ++i) sum[i] = vec4(0.0);
+    int j0 = 0;
+    for (; j0 + STEP <= TERMS; j0 += STEP) TAKE(true)
+    if (j0 < TERMS) TAKE(false)
+    const int counted = PLAIN ? p.to_valid * p.to_bins : t < p.to_valid ? line : 0;
+    [[unroll]] for (int i = 0; i < CHANNELS; ++i)
+        if (o0 + i < p.out_) store((uint(o0 + i) * p.to_frames + t) * p.to_bins, first, line, counted, sum[i] + bias[o0 + i]);
+}

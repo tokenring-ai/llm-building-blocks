@@ -1,0 +1,109 @@
+{
+ "implementation": "vulkan-cooperative",
+ "source_sha256": "978c8cc44bf203bed0b35e001e89c35c50c6516c448bc281a3ef88d0c95a89e0",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "AMD Radeon Graphics (RADV GFX1151)",
+  "driver": "radv Mesa 25.0.7-2+deb13u1"
+ },
+ "largest_error": {
+  "attend": {
+   "short": 3.405027155930953e-07,
+   "y": 2.756045565217092e-07,
+   "long": 5.677203320018375e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "attend",
+   "params": {
+    "n": 125,
+    "valid": 125,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 1024,
+   "median_us": 20.264,
+   "min_us": 20.235,
+   "max_us": 20.436
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 375,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 512,
+   "median_us": 64.0,
+   "min_us": 63.531,
+   "max_us": 65.138
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 200,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 512,
+   "median_us": 41.95,
+   "min_us": 41.732,
+   "max_us": 42.864
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1500,
+    "valid": 1500,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 32,
+   "median_us": 856.369,
+   "min_us": 825.778,
+   "max_us": 880.971
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 125,
+    "valid": 125,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 1024,
+   "median_us": 32.131,
+   "min_us": 31.949,
+   "max_us": 32.757
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 375,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 256,
+   "median_us": 143.982,
+   "min_us": 143.516,
+   "max_us": 145.792
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1500,
+    "valid": 1500,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 8,
+   "median_us": 4748.006,
+   "min_us": 2699.828,
+   "max_us": 4812.361
+  }
+ ]
+}

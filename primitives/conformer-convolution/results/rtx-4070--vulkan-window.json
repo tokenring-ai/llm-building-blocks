@@ -1,0 +1,133 @@
+{
+ "implementation": "vulkan-window",
+ "source_sha256": "6cfb99b033addad64429d831043a2993e89c26a1715da2c797dd44d7c691b9a4",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "NVIDIA GeForce RTX 4070",
+  "driver": "NVIDIA 615.71.10"
+ },
+ "largest_error": {
+  "gate": {
+   "y": 1.1356720124914356e-07
+  },
+  "convolve": {
+   "y": 1.842474258137624e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "gate",
+   "params": {
+    "n": 375,
+    "channels": 512,
+    "valid": 375
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.048,
+   "min_us": 4.939,
+   "max_us": 5.114
+  },
+  {
+   "op": "gate",
+   "params": {
+    "n": 375,
+    "channels": 1024,
+    "valid": 200
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.863,
+   "min_us": 5.839,
+   "max_us": 5.874
+  },
+  {
+   "op": "gate",
+   "params": {
+    "n": 1500,
+    "channels": 1024,
+    "valid": 1500
+   },
+   "calls_per_batch": 2048,
+   "median_us": 12.175,
+   "min_us": 12.103,
+   "max_us": 12.294
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "n": 125,
+    "channels": 512,
+    "taps": 9,
+    "before": 4
+   },
+   "calls_per_batch": 4096,
+   "median_us": 6.516,
+   "min_us": 6.487,
+   "max_us": 6.573
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "n": 375,
+    "channels": 512,
+    "taps": 9,
+    "before": 4
+   },
+   "calls_per_batch": 4096,
+   "median_us": 7.568,
+   "min_us": 7.551,
+   "max_us": 7.617
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "n": 375,
+    "channels": 1024,
+    "taps": 9,
+    "before": 4
+   },
+   "calls_per_batch": 4096,
+   "median_us": 8.978,
+   "min_us": 8.963,
+   "max_us": 9.034
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "n": 1500,
+    "channels": 1024,
+    "taps": 9,
+    "before": 4
+   },
+   "calls_per_batch": 1024,
+   "median_us": 20.334,
+   "min_us": 20.283,
+   "max_us": 20.378
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "n": 375,
+    "channels": 512,
+    "taps": 31,
+    "before": 15
+   },
+   "calls_per_batch": 2048,
+   "median_us": 10.917,
+   "min_us": 10.896,
+   "max_us": 11.061
+  },
+  {
+   "op": "convolve",
+   "params": {
+    "n": 375,
+    "channels": 512,
+    "taps": 9,
+    "before": 8
+   },
+   "calls_per_batch": 4096,
+   "median_us": 7.594,
+   "min_us": 7.583,
+   "max_us": 7.683
+  }
+ ]
+}

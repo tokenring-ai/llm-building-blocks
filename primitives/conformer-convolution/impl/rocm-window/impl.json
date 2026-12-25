@@ -1,0 +1,14 @@
+{
+  "name": "rocm-window",
+  "summary": "A thread computes 8 rows of 4 channels, with a window of the input in registers that moves on by 8, 4, 2 and 1 taps",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "After tr-infer at 358104260 (MIT), crates/tr-model/src/hip/tower.hip: k_glu and k_dwconv, which compute one output number per thread and read all of its inputs for it. Kept: the formulas, with the norm and SiLU in the pass of the convolution. Changed: a thread has 4 channels and, in the convolution, 8 rows, for which it reads a number of the input once. New: more rows before than after; no norm or no SiLU. On a Radeon 8060S, microseconds, original against this: gate for 1500 rows of 1024 channels 32.8 and 22.4; 9 taps on 125 rows of 512 5.7 and 3.8, on 1500 of 1024 92 and 27; 31 taps on 375 of 512 30 and 10.6. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "gate": {},
+    "convolve": {}
+  }
+}

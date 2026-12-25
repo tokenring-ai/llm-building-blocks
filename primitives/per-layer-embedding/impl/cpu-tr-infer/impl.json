@@ -1,0 +1,15 @@
+{
+  "name": "cpu-tr-infer",
+  "summary": "One thread, AVX-512",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 358104260, from Rust to C++: token_ple_inputs and token_ple_row of crates/tr-model/src/exec/pipeline/encoder.rs, with exp, GELU and the RMS norm of crates/tr-kernels/src/elem.rs. The formulas are the original's. Changed: the norm, the sum with the table's row and the scale are one pass without buffers; the scale 1 / sqrt(hidden) goes into the norm's factor; 1 + tanh(u) is 2 / (1 + exp(-2 u)); squares are added up in pieces of 1024. Left out: the table, the products with matrices, the division among threads. The arithmetic was checked against the published code of Transformers (Apache-2.0); no code was taken from it. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "inputs": {},
+    "gate": {},
+    "add": {}
+  }
+}

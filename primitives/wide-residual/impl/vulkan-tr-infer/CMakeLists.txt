@@ -1,0 +1,7 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  foreach(name read write)
+    lbb_vulkan_shader(${name}0 wide_${name}.comp)
+    lbb_vulkan_shader(${name}1 wide_${name}.comp -DODD)
+  endforeach()
+endif()

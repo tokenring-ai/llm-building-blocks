@@ -1,0 +1,109 @@
+{
+ "implementation": "rocm-wmma",
+ "source_sha256": "00f6b1a000a6de84d5d89504f29d3540a13f82e46c77aa84a10d3570a9f45a5d",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+  "driver": "HIP 7.14.60850"
+ },
+ "largest_error": {
+  "attend": {
+   "short": 3.405027155930953e-07,
+   "y": 2.7637936440545494e-07,
+   "long": 5.098143769192922e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "attend",
+   "params": {
+    "n": 125,
+    "valid": 125,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 1024,
+   "median_us": 24.507,
+   "min_us": 24.103,
+   "max_us": 24.855
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 375,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 512,
+   "median_us": 77.94,
+   "min_us": 77.45,
+   "max_us": 80.086
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 200,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 512,
+   "median_us": 50.102,
+   "min_us": 49.813,
+   "max_us": 51.743
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1500,
+    "valid": 1500,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 32,
+   "median_us": 976.15,
+   "min_us": 970.978,
+   "max_us": 997.286
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 125,
+    "valid": 125,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 512,
+   "median_us": 45.312,
+   "min_us": 45.239,
+   "max_us": 47.317
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 375,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 128,
+   "median_us": 186.918,
+   "min_us": 186.324,
+   "max_us": 187.569
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1500,
+    "valid": 1500,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 8,
+   "median_us": 2623.351,
+   "min_us": 2613.826,
+   "max_us": 2628.044
+  }
+ ]
+}

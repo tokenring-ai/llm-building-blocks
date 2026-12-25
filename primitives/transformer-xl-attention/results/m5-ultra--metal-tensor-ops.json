@@ -1,0 +1,109 @@
+{
+ "implementation": "metal-tensor-ops",
+ "source_sha256": "62fd5cd84d8aa60fe9a217e2e445cd28e5f0338d44fa7febc29ef8443b58b210",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "Apple M5 Ultra",
+  "driver": "macOS Version 27.0.1 (Build 26A434)"
+ },
+ "largest_error": {
+  "attend": {
+   "short": 2.694541555686228e-07,
+   "y": 2.924798459352289e-07,
+   "long": 4.2549927752760456e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "attend",
+   "params": {
+    "n": 125,
+    "valid": 125,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 1024,
+   "median_us": 30.849,
+   "min_us": 30.814,
+   "max_us": 30.877
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 375,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 512,
+   "median_us": 52.97,
+   "min_us": 52.852,
+   "max_us": 53.053
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 200,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 1024,
+   "median_us": 36.058,
+   "min_us": 36.035,
+   "max_us": 36.106
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1500,
+    "valid": 1500,
+    "heads": 8,
+    "dim": 64
+   },
+   "calls_per_batch": 64,
+   "median_us": 419.512,
+   "min_us": 418.699,
+   "max_us": 420.158
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 125,
+    "valid": 125,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 512,
+   "median_us": 45.513,
+   "min_us": 45.494,
+   "max_us": 45.635
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 375,
+    "valid": 375,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 256,
+   "median_us": 95.231,
+   "min_us": 95.128,
+   "max_us": 95.348
+  },
+  {
+   "op": "attend",
+   "params": {
+    "n": 1500,
+    "valid": 1500,
+    "heads": 8,
+    "dim": 128
+   },
+   "calls_per_batch": 32,
+   "median_us": 903.482,
+   "min_us": 901.35,
+   "max_us": 908.478
+  }
+ ]
+}

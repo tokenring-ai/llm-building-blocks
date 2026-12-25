@@ -1,0 +1,285 @@
+{
+ "implementation": "rocm-tr-infer",
+ "source_sha256": "5ea27026300c293b029d120f2295503104807a1f9db47c78231725216e477337",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+  "driver": "HIP 7.14.60850"
+ },
+ "largest_error": {
+  "read": {
+   "x": 1.4954981833702302e-07
+  },
+  "write": {
+   "streams": 1.1199847483548586e-07
+  },
+  "write_read": {
+   "streams": 1.2774920886472556e-07,
+   "x": 1.6034810369218273e-07
+  },
+  "read_rows": {
+   "x": 1.4064480869433227e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "read",
+   "params": {
+    "m": 1,
+    "hc": 3,
+    "h": 3072,
+    "reads": 1
+   },
+   "calls_per_batch": 8192,
+   "median_us": 2.768,
+   "min_us": 2.764,
+   "max_us": 2.769
+  },
+  {
+   "op": "read",
+   "params": {
+    "m": 1,
+    "hc": 3,
+    "h": 3072,
+    "reads": 2
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.494,
+   "min_us": 3.491,
+   "max_us": 3.495
+  },
+  {
+   "op": "read",
+   "params": {
+    "m": 256,
+    "hc": 3,
+    "h": 3072,
+    "reads": 1
+   },
+   "calls_per_batch": 2048,
+   "median_us": 16.513,
+   "min_us": 16.508,
+   "max_us": 16.886
+  },
+  {
+   "op": "read",
+   "params": {
+    "m": 256,
+    "hc": 3,
+    "h": 3072,
+    "reads": 2
+   },
+   "calls_per_batch": 1024,
+   "median_us": 20.887,
+   "min_us": 20.686,
+   "max_us": 21.138
+  },
+  {
+   "op": "read",
+   "params": {
+    "m": 1024,
+    "hc": 3,
+    "h": 3072,
+    "reads": 2
+   },
+   "calls_per_batch": 128,
+   "median_us": 298.225,
+   "min_us": 297.678,
+   "max_us": 298.639
+  },
+  {
+   "op": "write",
+   "params": {
+    "m": 1,
+    "hc": 3,
+    "h": 3072,
+    "adds": 1
+   },
+   "calls_per_batch": 16384,
+   "median_us": 2.207,
+   "min_us": 2.196,
+   "max_us": 2.207
+  },
+  {
+   "op": "write",
+   "params": {
+    "m": 256,
+    "hc": 3,
+    "h": 3072,
+    "adds": 1
+   },
+   "calls_per_batch": 1024,
+   "median_us": 26.213,
+   "min_us": 26.193,
+   "max_us": 26.242
+  },
+  {
+   "op": "write_read",
+   "params": {
+    "m": 1,
+    "hc": 3,
+    "h": 3072,
+    "reads": 1,
+    "adds": 1
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.148,
+   "min_us": 3.146,
+   "max_us": 3.151
+  },
+  {
+   "op": "write_read",
+   "params": {
+    "m": 1,
+    "hc": 3,
+    "h": 3072,
+    "reads": 2,
+    "adds": 2
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.813,
+   "min_us": 3.81,
+   "max_us": 3.815
+  },
+  {
+   "op": "write_read",
+   "params": {
+    "m": 16,
+    "hc": 3,
+    "h": 3072,
+    "reads": 1,
+    "adds": 1
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.698,
+   "min_us": 3.694,
+   "max_us": 3.7
+  },
+  {
+   "op": "write_read",
+   "params": {
+    "m": 16,
+    "hc": 3,
+    "h": 3072,
+    "reads": 2,
+    "adds": 2
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.351,
+   "min_us": 4.349,
+   "max_us": 4.354
+  },
+  {
+   "op": "write_read",
+   "params": {
+    "m": 256,
+    "hc": 3,
+    "h": 3072,
+    "reads": 1,
+    "adds": 1
+   },
+   "calls_per_batch": 1024,
+   "median_us": 29.19,
+   "min_us": 28.976,
+   "max_us": 29.528
+  },
+  {
+   "op": "write_read",
+   "params": {
+    "m": 256,
+    "hc": 3,
+    "h": 3072,
+    "reads": 2,
+    "adds": 2
+   },
+   "calls_per_batch": 1024,
+   "median_us": 37.228,
+   "min_us": 36.851,
+   "max_us": 38.392
+  },
+  {
+   "op": "write_read",
+   "params": {
+    "m": 1024,
+    "hc": 3,
+    "h": 3072,
+    "reads": 1,
+    "adds": 1
+   },
+   "calls_per_batch": 64,
+   "median_us": 518.182,
+   "min_us": 516.631,
+   "max_us": 519.578
+  },
+  {
+   "op": "write_read",
+   "params": {
+    "m": 1024,
+    "hc": 3,
+    "h": 3072,
+    "reads": 2,
+    "adds": 2
+   },
+   "calls_per_batch": 32,
+   "median_us": 645.655,
+   "min_us": 644.533,
+   "max_us": 646.928
+  },
+  {
+   "op": "write_read",
+   "params": {
+    "m": 1,
+    "hc": 3,
+    "h": 5632,
+    "reads": 1,
+    "adds": 1
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.681,
+   "min_us": 3.678,
+   "max_us": 3.684
+  },
+  {
+   "op": "write_read",
+   "params": {
+    "m": 256,
+    "hc": 3,
+    "h": 5632,
+    "reads": 1,
+    "adds": 1
+   },
+   "calls_per_batch": 512,
+   "median_us": 53.51,
+   "min_us": 52.866,
+   "max_us": 54.62
+  },
+  {
+   "op": "read_rows",
+   "params": {
+    "m": 256,
+    "n": 1,
+    "hc": 3,
+    "h": 3072,
+    "reads": 1
+   },
+   "calls_per_batch": 8192,
+   "median_us": 2.842,
+   "min_us": 2.84,
+   "max_us": 2.844
+  },
+  {
+   "op": "read_rows",
+   "params": {
+    "m": 256,
+    "n": 16,
+    "hc": 3,
+    "h": 3072,
+    "reads": 1
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.1,
+   "min_us": 3.098,
+   "max_us": 3.101
+  }
+ ]
+}
