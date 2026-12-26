@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""EXL3 trellis matrix times float32 activations, in float64: the definition of a correct result."""
+"""EXL3 trellis matrix times float32 activations, and experts of three such matrices, in float64: the definition of a
+correct result."""
 import pathlib
 import runpy
 
@@ -68,4 +69,33 @@ def mul_f16(p, t):
     return {"y": rotate(z @ half(decode(p, t)["r"])) * half(t["svh"])}
 
 
-OPS = {"mul": mul, "mul_f16": mul_f16, "decode": decode, "rows_first": rows_first}
+def silu(v):
+    with np.errstate(over="ignore"):  # exp(-v) may be infinite: the result is 0 then
+        return v / (1 + np.exp(-v))
+
+
+def expert(p, t, e, x, product):
+    """down(silu(gate x) * (up x)) of expert `e`, for each row of `x`."""
+
+    def through(name, v):
+        rows, cols = (p["h"], p["ffn"]) if name == "down" else (p["ffn"], p["h"])
+        own = {part: t[f"{part}_{name}"].reshape(p["pool"], -1)[e] for part in ("trellis", "suh", "svh")}
+        return product({"n": rows, "k": cols, "bits": p["bits_" + name]}, {**own, "x": v})["y"]
+
+    return through("down", silu(through("gate", x)) * through("up", x))
+
+
+def experts(p, t, product=mul):
+    y = np.zeros((p["m"], p["h"]))
+    for e in range(p["pool"]):
+        token, pick = np.nonzero(t["idx"] == e)  # an idx that is no expert is never equal to one: it adds nothing
+        if len(token):
+            np.add.at(y, token, t["weight"][token, pick][:, None] * expert(p, t, e, t["x"][token], product))
+    return {"y": y}
+
+
+def experts_f16(p, t):
+    return experts(p, t, mul_f16)
+
+
+OPS = {"mul": mul, "mul_f16": mul_f16, "decode": decode, "rows_first": rows_first, "experts": experts, "experts_f16": experts_f16}

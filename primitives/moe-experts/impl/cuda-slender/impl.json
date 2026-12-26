@@ -1,0 +1,18 @@
+{
+  "name": "cuda-slender",
+  "summary": "NVFP4 weights as they are, each activation a sum of two NVFP4 numbers; picks grouped by expert, tiles of 128 on the 4-bit tensor cores. For prompts",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 12.0 (Blackwell), a build for 120a",
+  "authors": ["Rafid Ahsan", "Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "SlenderEngine (https://github.com/rafid-dev/SlenderEngine), a fork of Strata (https://github.com/Niko1221/Strata). MIT, copyright 2026 Niko1221 and the Strata contributors and 2026 Rafid Ahsan. The path for compute capability 12.0 of src/prefill/moe_nvfp4_tc.cu at commit 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8, which is the fork's own. The grouping of the picks by expert, the sum over a token's picks, the packing of the weights and the launches are from this repository's moe-experts/cuda-tr-infer and cuda-strata-fp4 (MIT, copyright Mark Dierolf), in place of Slender's plan and of its sum by atomic additions, whose last bits change from call to call. Changed: any multiple of 256 for h and of 128 for ffn instead of two shapes; the gated activations stay float32 between the products, where Slender rounds them to float16 without a scale and overflows above 65,504; the products of 64 columns are added to zero in the tensor cores and then to the sum, because the cores cut digits off a running sum (largest error 2e-7 instead of 4e-6); one kernel rounds both kinds of activations, and both products read the same layout; picks of no expert; no environment switches. The path with float16 products for older cards was not taken.",
+  "ops": {
+    "experts_fp4x2": {
+      "h": {"multiple_of": 256},
+      "ffn": {"multiple_of": 128},
+      "n": {"max": 512},
+      "m": {"max": 65535}
+    }
+  }
+}

@@ -53,6 +53,10 @@ def select(p, t):
     return {"idx": idx}
 
 
+def index(p, t):
+    return select(p, {**score(p, t), "visible": t["visible"]})
+
+
 # ---- attention over the chosen positions ----
 
 
@@ -115,4 +119,4 @@ def attend_f16(p, t):
     return {"y": y}
 
 
-OPS = {"score": score, "score_bf16": score_bf16, "select": select, "attend": attend, "attend_f16": attend_f16}
+OPS = {"score": score, "score_bf16": score_bf16, "select": select, "index": index, "attend": attend, "attend_f16": attend_f16}

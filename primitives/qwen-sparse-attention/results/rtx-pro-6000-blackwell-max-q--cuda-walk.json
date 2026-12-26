@@ -1,0 +1,169 @@
+{
+ "implementation": "cuda-walk",
+ "source_sha256": "2ab853f7f093ae5a05e6b83a52d8bf174a5fc1c969bc8576c40dc2565980b78d",
+ "date": "2026-12-26",
+ "hardware": {
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "driver": "620.70.06"
+ },
+ "largest_error": {
+  "attend": {
+   "y": 2.264091089151223e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 2048,
+   "median_us": 10.318,
+   "min_us": 10.313,
+   "max_us": 11.617
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 8,
+    "v_type": 8
+   },
+   "calls_per_batch": 2048,
+   "median_us": 11.011,
+   "min_us": 11.007,
+   "max_us": 11.403
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 8,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 2048,
+   "median_us": 15.602,
+   "min_us": 15.558,
+   "max_us": 15.627
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 31,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 1024,
+   "median_us": 37.986,
+   "min_us": 37.933,
+   "max_us": 38.046
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 8,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 8,
+    "v_type": 8
+   },
+   "calls_per_batch": 2048,
+   "median_us": 17.139,
+   "min_us": 17.03,
+   "max_us": 19.069
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 32,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 512,
+   "median_us": 40.864,
+   "min_us": 40.781,
+   "max_us": 48.179
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 32,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 8,
+    "v_type": 8
+   },
+   "calls_per_batch": 512,
+   "median_us": 48.08,
+   "min_us": 47.974,
+   "max_us": 48.214
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 256,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 128,
+   "median_us": 308.368,
+   "min_us": 307.547,
+   "max_us": 312.551
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 256,
+    "n": 32768,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k": 2051,
+    "k_type": 8,
+    "v_type": 8
+   },
+   "calls_per_batch": 64,
+   "median_us": 350.761,
+   "min_us": 347.021,
+   "max_us": 351.222
+  }
+ ]
+}

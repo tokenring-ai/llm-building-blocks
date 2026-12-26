@@ -1,0 +1,13 @@
+{
+  "name": "cuda-walk",
+  "summary": "For a few tokens, and best where many query heads share a head of the cache: one walk over the cache on the tensor cores for up to 32 queries, in pieces that fill the card. float16 and Q8_0; Q8_0 goes into the int8 tensor cores as it is stored, against queries and weights in three digits of base 256",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later",
+  "authors": ["Rafid Ahsan", "Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "This repository's qwen-sparse-attention/cuda-walk with the positions of a dense cache in place of lists, and with neighbouring tokens that share a walk. The walk is from SlenderEngine, https://github.com/rafid-dev/SlenderEngine at 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8 (MIT, copyright Niko1221 and the Strata contributors, and Rafid Ahsan), a fork of Strata; the kernel is the fork's own: src/kernels/cuda/qsa_prompt_attn_nvfp4.cu (prompt_attn_nvfp4_wheel_fp4_1q_f02_kernel), attention over a cache in NVFP4, by way of this repository's nvfp4-cache/cuda-slender (parts of it by Mark Dierolf). The merge of the pieces and the two parts of queries and weights for float16 are from kv-attention/cuda-tensor-core (MIT, by Mark Dierolf); the products for Q8_0 were written for this repository.",
+  "ops": {
+    "attend": {"dim": {"min": 64, "max": 256, "multiple_of": 64}, "k_type": {"values": [1, 8]}, "v_type": {"values": [1, 8]}}
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "cuda-walk",
+  "summary": "`attend` for float16 and Q8_0: one walk over a token's list on the tensor cores for up to 32 query heads that share a head of the cache, in pieces while there are few tokens. Q8_0 goes into the int8 tensor cores as it is stored, against queries and weights in three digits of base 256",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later",
+  "authors": ["Rafid Ahsan", "Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The walk is from SlenderEngine, https://github.com/rafid-dev/SlenderEngine at 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8 (MIT, copyright Niko1221 and the Strata contributors, and Rafid Ahsan), a fork of Strata; the kernel is the fork's own: src/kernels/cuda/qsa_prompt_attn_nvfp4.cu (prompt_attn_nvfp4_wheel_fp4_1q_f02_kernel), attention over a cache in NVFP4. It came here by way of this repository's nvfp4-cache/cuda-slender (parts of it by Mark Dierolf), with that one's changes: every step summed from zero, running maxima that are powers of two, any number of heads, 64 to 256 channels, a list ending in -1, and a list cut into pieces, which are added up with the merge of this repository's kv-attention/cuda-tensor-core (MIT, by Mark Dierolf). Written for this repository: the products for a cache of float16 (as in kv-attention/cuda-tensor-core, with queries and weights in two parts) and of Q8_0 (int8 tensor cores, the scale of a value multiplied into the weight). The walk of nested lists by several tokens is left out.",
+  "ops": {
+    "attend": {"dim": {"min": 64, "max": 256, "multiple_of": 64}, "k_type": {"values": [1, 8]}, "v_type": {"values": [1, 8]}}
+  }
+}

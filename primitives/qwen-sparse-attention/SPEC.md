@@ -19,6 +19,7 @@ and decides any disagreement.
 | score the blocks in float32 | `score` |
 | score the blocks after rounding to bfloat16 | `score_bf16` |
 | choose blocks and write a list of positions | `select` |
+| score in float32 and choose, in one step | `index` |
 | attend to the listed positions in float32 | `attend` |
 | the same after rounding to float16 | `attend_f16` |
 | multiply the output by a sigmoid gate, project it | not here |
@@ -37,11 +38,11 @@ the start of the text: block `b` is the positions `b * ratio .. b * ratio + rati
 
 | Tensor | Type and shape | |
 |---|---|---|
-| `q` (`score`, `score_bf16`) | float32 `[m][heads][dim]` | index queries, normalised and rotated |
+| `q` (`score`, `score_bf16`, `index`) | float32 `[m][heads][dim]` | index queries, normalised and rotated |
 | `keys` | float32 `[blocks][dim]` | one index key a block, shared by all heads |
 | `visible` | int32 `[m]` | token `t` sees the positions `0 .. visible[t] - 1` |
 | `scores` | float32 `[m][blocks]` | |
-| `idx` | int32 `[m][k + ratio - 1]` from `select`, `[m][k]` in `attend` | positions, ascending, then -1 |
+| `idx` | int32 `[m][k + ratio - 1]` from `select` and `index`, `[m][k]` in `attend` | positions, ascending, then -1 |
 | `q` (`attend`) | float32 `[m][heads][dim]` | queries |
 | `k`, `v` | float32 or uint16 `[cap][kv_heads][dim]` | cached keys and values, not in `Q8_0` |
 | `k_codes`, `v_codes` | uint8 `[cap][kv_heads][dim]` | the same in `Q8_0`: codes |
@@ -100,6 +101,15 @@ least 0, as `score` makes them; 0 and -0 are equal. Other scores are not read as
 
 Parameters: `m`, `blocks`, `ratio`, `k` (the budget in positions, a multiple of `ratio`, at least `ratio`), `fill`.
 The result is unique, so it is compared exactly.
+
+### `index`: `q, keys, visible` -> `idx`
+
+`score`, then `select`. It is an operation of its own because the choice can be made without the exact score of every
+block: bounds from a rounded copy of the keys rule most of them out. Such a copy is made once, when a block is complete, so
+an implementation may make it before the time is taken. Parameters: those of both.
+
+Scores in float32 may put two blocks of nearly the same score in either order. So more than one list can be right; see
+[Accuracy](#accuracy).
 
 ### `attend`: `q, k, v, idx` -> `y`
 
@@ -165,6 +175,10 @@ about float32 precision. No `|q'|` may reach 65,520, where float16 ends.
 
 - `score` and `score_bf16`: the worst block, in units of `|keys[b]| * sum over h of |q[t][h]|`, the largest score it could have.
 - `select`: exact.
+- `index`: the length of a list, its order, its tail and the -1 behind it are exact. Let `c` be the number of blocks listed whole. By
+  the float64 scores, no such block may be worse than the `c`-th best and no other block better than it, and the same holds for the
+  block listed in part and the `c + 1`-th best, all but for a tolerance in the unit of `score`. Blocks within it, equal ones too, may
+  take any order.
 - `attend`: as in `kv-attention`: each head of each token by `|got - want| / (|want| (1 + a))`, where `a` is
   `|scale| * sum over c of |q[c] k[j][c]|` averaged over the positions with their weights.
 - `attend_f16`: the same, with one allowance. A weight `p[j]` within `2^-21 (1 + a[j])` of itself of the middle between

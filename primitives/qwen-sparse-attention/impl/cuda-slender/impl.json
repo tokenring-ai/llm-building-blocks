@@ -1,0 +1,18 @@
+{
+  "name": "cuda-slender",
+  "summary": "Bounds on every score from an 8-bit copy of the keys, then exact scores of the blocks that may be chosen; for 1 or 2 tokens over 16,384 blocks or more and up to 8 over 32,768; elsewhere `score` and `select` are faster",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later, and memory for the 8-bit copy: 136 bytes a block",
+  "authors": ["Rafid Ahsan"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "SlenderEngine (https://github.com/rafid-dev/SlenderEngine), a fork of Strata (https://github.com/Niko1221/Strata). MIT, copyright 2026 Niko1221 and the Strata contributors and 2026 Rafid Ahsan. src/kernels/cuda/qsa_wht_indexer.cu and qsa_wht_indexer.cuh at commit 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8, which are the fork's own: Strata has no such files. Changed: ratio, k up to 2,048 and fill are parameters instead of 4, 2,048 and the rule fill = 1; the list is chosen in blocks, not in positions, so the incomplete last block is always listed and needs no score of 10^9 that a real score could exceed; unused places get -1; whether the bounds help is known from the histograms before any exact score, so equal scores and unusual lengths are scored by all 16 blocks of threads instead of one, and no list can overflow; the sort has the size of the list; a fence was added after the last block of threads arrives; the engine's step records, counters, tail key, NaN handling and environment are gone. The binding was written for this repository.",
+  "ops": {
+    "index": {
+      "heads": {"values": [4]},
+      "dim": {"values": [128]},
+      "k": {"max": 2048},
+      "m": {"max": 65535}
+    }
+  }
+}

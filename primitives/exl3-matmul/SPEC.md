@@ -1,7 +1,7 @@
 # EXL3 matrix product
 
 A weight matrix in the trellis format of EXL3, multiplied by float32 activations: every linear layer
-of a model that runs from an EXL3 quantization. The weights are stored rotated, as 16-bit windows into a
+of a model that runs from an EXL3 quantization, and the experts of its mixture-of-experts layers, which are three such products each. The weights are stored rotated, as 16-bit windows into a
 ring of bits, and take 1 to 8 bits each.
 
 The format is [ExLlamaV3](https://github.com/turboderp-org/exllamav3)'s. It is a variant of
@@ -135,6 +135,46 @@ A kernel that computes some outputs from all inputs reads its tiles in this orde
 no more room and is done once, when a model is loaded. The implementations here want it: **their times for `mul`
 and `mul_f16` do not include it**, and it is timed by itself.
 
+### `experts`: `idx, weight, x`, and three matrices for each expert -> `y`
+
+A mixture-of-experts layer whose experts are EXL3 matrices: `experts` of [`moe-experts`](../moe-experts/SPEC.md) with silu
+as its activation and this format in place of blocks. The router has chosen already.
+
+`pool` is the number of experts, `picks` how many each token takes, `h` the width of the model, `ffn` that inside of an
+expert. `bits_gate`, `bits_up` and `bits_down` are the rates, the same for all experts of a pool. (In the two published models looked
+at, the three are equal as well: 2 bits for Qwen3.8-Flash-Next, 3 for GLM-5.3-Flash.) `h` and `ffn` are multiples of 128.
+
+| Tensor | Type and shape | |
+|---|---|---|
+| `trellis_gate`, `trellis_up` | uint16 `[pool][h / 16][ffn / 16][16 bits]` | as `trellis` above, `k` is `h` and `n` is `ffn` |
+| `trellis_down` | uint16 `[pool][ffn / 16][h / 16][16 bits]` | `k` is `ffn` and `n` is `h` |
+| `suh_gate`, `suh_up`, `svh_down` | f16 `[pool][h]` | |
+| `svh_gate`, `svh_up`, `suh_down` | f16 `[pool][ffn]` | |
+| `x` | float32 `[m][h]` | |
+| `idx` | int32 `[m][picks]` | the experts of each token |
+| `weight` | float32 `[m][picks]` | |
+| `y` | float32 `[m][h]` | |
+
+```
+f(e, x) = silu(gate[e] x) * (up[e] x)                    [ffn], silu(v) = v / (1 + exp(-v))
+y[t]    = sum over j of weight[t][j] * down[e] f(e, x[t])      with e = idx[t][j]
+```
+
+where each of the three products is `mul`. An `idx` below 0 or from `pool` on is no expert, and adds nothing; its weight is not looked at.
+A token may take the same expert twice, and both count. The order within a token does not matter. The same call gives the same bits each time.
+
+`shared` and `data` only shape the test data. With `shared` 1, `suh_up` equals `suh_gate`, as in models that were
+quantized so; an implementation may make use of it, and must find it out by itself.
+
+### `experts_f16`: as `experts`
+
+The same with `mul_f16` for each of the three products. In between, everything is float32: `gate[e] x`, `up[e] x` and `f`
+are not rounded to float16. It differs from `experts` as `mul_f16` does from `mul`.
+
+The rotated inputs of `gate` and `up` are exactly defined, as above. **Those of `down` depend on `f`**, of which float32 arithmetic gives
+the last digits as it likes. So a value next to the middle between two float16 may be rounded either way, and either result is right. `errors()` in [`cases.py`](cases.py) finds these values, and which way each of them went from the outputs; every other
+rounding must be the right one.
+
 ## What other programs do
 
 - **ExLlamaV3 does not always round the weights to float16.** Its kernels that decode to float16 and its quantizer do. Its
@@ -142,14 +182,17 @@ and `mul_f16` do not include it**, and it is timed by itself.
   weight then differs by up to 0.0028, 0.18% in the mean square, and `y` by 1e-3 to 4e-3 on random data.
 - **ExLlamaV3 rounds more.** Depending on the path, `x`, `z`, `z r` and `y` are float16 or `z` is an 8-bit integer.
 - **tr-infer stores `tiles`** in its own files, not `trellis`.
+- **SlenderEngine** computes `experts` for single tokens and nearly `experts_f16` for a few, on NVIDIA GPUs; on AMD GPUs the latter for single tokens as well. For
+  long prompts it also rounds `x` and `f` to float16. The sums of its rotations are formed in another order, so some values are rounded otherwise.
 
 ## Accuracy
 
 Each token's output row is compared with the float64 reference by relative L2 error, integers and float16 bits
-exactly. The bounds and where they come from are in [`cases.py`](cases.py).
+exactly, and `experts_f16` as said there. The bounds and where they come from are in [`cases.py`](cases.py).
 
 ## Speed
 
 The recorded times are for one matrix multiplied again and again. The largest has 12 MB and fits in the
-last-level cache of the hardware measured, so **these are times for a matrix in cache**. A model walks through all of its
+last-level cache of the hardware measured, so **these are times for a matrix in cache**; those of the experts are for pools that do not fit there, a new set of experts for
+each token but the same tokens again and again, so that what few tokens take is in cache as well. A model walks through all of its
 matrices for every token.

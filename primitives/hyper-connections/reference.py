@@ -62,6 +62,28 @@ def post_norm_inject(p, t):
     return {**new, **norm_inject(p, {**t, **new})}
 
 
+# ---- the whole read, weights in Q8_0
+
+def q8_0(b, n, k):
+    """The weights of a GGUF Q8_0 matrix [n][k]: blocks of 32 columns, a float16 scale and 32 int8 codes."""
+    b = np.asarray(b, np.uint8).reshape(n, k // 32, 34)
+    scale = b[:, :, :2].copy().view("<f2").astype(np.float64)
+    return (scale * b[:, :, 2:].copy().view(np.int8)).reshape(n, k)
+
+
+def read_q8(p, t):
+    m, hc, k, rank = p["m"], p["hc"], p["hc"] * p["h"], p["rank"]
+    first = norm_inject(p, {**t, "inject": q8_0(t["inject_q8"], hc, k)})
+    low = first["xn"].reshape(m, k) @ q8_0(t["down_q8"], rank, k).T / hc
+    gates = (low * sigmoid(low)) @ q8_0(t["up_q8"], k, rank).T
+    return {**mix(p, {"xn": first["xn"], "gates": gates.reshape(first["xn"].shape)}), "next_post": first["next_post"]}
+
+
+def post_read_q8(p, t):
+    new = post(p, t)
+    return {**new, **read_q8(p, {**t, **new})}
+
+
 # ---- the rounded forms
 
 def rounded(op):
@@ -79,4 +101,5 @@ OPS = {
     "pre": pre, "norm_post": norm_post,
     "norm_inject": norm_inject, "mix": mix, "post": post, "post_norm_inject": post_norm_inject,
     "norm_inject_bf16": rounded(norm_inject), "post_norm_inject_bf16": rounded(post_norm_inject), "mix_bf16": mix_bf16,
+    "read_q8": read_q8, "post_read_q8": post_read_q8,
 }

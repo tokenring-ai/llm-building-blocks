@@ -201,6 +201,8 @@ TESTS += (
     # rows: left over after tiles of 16, and as many as change how a GPU shares them out
     + [case(op, t, n, k, m) for op, t in LATER for n, k, m in ((23, 512, 3), (1000, 768, 1), (2600, 1024, 6), (6200, 512, 1), (6500, 512, 11), (9210, 512, 40), (1024, 2048, 200))]
     + [case(op, t, n, k, m) for op, t in LATER for n, k, m in ((4096, 4096, 1), (512, 12288, 2), (512, 2048, 300))]
+    # an odd number of rows, where a GPU takes them in pairs
+    + [case("mul_q8x1", t, 1031, 256, m) for t in (Q4_K, Q5_K, Q6_K) for m in (1, 2, 3, 4)]
     # a little more work than fills a large GPU once, where blocks of threads may share a tile
     + [case("mul_f16", t, 12200, 1280, 300) for t in (Q3_K, Q6_K, IQ1_S)]
     + [case("mul_f16", t, 16384, 512, 300) for t in (Q5_1, Q4_K, IQ4_NL)]

@@ -32,6 +32,7 @@ BLOCKS = {
 # y goes through two matrix products in a row, each a sum of thousands of products with a huge column
 # among them, and errors of the first are multiplied by the slope of the silu and by `up x`.
 # experts_quant is judged by what its roundings leave open (quant_error below).
+# experts_fp4x2 likewise (fp4x2_error): the formulas in float32 reach 1.1e-6, and activations before `down` that are off by 1e-5 of themselves 7e-6.
 # experts_f16 likewise (f16_error). Its first implementation reaches 6e-7: the float16 tensor cores' additions cut digits off.
 # step: idx and weight in the units of step_errors, where the rounding of the logits counts (below); y as in experts.
 BOUNDS = {
@@ -39,6 +40,7 @@ BOUNDS = {
     "experts": {"y": 3e-6},
     "experts_quant": {"y": 3e-7},
     "experts_f16": {"y": 2e-6},
+    "experts_fp4x2": {"y": 3e-6},
     "step": {"idx": 1e-7, "weight": 3e-7, "y": 3e-6},
 }
 BENCH_PARAMS = ("m", "n", "k", "h", "ffn", "type", "bits", "group", "act", "score", "shared")  # what tells the benchmark's rows apart
@@ -320,6 +322,8 @@ def errors(op, p, inputs, got, want):
         return {"y": f16_error(p, inputs, got["y"])}
     if op == "step":
         return step_errors(p, inputs, got)
+    if op == "experts_fp4x2":
+        return {"y": fp4x2_error(p, inputs, got["y"])}
     logits, bias, idx = inputs["logits"].astype(np.float64), inputs["bias"].astype(np.float64), got["idx"]
     score = REF["scores"](p, logits)
     if not all(choice_ok(p["n"], *row) for row in zip(idx, logits)):
@@ -418,6 +422,87 @@ def f16_error(p, t, got):
         np.add.at(off, token, abs(by) * (np.maximum(right - least, most - right) @ abs(w).T))
         np.add.at(y, token, by * (right @ w.T))
     return relative(np.maximum(abs(got - y) - off, 0) + y, y)
+
+
+def near_middle(u, near, middles):
+    """Which of the positive numbers `u` lie within `near` of one of the ascending `middles`."""
+    at = np.clip(np.searchsorted(middles, u), 1, len(middles) - 1)
+    return np.minimum(abs(u - middles[at - 1]), abs(u - middles[at])) <= near
+
+
+E2M1_MIDDLES = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5])
+E4M3_VALUES = np.array([m / 512 for m in range(8)] + [(1 + m / 8) * 2.0**e for e in range(-6, 9) for m in range(8)][:-1])
+E4M3_MIDDLES = (E4M3_VALUES[1:] + E4M3_VALUES[:-1]) / 2
+
+
+def open_values(f, off, wide):
+    """The values of `f` whose own size, within `off`, or whose row's scale, within the share `wide`, leaves open which codes a
+    block of 16 gets: those next to the middle of two codes, and the largest of a block whose scale is."""
+    first = REF["fp4x2"](f)[0]
+    v, off, wide = f.reshape(len(f), -1, 16), off.reshape(len(f), -1, 16), wide[:, :, None]
+    g = REF["row_scale"](f).astype(np.float64)[:, :, None]
+    g[g == 0] = np.inf
+    moves, found = 0.0, np.zeros(v.shape, bool)
+    for left in (v, v - first.reshape(v.shape)):
+        a = abs(left)
+        most = a.max(axis=2, keepdims=True)
+        loose = off + 2.0**-23 * abs(v) + moves  # what `left` may be off
+        slack = loose.max(axis=2, keepdims=True)
+        found |= near_middle(most / g / 6, slack / g / 6 + wide * most / g / 6, E4M3_MIDDLES) & (a >= most - 2 * slack) & (most > 0)
+        s = REF["FLOAT_QUANT"]["nearest"](most / g / 6, 3, -6, 448)
+        unit = np.where(s > 0, s, np.inf) * g
+        found |= near_middle(a / unit, loose / unit + wide * a / unit, E2M1_MIDDLES)
+        moves = wide * abs(first.reshape(v.shape))
+    return found.reshape(f.shape)
+
+
+def fp4x2_error(p, t, got):
+    """The same for experts_fp4x2. There the codes of the gated activations are open, wherever float32's error in a value, or in
+    the largest of its row, can move the value or its block's scale across the middle between two."""
+    got = np.asarray(got, np.float64)
+    if not np.isfinite(got).all():
+        return float("inf")
+    t = {name: v.astype(np.float64) if v.dtype.kind == "f" else v for name, v in t.items()}
+    fp4x2, silu = REF["fp4x2"], lambda v: v * REF["sigmoid"](v)
+    x = fp4x2(t["x"])
+    size = abs(x).sum(axis=0)
+    x = x.sum(axis=0)
+    low, high, y = (np.zeros((p["m"], p["h"])) for _ in range(3))
+    for e in range(p["n"]):
+        token, pick = np.nonzero(t["idx"] == e)
+        if not len(token):
+            continue
+        three = []  # of gate and of up: the least, the right and the largest sum
+        for name in ("gate", "up"):
+            w = REF["matrix"](p, t, name, e)
+            v, off = x[token] @ w.T, SUM * (size[token] @ abs(w).T)
+            three.append([v - off, v, v + off])
+        f = np.stack([silu(g) * u for g in three[0] for u in three[1]])
+        f = [f.min(axis=0) - GLU * abs(f[4]) - TINY_F, f[4], f.max(axis=0) + GLU * abs(f[4]) + TINY_F]
+        off_f = np.maximum(f[1] - f[0], f[2] - f[1])
+        top = abs(f[1]).argmax(axis=1)[:, None]
+        wide = np.take_along_axis(off_f, top, axis=1) / np.maximum(np.take_along_axis(abs(f[1]), top, axis=1), TINY) + 2.0**-22
+        found = open_values(f[1], off_f, wide)
+        w = REF["matrix"](p, t, "down", e)
+        scale, q = REF["row_scale"](f[1]), fp4x2(f[1])
+        off = SUM * (abs(q).sum(axis=0) @ abs(w).T)
+        q = q.sum(axis=0)
+        v = q @ w.T
+        for row, block in zip(*np.nonzero(found.reshape(len(token), -1, 16).any(axis=2))):
+            at = slice(16 * block, 16 * block + 16)
+            where = np.flatnonzero(found[row, at])
+            ways = np.array(list(itertools.product(range(3), repeat=len(where))) if len(where) < 6 else np.random.default_rng(0).integers(0, 3, (500, len(where))))
+            values = np.tile(f[1][row, at], (3 * len(ways), 1))
+            values[:, where] = np.stack([f[i][row, at][where] for i in range(3)])[np.tile(ways, (3, 1)), np.arange(len(where))]
+            scales = np.repeat(scale[row] * (1 + wide[row] * np.arange(-1, 2)), len(ways))[:, None]
+            moved = np.unique(fp4x2(values, scales).sum(axis=0) - q[row, at], axis=0)
+            off[row] += abs(moved @ w[:, at].T).max(axis=0)
+        by = t["weight"][token, pick][:, None]
+        np.add.at(low, token, np.minimum(by * (v - off), by * (v + off)))
+        np.add.at(high, token, np.maximum(by * (v - off), by * (v + off)))
+        np.add.at(y, token, by * v)
+    outside = np.maximum(np.maximum(low - got, got - high), 0)
+    return relative(outside + y, y)
 
 
 def choice_ok(n, idx, logits):
@@ -569,12 +654,17 @@ def experts_quant(m, n, k, h, ffn, data=ROUTED, spread=1.0, peak=100.0, ties=0):
     return "experts_quant", {**experts(NVFP4, m, n, k, h, ffn, data, spread, peak)[1], "ties": ties}
 
 
+def experts_fp4x2(m, n, k, h, ffn, data=ROUTED, spread=1.0, peak=100.0, ties=0):
+    return "experts_fp4x2", {**experts(NVFP4, m, n, k, h, ffn, data, spread, peak)[1], "ties": ties}
+
+
 def experts_f16(*args, **p):
     return "experts_f16", experts(*args, **p)[1]
 
 
 NARROW = {Q8_0: (96, 64), Q4_K: (256, 256)}
 LATER = (NVFP4, BF16)
+GGUF_F16 = (Q8_0, Q4_K, Q5_K, Q6_K)  # of experts_f16
 QWEN3_30B = dict(n=128, k=8, h=2048, ffn=768)  # Qwen3-30B-A3B: a whole layer
 DEEPSEEK_V3 = dict(n=32, k=8, h=7168, ffn=2048)  # DeepSeek-V3: an eighth of its 256 experts
 
@@ -710,10 +800,29 @@ TESTS = (
     + [experts_quant(m, 16, 8, 2048, 768) for m in (1, 100)]
     + [experts_quant(3, 5, 2, 7168, 2048)]
     + [experts_quant(m, 6, 2, h, 256) for h in (2688, 4096) for m in (1, 8)]  # small experts of a wide model
+    # activations as sums of two NVFP4 numbers
+    + [experts_fp4x2(m, n, k, h, f) for h, f in ((16, 48), (256, 128), (256, 384), (1280, 640)) for m, n, k in ((1, 1, 1), (3, 6, 2), (40, 7, 3))]
+    + [experts_fp4x2(n * (n - 1) // 2, n, 1, 256, 128, LADDER) for n in (20, 36, 80, 150)]
+    + [experts_fp4x2(m, 2, 1, 256, 128, SAME) for m in (1, 8, 9, 15, 17, 63, 64, 65, 127, 128, 129, 193, 260)]
+    + [experts_fp4x2(m, 24, 4, 512, 256) for m in (1, 2, 5, 8, 9, 16, 48, 100, 300)]
+    + [experts_fp4x2(m, 9, 4, 256, 256, d) for d in (ABSENT, REPEATED) for m in (1, 2, 5, 9, 90, 300)]
+    + [experts_fp4x2(m, 2, 2, 256, 128, REPEATED) for m in (9, 33, 65, 130)]
+    + [experts_fp4x2(m, 9, 2, 512, 512, ROUTED, s, v) for m in (2, 40) for s, v in ((0.0, 1.0), (0.5, 1e4), (2.0, 100.0))]
+    + [experts_fp4x2(196, 9, 4, 256, 384, ROUTED, 3.0, 100.0)]  # some tokens are thousands of times smaller than others
+    + [experts_fp4x2(m, 9, 2, 256, 256, ties=1) for m in (1, 7, 100)]
+    + [experts_fp4x2(m, 512, 16, 256, 128) for m in (3, 12)]
+    + [experts_fp4x2(m, 16, 8, 2048, 512) for m in (1, 60)]
     # FP8 and MXFP4 weights
     + of_a_type(MXFP4)
     + [case for t in FP8 for case in of_a_type(t, t == FP8_BLOCK)]
     + [experts(FP8_BLOCK, 3, 5, 2, 7168, 512)]
+    # GGUF blocks with everything in float16
+    + [experts_f16(t, m, n, k, h, f) for t in GGUF_F16 for h, f in (((32, 32), (288, 544)) if t == Q8_0 else ((256, 256), (512, 1280))) for m, n, k in ((1, 1, 1), (3, 6, 2), (40, 7, 3))]
+    + [experts_f16(t, m, 9, 4, 256, 256, d) for t in GGUF_F16 for d in (ABSENT, REPEATED) for m in (9, 90)]
+    + [experts_f16(t, 190, 20, 1, 256, 256, LADDER) for t in GGUF_F16]
+    + [experts_f16(t, m, 2, 1, 256, 512, SAME) for t in GGUF_F16 for m in (1, 2, 16, 17, 33, 49, 63, 64, 65, 130)]
+    + [experts_f16(t, 20, 5, 2, 512, 512, ROUTED, s, v) for t in GGUF_F16 for s, v in ((0.0, 1.0), (0.5, 1e4), (2.0, 100.0))]
+    + [experts_f16(t, 100, 16, 8, 2048, 768) for t in GGUF_F16]
     # grouped integers
     + [case for t in INTEGERS for case in of_a_type(t, t[0] in (AWQ, MLX))]
     + [case for t in OTHER_INTEGERS for case in of_a_type(t, False)]
@@ -731,10 +840,12 @@ BENCH = (
     + [experts(t, m, **QWEN3_30B) for t in (*LATER, Q6_K, Q4_0) for m in (1, 16, 256)]
     + [experts_quant(m, **QWEN3_30B) for m in (1, 4, 16, 256, 2048)]
     + [experts_quant(m, **DEEPSEEK_V3) for m in (1, 32)]
+    + [experts_fp4x2(m, **QWEN3_30B) for m in (16, 256)]
     + [experts(FP8_BLOCK, m, **QWEN3_30B) for m in (1, 16, 256)]
     + [experts(FP8_BLOCK, m, **DEEPSEEK_V3) for m in (1, 32)]
     + [experts_f16(FP8_BLOCK, m, **QWEN3_30B) for m in (16, 256)]
     + [experts_f16(FP8_BLOCK, 32, **DEEPSEEK_V3)]
+    + [experts_f16(t, m, **QWEN3_30B) for t, m in ((Q4_K, 256), (Q4_K, 1024), (Q8_0, 1024), (Q6_K, 1024))]
     + [experts(MXFP4, m, **QWEN3_30B) for m in (1, 16, 256)]
     + [experts_f16(MXFP4, m, **QWEN3_30B) for m in (16, 256)]
     + [experts(t, m, **QWEN3_30B) for t in (INTEGERS[0], INTEGERS[3], INTEGERS[4]) for m in (1, 16, 256)]

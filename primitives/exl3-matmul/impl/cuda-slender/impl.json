@@ -1,0 +1,14 @@
+{
+  "name": "cuda-slender",
+  "summary": "Experts of EXL3 matrices: weights laid out for the lanes of a warp and decoded in registers, float32 for one token, tensor cores for several",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from 9.0",
+  "authors": ["Rafid Ahsan", "Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "SlenderEngine, https://github.com/rafid-dev/SlenderEngine at 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8 (MIT, copyright Niko1221 and the Strata contributors, and Rafid Ahsan), src/kernels/cuda/exl3_kernels.cu, exl3_prefill_fused.cuh, exl3_la_repack.cu and include/slender/kernels/exl3_la.hpp. These kernels are the fork's own work, by Rafid Ahsan, and not in Strata. From them: the layout for the lanes of a warp and its decoding in registers; for one token the split of the inputs over blocks and halves of a block, and the gating in the block for down; for several the tiles of 64 rows on the tensor cores with inputs staged in turns, and gate and up ending with the rotated float16 input of down. Changed: one decoder with constant shifts for all rates, also those that the original leaves to a general loop (1, 7 and 8 bits); the exact rounding of mul_f16, whose rotation the original sums in another order; the tensor cores sum 128 inputs at a time, as they lose digits on longer sums; activations stay float32 up to the rotation, once for all blocks of an expert and not in each; no other codebooks, activation functions, headers or environment switches; the conversion of the layout written anew. The grouping of the picks by expert, the sum over a token's picks and the launches are from this repository's moe-experts/cuda-tr-infer (MIT, copyright Mark Dierolf). The codebook, the reading of the states and the order in a tile are ExLlamaV3's (MIT, copyright Turboderp; notice in LICENSE).",
+  "ops": {
+    "experts": {"h": {"multiple_of": 128}, "ffn": {"multiple_of": 128}},
+    "experts_f16": {"h": {"multiple_of": 128}, "ffn": {"multiple_of": 128}, "pool": {"max": 512}}
+  }
+}

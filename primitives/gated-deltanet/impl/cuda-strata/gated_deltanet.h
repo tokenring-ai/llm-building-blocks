@@ -22,7 +22,7 @@ extern "C" {
 const char* gated_deltanet_error();  // of the last failed call on this thread
 
 // Bytes of device memory `gated_deltanet` needs at `scratch` (aligned to 16) for a call of m tokens: about
-// 26 MB for 2,048 tokens of 16 key and 32 value heads, and no more than that for longer calls. 0 where it
+// 26 MB for 1,024 tokens of 16 key and 32 value heads, and no more than that for longer calls. 0 where it
 // takes the serial kernel. Its contents need not survive the call; the next call on the stream may reuse it.
 size_t gated_deltanet_scratch_bytes(int m, int nk, int nv);
 

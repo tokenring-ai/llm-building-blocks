@@ -1,0 +1,46 @@
+{
+ "implementation": "cuda-slender",
+ "source_sha256": "43b1cad0d088a5300ee2965d769072ae7f5a8444ccb1b71839f8516e72b4a17c",
+ "date": "2026-12-26",
+ "hardware": {
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "driver": "620.70.06"
+ },
+ "largest_error": {
+  "experts_fp4x2": {
+   "y": 1.852839319949653e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "experts_fp4x2",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 128,
+   "median_us": 212.18,
+   "min_us": 211.521,
+   "max_us": 212.904
+  },
+  {
+   "op": "experts_fp4x2",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 64,
+   "median_us": 386.242,
+   "min_us": 385.302,
+   "max_us": 392.954
+  }
+ ]
+}

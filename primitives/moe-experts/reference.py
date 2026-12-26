@@ -158,4 +158,39 @@ def step(p, t):
     return {**picks, "y": output(p, t, **picks)}
 
 
-OPS = {"route": route, "experts": experts, "experts_quant": experts_quant, "experts_f16": experts_f16, "step": step}
+def row_scale(v):
+    """[rows][1]: the largest magnitude / 2688, in float32. A row of tiny values is zero."""
+    peak = abs(v.astype(np.float32)).max(axis=1, keepdims=True)
+    return np.where(peak < 2.0**-100, np.float32(0), peak * (np.float32(1) / np.float32(2688)))
+
+
+def fp4x2(v, g=None):
+    """Rows of activations as sums of two NVFP4 numbers under the rows' scales `g`: [2][rows][columns]. Every line is float32
+    arithmetic by definition, but that a term, a code times its two scales, is not rounded."""
+    f32, nearest = np.float32, FLOAT_QUANT["nearest"]
+    g = (row_scale(v) if g is None else g).astype(f32)[:, :, None]
+    left, terms = v.astype(f32).reshape(len(v), -1, 16), []
+    per = lambda a: np.divide(f32(1), a, out=np.zeros_like(a), where=a > 0)
+    for _ in range(2):
+        a = abs(left).max(axis=2, keepdims=True)
+        s = nearest(a * per(g) * (f32(1) / f32(6)), 3, -6, 448).astype(f32)
+        unit = s * g
+        q = nearest(left * per(unit), 1, 0, 6)
+        left = (left - q * unit.astype(np.float64)).astype(f32)  # one rounding
+        terms.append((q * s * g.astype(np.float64)).reshape(v.shape))
+    return np.stack(terms)
+
+
+def experts_fp4x2(p, t):
+    x, idx, weight = fp4x2(t["x"]).sum(axis=0), t["idx"], t["weight"]
+    y = np.zeros((p["m"], p["h"]))
+    for e in range(p["n"]):
+        token, pick = np.nonzero(idx == e)
+        if len(token):
+            f = activation(p, lambda name: x[token] @ matrix(p, t, name, e).T)
+            down = fp4x2(f).sum(axis=0) @ matrix(p, t, "down", e).T
+            np.add.at(y, token, weight[token, pick][:, None] * down)
+    return {"y": y}
+
+
+OPS = {"route": route, "experts": experts, "experts_quant": experts_quant, "experts_f16": experts_f16, "experts_fp4x2": experts_fp4x2, "step": step}

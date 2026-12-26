@@ -1,0 +1,33 @@
+{
+  "name": "rocm-slender",
+  "summary": "`experts_f16` for a prompt of 100 tokens and more, straight from the GGUF bytes: picks grouped by expert on the GPU, tiles of up to 64 tokens on the float16 matrix instructions, weights and activations through shared memory, and work taken by whichever block is free",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": [
+    "Rafid Ahsan"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "SlenderEngine (https://github.com/rafid-dev/SlenderEngine, MIT, copyright 2026 Niko1221 and the Strata contributors, copyright 2026 Rafid Ahsan) at commit 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8: hip_moe_prefill_kq_wmma_kernel of src/kernels/hip/moe_prefill_kq_hip.hip, which is that project's own and not in Strata. Kept: tiles of 64 tokens by 128 rows, gate and up in one pass, four waves over two buffers in shared memory, which lane holds what, blocks that take the next piece of work when they are done. Changed: activations are scaled by a power of two for each row before they become float16, as experts_f16 defines it, where the original converts them as they are, so that a value above 65504 becomes infinite, and writes zeros in place of gated activations that are not finite; the products of each 32 columns are added to the sum in float32, because one running sum of the matrix instruction loses digits (up to 2.5e-4 of a token outside what the specification allows, 0 now); what several times 32 columns share is read once and ahead of its use; groups of 16 places without a token are not multiplied; any multiple of a block for h and ffn; the counter of the work lies in the scratch memory, not in a global table. Left out: the types other than Q8_0, Q4_K, Q5_K and Q6_K, the kernel for GPUs without matrix instructions, RDNA4. The grouping, the sum over a token's experts and the reading of Q4_K's scales are from moe-experts/rocm-grouped in this repository (MIT, copyright 2026 Mark Dierolf). The block layouts and the unpacking of the scales of Q4_K and Q5_K follow ggml (MIT, copyright 2023-2026 the ggml authors, notice in LICENSE). Original against this on a Radeon 8060S, milliseconds, n=128 k=8 h=2048 ffn=768 (the original's time is without the grouping of the picks): 1024 tokens Q4_K 7.3 against 5.1, Q5_K 7.6 against 5.3, Q6_K 7.6 against 6.2, Q8_0 6.8 against 6.4; 256 tokens Q4_K 4.6 against 2.5; 2048 tokens Q4_K 12.2 against 8.9.",
+  "ops": {
+    "experts_f16": {
+      "type": {
+        "values": [
+          8,
+          12,
+          13,
+          14
+        ]
+      },
+      "n": {
+        "max": 1024
+      },
+      "h": {
+        "multiple_of": 32
+      },
+      "ffn": {
+        "multiple_of": 32
+      }
+    }
+  }
+}

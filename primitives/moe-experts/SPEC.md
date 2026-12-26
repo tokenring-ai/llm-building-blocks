@@ -179,7 +179,8 @@ f    = silu(G X) * (U X)                            [ffn], G = f16(gate[e]), U =
 y[t] = sum over j of weight[t][j] * (D scaled(f))   with e = idx[t][j], D = f16(down[e])
 ```
 
-Parameters: those of `experts`, with `type` 101 and above. With `act` 1, `f` is that activation of `U X`.
+Parameters: those of `experts`, with `type` 8, 12, 13 and 14 (GGUF `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`) or 101 and above. With `act` 1, `f` is that
+activation of `U X`.
 
 - `f16(v)` is `v` rounded to float32 and that to float16, halves to the even mantissa each time, subnormal numbers included. The inputs
   are such that no weight gets larger than float16's largest number.
@@ -188,6 +189,9 @@ Parameters: those of `experts`, with `type` 101 and above. With `act` 1, `f` is 
   [`mul_f16`](../integer-matmul/SPEC.md) does for integer weights.)
 - The sums inside the products, the silu and the sum over the experts are in about float32 precision, in any order.
 - Everything about `idx` and `weight` is as in `experts`.
+
+The bound is not met by adding a whole row of products up in one running float32 sum on AMD's matrix instructions (RDNA3), whose
+additions lose digits; adding the products of every 32 columns to the sum in ordinary float32 is enough.
 
 As in `experts_quant`, a value of `f` next to the middle between two float16 may be rounded either way, and `errors()` accepts what
 that can lead to.
@@ -222,6 +226,34 @@ Parameters: those of `experts`, with `type` 100.
 - The sums inside the products, the silu and the sum over the experts are in about float32 precision, in
   any order. The products need no more than that; the roundings are part of the result.
 - Everything about `idx` and `weight` is as in `experts`.
+
+### `experts_fp4x2`: `idx, weight, x, gate, up, down` -> `y`
+
+`experts` with NVFP4 weights (`type` 100) and the activations of all three products rounded to sums of **two** NVFP4 numbers, without any
+calibration. Each of the two goes through a 4-bit product as it is. It is **another operation**: the test data's median token changes by about
+1%, against 16% for the one number of `experts_quant`.
+
+```
+X    = two(x[t])                                    [h]
+f    = silu(gate[e] X) * (up[e] X)                  [ffn]
+y[t] = sum over j of weight[t][j] * (down[e] two(f))    with e = idx[t][j]
+```
+
+`two(v)` of a row `v`, every operation in float32 and in this order, to the nearest, halves to even:
+
+```
+v = float32(v);  M = max|v|;  g = M * float32(1 / 2688), or 0 if M < 2^-100;  two(v) = 0 if g is 0
+twice, for every 16 columns:
+    a = max|v|;  s = E4M3((a * (1 / g)) * float32(1 / 6));  d = s * g;  q = E2M1(v * (1 / d)), or 0 if s is 0
+    two(v) gets the term s * g * q, which is not rounded;  v = v - d * q, rounded once
+```
+
+- `E2M1` and `E4M3` are the nearest number of the format, its largest (6 and 448) for anything beyond.
+- `|x|` is at most 3e38.
+- Parameters: those of `experts` without `act`, with `type` 100. `h` and `ffn` are multiples of 16.
+- The sums inside the products, the silu and the sum over the experts are in about float32 precision, in any order.
+- Everything about `idx` and `weight` is as in `experts`.
+- What a value of `f` next to the middle between two codes may become is left open as in `experts_quant` (below).
 
 **Several results are right.** A sum in float32 has an error of its own, and where the exact value lies
 next to the middle between two bfloat16, it may be rounded either way. That single step (1/256 of one
@@ -288,7 +320,7 @@ see the same `x` and are added to `y`. `step` has both, but for the shared exper
 ## Accuracy
 
 `weight` and `y` are compared with the float64 reference by relative L2 error, one token at a time; for
-`experts_quant` and `experts_f16` only what lies outside the range of right results counts. The
+`experts_quant`, `experts_f16` and `experts_fp4x2` only what lies outside the range of right results counts. The
 weights are judged for the experts that were chosen. `idx` is judged by `errors()` in
 [`cases.py`](cases.py): it must hold `k` different experts and keep the rule for ties, and no expert may
 come before another, or be chosen over it, whose `s + bias` is larger by more than the bound, in units of
@@ -333,7 +365,8 @@ cache** of the hardware measured, and 198 MB for `h=7168`, which do not fit in t
 layers in between, so for a single token its time is that of reading from memory.
 
 `experts_quant` exists for its speed on a prompt: the codes of weights and activations go to the
-hardware's narrowest products as they are, 4-bit on some GPUs' tensor cores and 8-bit on a CPU's.
+hardware's narrowest products as they are, 4-bit on some GPUs' tensor cores and 8-bit on a CPU's. `experts_fp4x2` does twice those
+products and needs no calibration.
 
 ### Joined or one after another
 

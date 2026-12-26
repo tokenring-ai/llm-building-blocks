@@ -1,0 +1,15 @@
+{
+  "name": "cpu-avx512",
+  "summary": "One walk over the union of the tokens' lists on one thread, 64 positions at a time: straight from the codes for up to 12 queries a cache head, 6 x 64 tiles over float32 copies for more",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository: SlenderEngine, where the format comes from, has it on GPUs only. The walk over the cache, the tiles and the exponentials are those of kv-attention/impl/cpu-avx512 here (MIT, by the same author); new are the encoder, the reading of rows, and the lists of positions.",
+  "ops": {
+    "encode": {},
+    "decode": {},
+    "attend": {}
+  }
+}

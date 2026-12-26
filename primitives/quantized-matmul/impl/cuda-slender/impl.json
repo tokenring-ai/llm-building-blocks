@@ -1,0 +1,22 @@
+{
+  "name": "cuda-slender",
+  "summary": "Q8_0, Q4_K, Q5_K and Q6_K times activations rounded to 8 bits, for batches of 64 tokens or more: integer tensor cores in tiles of up to 128 tokens by 128 rows, which unpack the blocks in registers",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later",
+  "authors": ["Rafid Ahsan"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "SlenderEngine (https://github.com/rafid-dev/SlenderEngine), a fork of Strata (https://github.com/Niko1221/Strata). MIT, copyright 2026 Niko1221 and the Strata contributors and 2026 Rafid Ahsan. src/kernels/cuda/q8_tc_gemm.cu at commit 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8, which is the fork's own: Strata has no such file. Changed: one kernel for the three sizes of a tile, always with a second buffer for both sides; any number of rows instead of multiples of 64; weights in ggml's blocks only. Fixed for this repository's definition: the offsets of Q4_K and Q5_K are multiplied with the sum of the rounded activations, where the original takes the sum of the unrounded ones, which made its error 1.2 times as large or more. The rounding of the activations is written for this repository, from float32 instead of float16 and to both of its definitions. Small grids of tiles are split by columns up to four times for every type and size, not only below 257 rows; as in the original those parts add up in memory in any order, so that the last bits of a result may change from call to call. Not included: the tile of 64 by 64 with one buffer, several matrices in a call, the HIP version, environment switches and card profiles. The layouts of the blocks, the unpacking of the scales of Q4_K and Q5_K, and the rounding of mul_q8 follow ggml (llama.cpp, MIT, copyright 2023-2026 the ggml authors, notice in LICENSE). The binding is derived from cuda-strata in this repository.",
+  "ops": {
+    "mul_q8": {
+      "type": {"values": [8, 12, 13, 14]},
+      "k": {"multiple_of": 256},
+      "m": {"max": 65535}
+    },
+    "mul_q8x1": {
+      "type": {"values": [8, 12, 13, 14]},
+      "k": {"multiple_of": 256},
+      "m": {"max": 65535}
+    }
+  }
+}

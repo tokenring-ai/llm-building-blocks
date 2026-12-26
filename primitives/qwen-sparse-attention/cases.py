@@ -15,10 +15,13 @@ TINY = np.finfo(np.float32).tiny
 # From the largest errors of the two implementations here over these tests and some thousand random cases more:
 # score 2.9e-7 (one head, a few channels far larger than the rest), score_bf16 1.6e-7, attend 8.4e-7 (over a
 # thousand keys of about equal weight), attend_f16 2.5e-7.
+# index: exact scores rounded once to float32 give 1.3e-8, float32 sums 1.2e-8, both on keys that differ in their last bits. A list
+# with the 513th best of 32,768 random blocks instead of the 512th measured 3.8e-5.
 BOUNDS = {
     "score": {"scores": 4e-7},
     "score_bf16": {"scores": 2e-7},
     "select": {"idx": 0.0},
+    "index": {"idx": 2e-8},
     "attend": {"y": 1.5e-6},
     "attend_f16": {"y": 1.5e-6},
 }
@@ -26,6 +29,7 @@ BOUNDS = {
 BENCH_PARAMS = ("m", "blocks", "ratio", "n", "heads", "kv_heads", "dim", "k", "fill", "k_type", "v_type")
 
 RANDOM, FEW_VALUES, NEAR_TIES, ALL_EQUAL, ZEROS, RISING, FALLING, WIDE = range(8)  # the parameter `data`
+HIDDEN = 8  # `index` only
 
 
 # ---- errors ----
@@ -34,6 +38,9 @@ RANDOM, FEW_VALUES, NEAR_TIES, ALL_EQUAL, ZEROS, RISING, FALLING, WIDE = range(8
 def errors(op, p, inputs, got, want):
     if op == "select":  # one right answer
         return {"idx": float((got["idx"] != want["idx"]).any(axis=1).mean())}
+    if op == "index":
+        scores, units = want_scores(p, inputs)
+        return {"idx": max(choice_error(p, *row) for row in zip(got["idx"], inputs["visible"], scores, units))}
     if op in ("score", "score_bf16"):
         g, w = got["scores"].astype(np.float64), want["scores"]
         seen = np.isfinite(w)
@@ -60,6 +67,41 @@ def errors(op, p, inputs, got, want):
         steep[i, h] = a
     size = np.maximum(np.linalg.norm(w, axis=2), TINY)
     return {"y": float((np.linalg.norm(off, axis=2) / size / (1 + steep)).max())}
+
+
+def want_scores(p, t):
+    """[m][blocks]: the float64 scores, and the largest score each block could have."""
+    exact = {key: x.astype(np.float64) for key, x in t.items() if key != "visible"}
+    size = np.linalg.norm(exact["q"], axis=2).sum(axis=1)
+    unit = np.maximum(np.outer(size, np.linalg.norm(exact["keys"], axis=1)), TINY)
+    return ref.score(p, {**exact, "visible": t["visible"]})["scores"], unit
+
+
+def choice_error(p, idx, seen, scores, unit):
+    """How far one token's list is from a best one: 0 for the blocks of an exact choice, infinity if malformed."""
+    ratio, k = p["ratio"], p["k"]
+    whole, tail = seen // ratio, seen % ratio
+    if seen <= k + ratio - 1:
+        return 0.0 if np.array_equal(idx, np.where(np.arange(len(idx)) < seen, np.arange(len(idx)), -1)) else float("inf")
+    places = k + ratio - 1 - tail if p["fill"] else k
+    head, rest = idx[:places].astype(np.int64), idx[places:]
+    if not np.array_equal(rest, np.concatenate([np.arange(whole * ratio, seen), np.full(len(rest) - tail, -1)])):
+        return float("inf")
+    if (np.diff(head) <= 0).any() or head[0] < 0 or head[-1] >= whole * ratio:
+        return float("inf")
+    count = np.bincount(head // ratio, minlength=whole)  # listed positions of each block
+    c, part = places // ratio, places % ratio
+    full, some = count == ratio, np.flatnonzero((count > 0) & (count < ratio))
+    if full.sum() != c or len(some) != (part > 0) or (part and not np.isin(some[0] * ratio + np.arange(part), head).all()):
+        return float("inf")
+    scores, unit = scores[:whole], unit[:whole]
+    ranked = np.sort(scores)[::-1]
+    # Nothing on the list may be worse than its place in the ranking, and nothing left out better.
+    short = [np.where(full, ranked[c - 1] - scores, scores - ranked[c - 1]) / unit if c else np.zeros(1)]
+    if part:
+        left = count == 0
+        short += [(ranked[c] - scores[some]) / unit[some], (scores[left] - ranked[c]) / unit[left]]
+    return max(0.0, *(float(x.max(initial=0.0)) for x in short))
 
 
 def either_way(p, q, k, v):
@@ -127,7 +169,7 @@ def lists(p, rng):
 
 def tensors(op, p, rng):
     m = p["m"]
-    if op in ("score", "score_bf16", "select"):
+    if op in ("score", "score_bf16", "select", "index"):
         n = p["blocks"] * p["ratio"] + p["ratio"] - 1  # the longest text these blocks serve
         if p["mixed"]:  # tokens of several sequences: any history, in any order, with an empty and a full one
             visible = rng.integers(0, n + 1, m)
@@ -142,6 +184,8 @@ def tensors(op, p, rng):
             keys[:, 0] *= 1000
             q = (np.round(q * 128) + rng.choice([-0.5, 0, 0.5], q.shape)) / 128
         return {"q": q.astype(np.float32), "keys": keys.astype(np.float32), "visible": visible}
+    if op == "index":
+        return {**index_inputs(p, rng), "visible": visible}
     if op == "select":
         s = abs(rng.normal(1, 1, (m, p["blocks"])))
         data = p["data"]
@@ -192,6 +236,36 @@ def tensors(op, p, rng):
     return t
 
 
+def index_inputs(p, rng):
+    """Queries and keys as an RMS norm leaves them, of length sqrt(dim), with a share common to all."""
+    m, blocks, heads, dim, data = (p[key] for key in ("m", "blocks", "heads", "dim", "data"))
+    q = rng.normal(0, 1, (m, heads, dim)) + rng.normal(0, 0.5, (heads, dim))
+    keys = rng.normal(0, 1, (blocks, dim)) + rng.normal(0, 0.5, dim)
+    if data in (FEW_VALUES, NEAR_TIES):  # repeated text
+        keys = keys[rng.integers(0, max(1, blocks // 50), blocks)].astype(np.float32)
+        if data == NEAR_TIES:  # that differs in the last bits
+            keys = keys * (1 + rng.integers(-1, 2, keys.shape) * 2.0**-23)
+    elif data == ALL_EQUAL:
+        keys[:] = keys[0]
+    elif data == ZEROS:  # no query points towards most of the blocks: their score is exactly 0
+        q[:, :, 0], keys[:, 0] = 30, np.where(rng.random(blocks) < 0.8, -30, 1)
+        keys[rng.integers(0, blocks, blocks // 10)] = 0
+    elif data in (RISING, FALLING):
+        q[:, :, 0], keys[:, 0] = 5, np.linspace(0, 10, blocks)[:: 1 if data == RISING else -1]
+    elif data == HIDDEN:  # keys with a large share that no query sees: rounded copies of them say little about the scores
+        q -= q.mean(axis=-1, keepdims=True)
+        keys += rng.choice([-1, 1], (blocks, 1)) * 10
+    elif data == WIDE:  # a few large channels, as real keys have, and lengths over many powers of two
+        q[:, :, ::17] *= 5
+        keys[:, ::17] *= 5
+    if data not in (NEAR_TIES, FEW_VALUES, ALL_EQUAL):
+        q, keys = (x * np.sqrt(dim / np.maximum(np.square(x).sum(axis=-1, keepdims=True), 1e-6)) for x in (q, keys))
+    if data == WIDE:
+        q *= np.exp2(rng.integers(-20, 21, (m, 1, 1)))
+        keys *= np.exp2(rng.uniform(-12, 12, (blocks, 1)))
+    return {"q": q.astype(np.float32), "keys": keys.astype(np.float32)}
+
+
 # ---- cases ----
 
 
@@ -201,6 +275,10 @@ def score(m, blocks, heads=4, dim=128, ratio=4, mixed=0, data=RANDOM, op="score"
 
 def pick(m, blocks, k=2048, ratio=4, fill=0, mixed=0, data=RANDOM):
     return "select", {"m": m, "blocks": blocks, "ratio": ratio, "k": k, "fill": fill, "mixed": mixed, "data": data}
+
+
+def choose(m, blocks, k=2048, ratio=4, fill=0, mixed=0, data=RANDOM):
+    return "index", {"m": m, "blocks": blocks, "ratio": ratio, "k": k, "fill": fill, "heads": 4, "dim": 128, "mixed": mixed, "data": data}
 
 
 def read(m, n, k, heads=4, kv=2, dim=64, kt=F16, vt=None, op="attend", run=4, short=0, spread=1.0, trend=0.0, scale=None, cap=None):
@@ -240,6 +318,7 @@ TESTS = (
     + [read(m, 400, 70, dim=d, kt=t) for d in (16, 48, 80, 144) for t in (F32, F16, BF16) for m in (1, 12)]
     + [read(m, 700, 300, dim=d, kt=t) for d in (32, 96, 128, 192, 256, 320) for t in TYPES for m in (1, 12)]
     + [read(m, 300, 77, h, kv, 64, t) for h, kv in ((1, 1), (3, 1), (9, 1), (24, 2), (16, 16), (20, 4), (17, 1), (64, 2)) for t in (F16, Q8_0) for m in (1, 3, 21)]
+    + [read(m, 300, 77, h, 1, 64, t) for h in (33, 40, 72) for t in (F16, Q8_0) for m in (1, 3, 21)]  # more query heads on one cache head than a tile has rows
     + [read(m, 500, 150, 8, 2, 128, F16) for m in (2, 4, 7, 8, 9, 15, 16, 17, 33)]
     + [read(m, 500, 100, 8, 2, 128, t, short=s) for t in TYPES for s, m in ((1, 1), (2, 1), (3, 1), (4, 1), (1, 30))]
     + [read(5, 500, 100, 4, 1, 128, t, run=r) for t in (F32, Q8_0) for r in (1, 7)]
@@ -262,6 +341,12 @@ TESTS = (
     + [read_f16(m, 100, k, 48, 2, d, spread=0.01, trend=r) for m, k, d, r in ((8, 4, 128, -30), (50, 47, 256, 300), (26, 60, 192, 30))]  # large logits, close together
     + [read_f16(m, 6000, 2051, **QWEN) for m in (1, 32, 130)] + [read_f16(1, 30000, 12000, 2, 1, 128)]
     + [read_f16(m, 6000, 2048, h, 1, 256) for h in (16, 32) for m in (1, 33)]  # Mistral Large 5
+
+    + [choose(m, b, k, r, f) for f in (0, 1) for r in (1, 2, 4, 5, 16) for m, b, k in ((1, 1, r), (1, 9, r), (7, 40, 8 * r), (3, 129, 128 * r), (70, 300, 20 * r), (4, 900, 128 * r))]
+    + [choose(5, 1501, k, 4, f, data=d) for d in range(1, 9) for f in (0, 1) for k in (4, 1024, 2048)]
+    + [choose(41, 700, 400, 4, f, 1, d) for f in (0, 1) for d in (RANDOM, FEW_VALUES, ZEROS)]
+    + [choose(m, b, data=d, fill=f) for f in (0, 1) for m, b in ((6, 8192), (2, 32768), (1, 70000)) for d in range(9)]
+    + [choose(m, 5000, 2048, r, f) for f in (0, 1) for m, r in ((1, 1), (2, 1), (3, 2), (300, 4))] + [choose(1, b) for b in (513, 514, 767, 1024)]
 )  # fmt: skip
 
 # Qwen3.8-Flash-Next's sizes: one token, a few (speculative decoding), and pieces of a prompt.
@@ -269,6 +354,8 @@ BENCH = (
     [score(m, b) for m, b in ((1, 8192), (1, 32768), (8, 8192), (64, 8192), (1024, 8192))]
     + [score(m, 8192, op="score_bf16") for m in (1, 64, 1024)]
     + [pick(m, b) for m, b in ((1, 8192), (1, 32768), (32, 8192), (1024, 8192))]
+    + [choose(m, b) for m, b in ((1, 8192), (1, 32768), (8, 32768), (1, 65536))]
     + [read(1, 32768, 2051, kt=t, **QWEN) for t in TYPES] + [read(m, 32768, 2051, **QWEN) for m in (8, 31)] + [read(8, 32768, 2051, kt=Q8_0, **QWEN)]
     + [read_f16(m, 32768, 2051, **QWEN) for m in (1, 32, 256, 1024)]
+    + [read(m, 32768, 2051, kt=t, **QWEN) for m in (32, 256) for t in (F16, Q8_0)]
 )  # fmt: skip

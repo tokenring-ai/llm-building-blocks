@@ -1,0 +1,13 @@
+{
+  "name": "rocm-slender",
+  "summary": "For one to four tokens: a wave takes one or two rows straight from the GGUF bytes and multiplies them with the four-way byte dot product, without shared memory or barriers",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves and the four-way byte dot product (tested on gfx1151 only)",
+  "authors": ["Rafid Ahsan"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "SlenderEngine (https://github.com/rafid-dev/SlenderEngine, MIT, copyright 2026 Niko1221 and the Strata contributors, copyright 2026 Rafid Ahsan) at commit 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8: hip_q45k_gemv_kernel and hip_q6k_gemv_kernel of src/kernels/hip/dense_gemv_hip.hip, which are that project's own and not in Strata. Kept: how lanes share a block, one or two rows a wave, the loads of Q6_K blocks that lie two bytes off a multiple of four, the thresholds between the launches. Changed: the activations have their scale in float32, as mul_q8x1 defines it, where the original has float16, which overflows from activations of 8.3e6 on; more than 8 tokens go in passes, where the original refuses them. Left out: a second matrix in the same dispatch, environment switches, the kernels of the same file for Q8_0, float16 and bfloat16, which were not faster than the ones here. Written for this repository: the rounding of the activations. The block layouts and the unpacking of the scales of Q4_K and Q5_K follow ggml (MIT, copyright 2023-2026 the ggml authors, notice in LICENSE). Original against this on a Radeon 8060S, microseconds, 4096 x 4096 for 1, 2, 4 and 8 tokens: Q4_K 18.7, 27.2, 41.8 and 83.6 against 18.4, 27.0, 41.4 and 82.8; Q5_K 24.0, 32.7, 48.9 and 95.2 against 23.6, 32.2, 48.5 and 94.4; Q6_K 40.4, 47.0, 56.2 and 99.6 against 36.6, 42.5, 53.3 and 97.7.",
+  "ops": {
+    "mul_q8x1": {"type": {"values": [12, 13, 14]}, "k": {"multiple_of": 256}}
+  }
+}

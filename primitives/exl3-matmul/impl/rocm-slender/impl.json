@@ -1,0 +1,13 @@
+{
+  "name": "rocm-slender",
+  "summary": "Experts of EXL3 matrices: float16 dot products for one token, the matrix instructions (WMMA) for several",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Rafid Ahsan", "Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "SlenderEngine, https://github.com/rafid-dev/SlenderEngine at 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8 (MIT, copyright Niko1221 and the Strata contributors, and Rafid Ahsan), the parts for AMD GPUs of src/kernels/cuda/exl3_kernels.cu and exl3_prefill_fused.cuh. These kernels are the fork's own work, by Rafid Ahsan, and not in Strata. From them: tiles side by side read with one load per lane and decoded with one shuffle; for few picks float16 dot products with activations that are the same for a whole wave; for more the matrix instructions, for up to 16 rows on tiles that a wave keeps to itself, for up to 64 on tiles that a block shares; gate and up ending with the rotated float16 input of down. Changed: that way of reading also for the 64 rows, and for 1, 7 and 8 bits; the exact rounding of mul_f16, whose rotation the original sums in another order and rounds once less at the end; a power of two for each 128 activations on the matrix instructions, which take subnormal numbers for 0; the activations rotated once for all blocks of an expert; the dot product instruction sums one tile only, as its sums are less exact than additions in float32; padding against bank conflicts; no other codebooks, activation functions, headers or environment switches. Left out: the kernels for GPUs without matrix instructions and for RDNA4, which were not tested. The grouping of the picks by expert, the sum over a token's picks and the shuffles are from this repository's moe-experts/rocm-grouped (MIT, copyright Mark Dierolf). The codebook, the reading of the states and the order in a tile are ExLlamaV3's (MIT, copyright Turboderp; notice in LICENSE).",
+  "ops": {
+    "experts_f16": {"h": {"multiple_of": 128}, "ffn": {"multiple_of": 128}, "pool": {"max": 1024}}
+  }
+}

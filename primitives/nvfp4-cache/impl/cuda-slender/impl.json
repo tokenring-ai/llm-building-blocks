@@ -1,0 +1,15 @@
+{
+  "name": "cuda-slender",
+  "summary": "One walk over a token's list on the tensor cores, in pieces while there are few tokens: keys as they are stored on Blackwell's FP4 cores against queries in 8 digits of base 9, float16 cores on older cards and for the values. Up to 16 queries share a walk: of one token, or of neighbouring ones if their lists are nested, as with attention to all earlier positions",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; the FP4 path 12.0 (Blackwell) and a build for 120a",
+  "authors": ["Rafid Ahsan", "Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "SlenderEngine, https://github.com/rafid-dev/SlenderEngine at 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8 (MIT, copyright Niko1221 and the Strata contributors, and Rafid Ahsan), a fork of Strata; these kernels are the fork's own: src/kernels/cuda/qsa_prompt_attn_nvfp4.cu (prompt_attn_nvfp4_wheel_fp4_1q_f02_kernel) for the walk, the staging, the digits of base 9 and both products, and src/kernels/cuda/kv_nvfp4.cu for the encoder. Changed for accuracy: 8 digits of a query instead of 6; every 64 positions summed from zero, as a tensor core that adds to a large sum cuts off; running maxima that are powers of two. Changed in scope: any number of heads, 64 to 256 channels, a list ending in -1 and no page table, a walk shared by tokens whose lists are nested, no gate and no environment switches; a list may be cut into pieces, which are added up with the merge of this repository's kv-attention/cuda-tensor-core (MIT, by Mark Dierolf), so that one kernel also serves single tokens, for which SlenderEngine has another (qsa_decode_attn.cu). The path for older cards replaces SlenderEngine's integer tensor cores, which round queries and weights to 16 bits, by float16 ones with queries and weights in two parts, as in kv-attention/cuda-tensor-core.",
+  "ops": {
+    "encode": {},
+    "decode": {},
+    "attend": {"dim": {"min": 64, "max": 256, "multiple_of": 64}}
+  }
+}

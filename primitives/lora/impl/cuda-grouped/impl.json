@@ -1,0 +1,13 @@
+{
+  "name": "cuda-grouped",
+  "summary": "Straight from the GGUF bytes and the adapters' own. A few tokens: each pick by itself, B's product in the block of the weights' product. A batch: picks grouped by expert on the card, and the adapters' products in tiles by the same plan",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; tensor cores are used from compute capability 8.0, dependent launch from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. The experts' own products, the grouping and the sums are its moe-experts/cuda-grouped (MIT), changed: B's product joined to the rows', and tiles that leave gate x and up x apart. The tiles of the adapters' products, 16 tokens by 32 rows of A over the plan of the grouped tokens, follow SlenderEngine (https://github.com/rafid-dev/SlenderEngine at 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8: src/kernels/cuda/lora.cu, by Rafid Ahsan; MIT, notice in LICENSE); the kernels are written anew: activations staged in shared memory, gate and up in one launch, B by rows, and B's product in a launch of its own. The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
+  "ops": {
+    "experts": {"type": {"values": [8, 12]}, "lora_type": {"values": [0, 1, 30]}, "h": {"multiple_of": 32}, "ffn": {"multiple_of": 32}, "n": {"max": 1024}}
+  }
+}

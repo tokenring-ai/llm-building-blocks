@@ -1,0 +1,12 @@
+if(CMAKE_CUDA_COMPILER)
+  lbb_implementation(nvfp4_cache_cuda.cu binding.cpp)
+  target_link_libraries(${LBB_TARGET} PRIVATE CUDA::cudart_static)
+  # The FP4 instructions are in 12.0's own instruction set, 120a, not in the common one, 120.
+  if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native")
+    set(architectures ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+  else()
+    set(architectures ${CMAKE_CUDA_ARCHITECTURES})
+  endif()
+  list(TRANSFORM architectures REPLACE "^120(-|$)" "120a\\1")
+  set_target_properties(${LBB_TARGET} PROPERTIES CUDA_ARCHITECTURES "${architectures}")
+endif()

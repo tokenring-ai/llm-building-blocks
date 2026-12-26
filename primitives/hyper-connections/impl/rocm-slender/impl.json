@@ -1,0 +1,14 @@
+{
+  "name": "rocm-slender",
+  "summary": "The whole read of a block in two dispatches, with Q8_0 weights in float32: for one to three tokens faster than the separate steps, from about five on slower",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA; tested on gfx1151 only)",
+  "authors": ["Rafid Ahsan"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "SlenderEngine (https://github.com/rafid-dev/SlenderEngine, MIT, copyright 2026 Niko1221 and the Strata contributors, copyright 2026 Rafid Ahsan) at commit 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8: hip_hc_v2_down_kernel and hip_hc_v2_up_kernel of src/kernels/hip/hc_q8_hip.hip, which are that project's own and not in Strata. Kept: the two dispatches, the chunks of 512 columns and how rows and chunks are shared out, partial sums put together by every group of the second one, loads a row ahead, float32 throughout. Changed: any number of streams up to 8, any h and rank that are multiples of 32, where the original has h = 2048 with rank 256 and h = 2560 with rank 320 only; the streams are updated in place in the second dispatch, where the original writes a second copy in the first; the partial sums of a row lie side by side, so that a thread loads four at once; next_post is the finished gate, where the original gives the sum in front of the sigmoid; at most four tokens a pass instead of eight. Left out: the output's 8-bit copy, weights in blocks (another, approximate kernel of that file) or bfloat16, environment switches, time stamps. Original against this on a Radeon 8060S, microseconds, post_read_q8 with h = 2560 and rank 320 for 1, 2, 3 and 4 tokens: 17.0, 22.9, 40.0 and 49.6 against 17.0, 24.3, 41.4 and 50.6; with h = 2048 and rank 256: 14.0, 18.6, 29.3 and 36.5 against 14.0, 18.6, 29.5 and 36.1; errors of the same size.",
+  "ops": {
+    "read_q8": {"hc": {"min": 1, "max": 8}, "h": {"multiple_of": 32, "max": 16384}, "rank": {"multiple_of": 32, "max": 1024}},
+    "post_read_q8": {"hc": {"min": 1, "max": 8}, "h": {"multiple_of": 32, "max": 16384}, "rank": {"multiple_of": 32, "max": 1024}}
+  }
+}

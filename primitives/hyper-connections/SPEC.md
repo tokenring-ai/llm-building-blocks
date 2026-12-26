@@ -115,6 +115,35 @@ Parameters: `m`, `hc`, `h`.
 are the next block's). `streams` is changed in place. Parameters: `m`, `hc`, `h`, `rms_eps`. It is one
 operation because the new numbers are at hand when their squares are summed.
 
+## The whole read in one operation
+
+A block's read as one operation, with its three matrices in GGUF's `Q8_0`. Apart, for a single token, most of the time goes into
+starting five kernels and writing numbers that are read once.
+
+### `read_q8`: `streams, norms, inject_q8, down_q8, up_q8` -> `x, next_post`
+
+```
+xn, next_post = norm_inject(streams), with inject = the weights of inject_q8
+low[t][r]     = silu((W_down[r] . xn[t]) / hc)                           silu(z) = z * sigmoid(z)
+gates[t]      = W_up . low[t]
+x             = mix(xn, gates)
+```
+
+| Tensor | Shape | |
+|---|---|---|
+| `inject_q8` | uint8 `[hc][k / 32 * 34]` | `inject` |
+| `down_q8` | uint8 `[rank][k / 32 * 34]` | `W_down`, `[rank][k]` |
+| `up_q8` | uint8 `[k][rank / 32 * 34]` | `W_up`, `[k][rank]` |
+
+Each 34 bytes are 32 columns of a row: a little-endian float16 `d` and 32 int8 `q`, of which -128 is allowed; the weight is `d * q`
+([`quantized-matmul`](../quantized-matmul/SPEC.md#blocks)). They are used as they are: neither activations nor weights are rounded further
+than to float32. Parameters: `m`, `hc`, `h`, `rank`, `rms_eps`; `h` and `rank` are multiples of 32. `streams` is not changed.
+Qwen3.8-Flash-Next has `rank = 320`.
+
+### `post_read_q8`: `streams, y, post, norms, inject_q8, down_q8, up_q8` -> `streams, x, next_post`
+
+`post`, then `read_q8` of the new streams. `streams` is changed in place.
+
 ## The rounded forms
 
 `bf16(v)` is the nearest bfloat16, of two equally near ones the one whose last bit is 0. A number smaller than `2^-126` in size
@@ -132,6 +161,8 @@ stream of one token for `streams` and `xn`, so that a small stream counts as muc
 of the terms added up in front of the sigmoid (the sigmoid makes their absolute error a relative one); gates below the
 smallest normal float32 count as that. The row `x` of `pre` is a sum weighted by such gates: its error is divided by the
 largest `1 + s` of its token's gates, and, where the streams cancel, by the size of the terms over that of their sum.
-Plain float32 sums do no better. For `xn` in bfloat16 the
+Plain float32 sums do no better. The row `x` of a whole read is weighted by gates as well: its error is divided by the size of the
+row, or of the terms where the streams cancel, plus that of what an error of 1 in all terms of the sums behind the gates would do to it
+(`read_size` in `cases.py`). For `xn` in bfloat16 the
 error is the share of numbers in the worst row that are not the rounding of any value within a relative `1e-6` of the exact
 one: none may be wrong. The bounds are in [`cases.py`](cases.py).

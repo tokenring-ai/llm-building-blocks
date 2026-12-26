@@ -37,7 +37,7 @@ namespace {
 
 constexpr int D = 128;  // keys and values of a head
 constexpr int C = 32;   // tokens of a chunk
-constexpr int MOST = 2048 / C;  // chunks prepared at a time: the scratch holds this many
+constexpr int MOST = 1024 / C;  // chunks prepared at a time: the scratch holds this many
 
 // The value head that is number j of those that read key head `key`.
 __device__ __forceinline__ int value_head(const GatedDeltaNetArgs& a, int key, int j) {

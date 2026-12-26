@@ -18,7 +18,10 @@ BOUNDS = {
     "norm_inject_bf16": {"xn": 0.0, "next_post": GATE},
     "post_norm_inject_bf16": {"streams": STREAMS, "xn": 0.0, "next_post": GATE},
     "mix_bf16": {"x": ROW},
+    "read_q8": {"x": ROW, "next_post": GATE},
+    "post_read_q8": {"streams": STREAMS, "x": ROW, "next_post": GATE},
 }
+READS = ("read_q8", "post_read_q8")
 TIE = 1e-6  # bfloat16 outputs: a number this close to a tie, relative to its size, may go either way
 EPS = {"mix_eps": 1e-5, "rms_eps": 1e-5, "gate_eps": 1e-6, "magnitude": 2.0}  # Hy4-flash
 CHANNEL_EPS = 1e-6  # Qwen3.8-Flash-Next
@@ -33,7 +36,24 @@ def roundness(op, p, inputs, want):
         flat = REF["rms"](t["streams"].reshape(m, -1), p["mix_eps"])
         return np.sqrt(flat**2 @ (t["W"] ** 2).T) * abs(np.repeat(t["scale"], hc))  # the mixing gates, then `post`
     xn = REF["rms"](want.get("streams", t["streams"]), p["rms_eps"]) * t["norms"]
-    return np.sqrt(xn.reshape(m, -1) ** 2 @ (t["inject"] ** 2).T) / hc
+    inject = REF["q8_0"](inputs["inject_q8"], hc, hc * p["h"]) if op in READS else t["inject"]
+    return np.sqrt(xn.reshape(m, -1) ** 2 @ (inject**2).T) / hc
+
+
+def read_size(p, inputs, want):
+    """What the error of the row `x` of a whole read is measured by, for each token: the size of the terms its numbers are summed from
+    (as in `pre`, the streams may cancel) and that of what an error of 1 in all terms of the sums behind the gates does to it. The errors of
+    `low` go through the second product. All are roots of sums of squares."""
+    m, hc, h, k = p["m"], p["hc"], p["h"], p["hc"] * p["h"]
+    xn = (REF["rms"](want.get("streams", inputs["streams"]).astype(np.float64), p["rms_eps"]) * inputs["norms"]).reshape(m, k)
+    down, up = REF["q8_0"](inputs["down_q8"], p["rank"], k), REF["q8_0"](inputs["up_q8"], k, p["rank"])
+    low = xn @ down.T / hc
+    silu = low * REF["sigmoid"](low)
+    gate = REF["sigmoid"](silu @ up.T)
+    of_low = xn**2 @ (down**2).T / hc**2
+    of_gates = np.sqrt((silu**2 + of_low) @ (up**2).T)
+    by_gates = np.linalg.norm((abs(xn) * gate * (1 - gate) * of_gates).reshape(m, hc, h).sum(axis=1) / hc, axis=1)
+    return np.maximum(np.linalg.norm(want["x"], axis=1), np.linalg.norm(xn * gate, axis=1) / hc) + by_gates
 
 
 def cancelling(p, inputs):
@@ -49,10 +69,10 @@ def cancelling(p, inputs):
 def errors(op, p, inputs, got, want):
     """Relative L2 error of the worst row, a row being one token, or one stream of one token. Of gates: the relative
     error of the worst one, divided by 1 + roundness; gates too small for a normal float32 count as the smallest one.
-    `x` of `pre` is a sum with gates as weights: its error is divided by the 1 + roundness of the worst of them and by how
+    For `x` of a whole read see read_size. `x` of `pre` is a sum with gates as weights: its error is divided by the 1 + roundness of the worst of them and by how
     much the sum cancels."""
     out, hc, least = {}, p["hc"], np.finfo(np.float32).tiny
-    if op == "pre" or "inject" in op:
+    if op == "pre" or "inject" in op or op in READS:
         room = 1 + roundness(op, p, inputs, want)
     for name, w in want.items():
         g = np.asarray(got[name])
@@ -75,6 +95,8 @@ def errors(op, p, inputs, got, want):
         size = np.maximum(np.linalg.norm(w, axis=1), least)
         if op == "pre":
             size *= room[:, :hc].max(axis=1) * cancelling(p, inputs)
+        if op in READS and name == "x":
+            size = read_size(p, inputs, want)
         out[name] = float((np.linalg.norm(g.astype(np.float64) - w, axis=1) / size).max())
     return out
 
@@ -115,15 +137,27 @@ def tensors(op, p, rng):
         if "inject" in op:
             t["norms"] = rng.uniform(0.2, 2.0, (hc, h))
             t["inject"] = rng.normal(0, gain * hc / np.sqrt(k), (hc, k))
+        if op in READS:
+            t["norms"] = rng.uniform(0.2, 2.0, (hc, h))
+            q8 = {"inject_q8": blocks(rng, hc, k, gain * hc), "down_q8": blocks(rng, p["rank"], k, gain * hc), "up_q8": blocks(rng, k, p["rank"], gain)}
+            return {**{n: v.astype(np.float32) for n, v in t.items()}, **q8}
     return {n: v.astype(np.float32) for n, v in t.items()}
 
 
+def blocks(rng, n, k, size):
+    """A random Q8_0 matrix, its rows about `size` long. All codes, -128 as well; scales of either sign, one in 50 of them 0."""
+    b = rng.integers(0, 256, (n * k // 32, 34), np.uint8)
+    d = size / np.sqrt(k) / 74 * np.exp(rng.normal(0, 0.5, len(b))) * rng.choice([1, -1], len(b)) * (rng.random(len(b)) > 0.02)
+    b[:, :2] = d.astype("<f2").view(np.uint8).reshape(-1, 2)
+    return b.reshape(-1)
+
+
 def case(op, **p):
-    eps = EPS if op == "pre" else {"rms_eps": EPS["rms_eps"]} if op == "norm_post" else {"rms_eps": CHANNEL_EPS} if "inject" in op else {}
+    eps = EPS if op == "pre" else {"rms_eps": EPS["rms_eps"]} if op == "norm_post" else {"rms_eps": CHANNEL_EPS} if "inject" in op or op in READS else {}
     return op, {"spread": 1.0, "gain": 1.0, "peak": 1.0, **eps, **p}
 
 
-ALL = tuple(BOUNDS)
+ALL = tuple(op for op in BOUNDS if op not in READS)
 # Every number of streams, with widths that are no multiple of a vector, and token counts around the switches of kernels
 SIZES = ((1, 1), (3, 7), (1, 132), (5, 1024), (19, 100), (9, 257), (70, 36))
 TESTS = (
@@ -140,7 +174,17 @@ TESTS = (
     + [case(op, m=60, hc=5, h=217, gain=40.0, peak=1e5) for op in ALL if op == "pre" or "inject" in op]
     + [case(op, m=2, hc=9, h=48) for op in ALL] + [case("pre", m=2, hc=2, h=8200)]  # more than a kernel may take
 )
+TESTS += (
+    [case(op, m=m, hc=hc, h=h, rank=r) for op in READS for hc in range(1, 9) for m, h, r in ((1, 32, 32), (3, 544, 64), (4, 160, 288), (2, 1024, 256))]
+    + [case(op, m=m, hc=4, h=h, rank=r) for op in READS for h, r in ((2560, 320), (2048, 256)) for m in (1, 2, 3, 4, 5, 6, 7, 8, 9, 17)]
+    # every shape of a row of `up`, chunks of columns that are not full
+    + [case(op, m=m, hc=4, h=h, rank=r) for op in READS for m, h in ((1, 1120), (2, 96), (4, 736)) for r in (32, 224, 256, 480, 512, 544, 768, 992, 1024)]
+    + [case(op, m=m, hc=hc, h=h, rank=128) for op in READS for hc, h in ((2, 4096), (2, 5152), (1, 16384)) for m in (1, 3)]
+    + [case(op, m=m, hc=4, h=2560, rank=320, spread=s, gain=g, peak=k) for op in READS for m in (1, 3) for s, g, k in ((3.0, 1.0, 1000.0), (0.1, 8.0, 30.0), (1.0, 0.0, 1e4))]
+    + [case(op, m=2, hc=9, h=64, rank=32) for op in READS] + [case(op, m=2, hc=4, h=64, rank=1056) for op in READS]
+)
 
 BENCH = [case(op, m=m, hc=4, h=3072) for op in ("pre", "norm_post") for m in (1, 16, 256)] + [
     case(op, m=m, hc=4, h=2560) for op in ("norm_inject", "mix", "post", "post_norm_inject") for m in (1, 16, 256)
 ] + [case(op, m=m, hc=4, h=2560) for op in ("norm_inject_bf16", "post_norm_inject_bf16", "mix_bf16") for m in (64, 256)]
+BENCH += [case(op, m=m, hc=4, h=h, rank=r) for op in READS for h, r in ((2560, 320), (2048, 256)) for m in (1, 2, 3, 4, 8)]

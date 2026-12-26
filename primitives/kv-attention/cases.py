@@ -127,8 +127,9 @@ TESTS = (
 )  # fmt: skip
 
 # Llama 3 8B's heads: a token after a short, a long and a very long text; a few tokens; a batch in a text
-# and at its beginning. The float64 reference takes far longer than the kernels, which limits the sizes.
+# and at its beginning. Then Qwen3.8-Flash-Next's, 12 to a head of the cache. The float64 reference takes far longer
+# than the kernels, which limits the sizes.
 BENCH = [case(m, n, 32, 8, 128, t) for m, n, types in (
     (1, 1024, (F16,)), (1, 16384, (F32, F16, BF16, Q8_0)), (1, 131072, (F16, Q8_0)),
     (16, 4096, (F16,)), (64, 2048, (F32, F16, BF16, Q8_0)), (256, 2048, (F16, Q8_0)), (512, 512, (F16,)),
-) for t in types]  # fmt: skip
+) for t in types] + [case(m, 2048, 24, 2, 256, t) for t in (F16, Q8_0) for m in (1, 8)]  # fmt: skip
