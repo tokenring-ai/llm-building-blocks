@@ -106,6 +106,19 @@ def error(got, want):
     return float((np.linalg.norm(got - want, axis=1) / np.maximum(size, np.finfo(np.float32).tiny)).max())
 
 
+def token_errors(got, want):
+    """The relative L2 error of every token, of all float outputs."""
+    each = [[error(g[None], w[None]) for g, w in zip(got[k], want[k])] for k in want if np.asarray(want[k]).dtype.kind == "f"]
+    return np.array(each).reshape(-1)
+
+
+def judge(cases, op, params, inputs, got, want):
+    """Output -> error. A primitive with more than one right answer (top-k with ties) defines errors() in cases.py."""
+    if hasattr(cases, "errors"):
+        return cases.errors(op, params, inputs, got, want)
+    return {k: error(got[k], want[k]) for k in want}
+
+
 def make(cases, op, params):
     """The inputs of a case: the same on every machine and in every order of cases."""
     seed = zlib.crc32(repr((op, sorted(params.items()))).encode())
@@ -117,9 +130,14 @@ def reference(ref, op, params, inputs):
 
 
 def test(impl, device=0):
-    """Raises Unavailable if this machine cannot run the implementation."""
+    """Raises Unavailable if this machine cannot run the implementation.
+
+    An operation that its manifest calls lossy is not held to the primitive's bound and never passes: its errors are
+    measured, and it fails only beyond the manifest's own limits for the worst and the median token of a case. Those are
+    there to catch faults, and catch only gross ones."""
     cases, ref, ops = impl.module("cases"), impl.module("reference"), impl.manifest["ops"]
-    r = {"ran": 0, "refused": 0, "failures": [], "lines": [], "worst": {}}
+    lossy = impl.manifest.get("lossy", {})
+    r = {"ran": 0, "refused": 0, "failures": [], "lines": [], "worst": {}, "lossy": {}}
 
     def note(line, failed=False):
         r["lines"].append(line)
@@ -151,14 +169,28 @@ def test(impl, device=0):
             note(f"{label}: {e}", failed=True)
             continue
         r["ran"] += 1
-        # A primitive with more than one right answer (top-k with ties) defines errors() in cases.py.
-        measure = getattr(cases, "errors", lambda op, params, inputs, got, want: {k: error(got[k], want[k]) for k in want})
-        errors = measure(op, params, inputs, got, want)
-        over = [f"{k} {e:.1e} > {cases.BOUNDS[op][k]:.0e}" for k, e in errors.items() if not e <= cases.BOUNDS[op][k]]
-        note(f"{label}: " + (", ".join(over) or "ok"), failed=bool(over))
+        errors = judge(cases, op, params, inputs, got, want)
+        bounds = cases.BOUNDS[op]
+        limits = lossy[op]["limit"] if op in lossy else bounds
+        over = [f"{k} {e:.1e} > {limits[k]:.0e}" for k, e in errors.items() if not e <= limits[k]]
+        fine = "ok"
+        if op in lossy:
+            median = float(np.median(token_errors(got, want)))
+            if not median <= lossy[op]["median_limit"]:
+                over.append(f"median token {median:.1e} > {lossy[op]['median_limit']:.0e}")
+            fine = "lossy, " + ", ".join(f"{k} {e:.1e}" for k, e in errors.items()) + f", median token {median:.1e}"
+        note(f"{label}: " + (", ".join(over) or fine), failed=bool(over))
+        if op in lossy:
+            m = r["lossy"].setdefault(op, {"bound": bounds, "cases": 0, "cases_over_bound": 0, "largest_median": 0.0})
+            m["cases"] += 1
+            m["largest_median"] = max(m["largest_median"], median)
+            m["cases_over_bound"] += any(not e <= bounds[k] for k, e in errors.items())
         worst = r["worst"].setdefault(op, {})
         for k, e in errors.items():
             worst[k] = max(worst.get(k, 0.0), e)
+    for op, m in r["lossy"].items():
+        if not m["cases_over_bound"]:
+            note(f"{op}: called lossy, but every case is within the bound", failed=True)
     if not r["ran"]:
         note("no case was run", failed=True)
     return r
@@ -189,6 +221,10 @@ def bench(impl, device=0, batches=21, batch_seconds=0.02):
             while timed(reps) < batch_seconds:
                 reps *= 2
             us = sorted(timed(reps) / reps * 1e6 for _ in range(batches))
+            lost = {}
+            if op in impl.manifest.get("lossy", {}):  # a time without its error would mislead
+                got = s.read()
+                lost = {"error": judge(cases, op, params, inputs, got, want), "median_token_error": float(np.median(token_errors(got, want)))}
         rows.append(
             {
                 "op": op,
@@ -197,6 +233,7 @@ def bench(impl, device=0, batches=21, batch_seconds=0.02):
                 "median_us": round(us[len(us) // 2], 3),
                 "min_us": round(us[0], 3),
                 "max_us": round(us[-1], 3),
+                **lost,
             }
         )
     return rows

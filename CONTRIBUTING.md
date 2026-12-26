@@ -46,7 +46,8 @@ It is written so that an agent can follow it for its user; people follow the sam
    `harness/vulkan.h` and `harness/metal.h` do the device work of a binding. The Sinkhorn
    implementations show each of them.
 4. Refuse what you do not support: throw `lbb::Unsupported` from `lbb_open`, or
-   `lbb::Unavailable` when the machine lacks the hardware. Never run an approximation instead.
+   `lbb::Unavailable` when the machine lacks the hardware. Never run an approximation instead,
+   unless the operation is marked as lossy (below).
 5. Fill in `impl.json` and add the licence text.
 6. Run `./lbb check`, `./lbb test <primitive>/<name>` and `python3 -m unittest discover tests`.
 7. Record a benchmark of the final code: `./lbb bench <primitive>/<name> --save <hardware>`. Name the
@@ -69,6 +70,24 @@ It is written so that an agent can follow it for its user; people follow the sam
 
 The harness holds you to the limits both ways: a case inside them must run and be right, and a
 case outside them must be refused.
+
+### Lossy implementations
+
+An implementation that is faster because it rounds more than the primitive allows can be included, if it says so. It never
+counts as passing. Prefer an operation of its own if the rounding can be specified exactly, as `experts_quant` of
+`moe-experts` is: then it can be tested properly. Otherwise add to `impl.json`
+
+```json
+"lossy": {"<operation>": {"why": "what is rounded", "limit": {"<output>": 0.1}, "median_limit": 0.035}}
+```
+
+- `limit` is the largest error of any token and `median_limit` that of a case's median token. Take both from measurement on all
+  test cases, with a small margin. Beyond them, or with a NaN, the test fails.
+- These limits are wide, and catch only gross faults. Prove the kernel another way as well, such as bit for bit against the
+  program it comes from, and say in the pull request how.
+- `./lbb check` rejects the mark if a limit is within the primitive's bound, and `./lbb test` if every case is.
+- `summary` begins with "LOSSY", and so does the header, which says what is rounded. Add it to the table of lossy
+  implementations in the README.
 
 ### Code from elsewhere
 
@@ -95,7 +114,7 @@ Copy the layout of [`primitives/sinkhorn`](primitives/sinkhorn).
   operation has more than one right answer, define `errors(op, params, inputs, got, want)` in
   `cases.py`. `BENCH_PARAMS` there names the parameters that tell benchmark cases apart.
 - **Bounds** come from measurement, with a small margin. They belong to the primitive: an
-  implementation cannot loosen them.
+  implementation cannot loosen them. One that misses them on purpose is marked as [lossy](#lossy-implementations).
 - Bring at least one implementation. Two are better: they show whether the interface is general.
 
 Keep to a single operation, or a few that are only fast when fused.
@@ -110,7 +129,7 @@ cmake -B build -G Ninja && cmake --build build
 ```
 
 - **Your implementation must have run and passed.** Exit status 2, "SKIPPED" and "not built" mean it
-  was not tested. If you do not have the hardware, say so in the pull request; do not open it as
+  was not tested. A lossy one ends with status 3 instead. If you do not have the hardware, say so in the pull request; do not open it as
   ready.
 - **Show that the test can fail.** Break your kernel (drop an iteration, skip the last token), see
   `./lbb test` report it, and put it back.

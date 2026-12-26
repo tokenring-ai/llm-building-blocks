@@ -176,6 +176,9 @@ TESTS = (
     + [case("score", m=m, n=n, heads=h, dim=d) for h, d in ((2, 48), (3, 128), (7, 100), (8, 128), (9, 16)) for m, n in ((1, 5), (8, 481), (17, 1450))]
     + [case("index", m=m, n=n, k=2048, heads=h) for h in (4, 8) for m, n in ((1, 2049), (1, 32768), (19, 5003))]
     + [case("index", m=9, n=3000, k=700, heads=h, mixed=mix, data=d) for h in (4, 8) for mix in (0, 1) for d in (FEW_VALUES, NEAR_TIES)]
+    # a long history of which some tokens see no more than k positions
+    + [case("index", m=40, n=n, k=6000, heads=4, mixed=1) for n in (13000, 40000)]
+    + [case("select", m=40, n=40000, k=6000, mixed=1)]
 )
 
 BENCH = (

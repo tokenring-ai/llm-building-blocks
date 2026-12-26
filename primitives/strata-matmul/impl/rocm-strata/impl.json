@@ -1,0 +1,55 @@
+{
+  "name": "rocm-strata",
+  "summary": "All nine formats straight from the file's bytes: up to four tokens at a time for a few, WMMA tiles of 32 or 64 for more, with float32 activations as pairs of float16; experts are grouped on the GPU",
+  "backend": "rocm",
+  "requires": "AMD GPU of the gfx11 generation (RDNA 3 and 3.5): WMMA with float16 and 8-bit integers in waves of 32",
+  "authors": [
+    "Niko1221 and the Strata contributors",
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata (https://github.com/Niko1221/Strata, MIT, copyright 2026 Niko1221 and the Strata contributors), engine/src/kernels/cuda/q4s_expert_hip_wmma.inc at commit 464a7bde8c67caf98a65a971fa8bc9856720941c: the kernels with WMMA instructions, float16 pairs and 8-bit, in the form for gfx11; and q4s_expert.cu there: the readers of the formats, the float32 kernel for a few tokens, the Hadamard rotation and the step between an expert's two products. Gone: the header in front of an expert's data, the host's lists of tokens by expert and all environment switches. Changed: the formats' weights are doubled where they are halves, so that they are signed bytes; a row may begin in the middle of a block; experts of different formats are computed in one launch; rows of more than 4096 columns are summed in parts. The upper and the lower parts of activations have sums of their own, which makes the error smaller; 8-bit activations use tiles of 32 tokens from the first token on, not 64, and need no other kernel. New here: S1.25, the matrix product without experts, the grouping of tokens by expert on the GPU, the experts' weighted sum, the kernels that rotate and round activations in one pass, and the binding.",
+  "ops": {
+    "mul": {
+      "code": {
+        "min": 0,
+        "max": 8
+      },
+      "k": {
+        "multiple_of": 128
+      }
+    },
+    "mul_a8": {
+      "code": {
+        "min": 0,
+        "max": 8
+      },
+      "k": {
+        "multiple_of": 128
+      }
+    },
+    "experts": {
+      "n": {
+        "max": 4096
+      },
+      "h": {
+        "multiple_of": 128
+      },
+      "ffn": {
+        "multiple_of": 128
+      }
+    },
+    "experts_a8": {
+      "n": {
+        "max": 4096
+      },
+      "h": {
+        "multiple_of": 128
+      },
+      "ffn": {
+        "multiple_of": 128
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "cpu-strata",
+  "summary": "One thread, straight from the GGUF bytes: a table with the weights of all 32,768 states, one lookup for each 4 or 2 weights; a block is decoded once for up to 8 tokens (mul_q8) or all of them (mul)",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX2, FMA and F16C; uses AVX-512F, BW, DQ, VL and VNNI where there is all of it",
+  "authors": ["Laurent Zuijdwijk", "Kevin Read", "Niko1221 and the Strata contributors"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata, https://github.com/Niko1221/Strata at 464a7bde8c67caf98a65a971fa8bc9856720941c, engine/src/kernels/cpu/tq_states.hpp, tq_cpu.cpp, tq_avx2.cpp and tq_avx512.cpp (MIT, copyright Niko1221 and the Strata contributors); the kernels for four weights a state are by Laurent Zuijdwijk, those for two by Kevin Read. Same integer sums and the same bits in mul_q8. Changed: no experimental types and no environment switches, the caller brings the memory, any width and number of tokens, the activations are rounded here and interleaved by blocks, and the formats with two weights a state read them from the same table with one load. New here: mul and decode, with the codebook's own float16 values. The codebook is that of https://github.com/agentionai/llama.cpp at 073bc9e68846cbc53376dca09a52b9281a9fe793, ggml/src/ggml-common.h (MIT, copyright the ggml authors), the same as in https://gitlab.com/agentionai-group/agention-gyro at 89f569c6deb530b3cc9ab9376313bfa52990ae89 (MIT, copyright AgentionAI (Laurent Zuijdwijk)); notices in LICENSE and gyro_codebook.h.",
+  "ops": {
+    "decode": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128}},
+    "mul": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128}},
+    "mul_q8": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128}}
+  }
+}

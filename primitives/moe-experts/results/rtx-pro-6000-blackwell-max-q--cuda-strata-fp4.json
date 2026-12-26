@@ -1,0 +1,83 @@
+{
+ "implementation": "cuda-strata-fp4",
+ "source_sha256": "d32562092e96cefaa5d3e038fd86d7fdaa91ee1914bbc946bb48e361175695ed",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "driver": "620.70.06"
+ },
+ "largest_error": {
+  "experts": {
+   "y": 1.151763795632552
+  }
+ },
+ "lossy": {
+  "experts": {
+   "bound": {
+    "y": 3e-06
+   },
+   "cases": 28,
+   "cases_over_bound": 28,
+   "largest_median": 0.21320975264417233
+  }
+ },
+ "timings": [
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 512,
+   "median_us": 45.515,
+   "min_us": 45.502,
+   "max_us": 45.54,
+   "error": {
+    "y": 0.12400597402924447
+   },
+   "median_token_error": 0.12400597402924447
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 128,
+   "median_us": 204.516,
+   "min_us": 204.04,
+   "max_us": 205.026,
+   "error": {
+    "y": 0.1748799361964651
+   },
+   "median_token_error": 0.13532092240233493
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 100
+   },
+   "calls_per_batch": 64,
+   "median_us": 391.498,
+   "min_us": 391.165,
+   "max_us": 391.998,
+   "error": {
+    "y": 0.3155556672376523
+   },
+   "median_token_error": 0.13922115727911
+  }
+ ]
+}

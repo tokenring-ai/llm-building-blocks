@@ -17,5 +17,6 @@ jobs:
       - run: /usr/bin/python3 lbb check
       - run: /usr/bin/python3 -m unittest discover tests
       - run: cmake -B build -G Ninja && cmake --build build
-      # Status 2: this runner's CPU can run none of the implementations. That is not a failure here.
-      - run: /usr/bin/python3 lbb test || { s=$?; test $s = 2 && echo "::warning::no implementation was tested on this runner"; }
+      # Status 2: this runner's CPU can run none of the implementations. That is not a failure here, and neither is 3:
+      # an implementation marked lossy ran, and stayed within its own limits.
+      - run: /usr/bin/python3 lbb test || { s=$?; test $s = 2 && echo "::warning::no implementation was tested on this runner" || test $s = 3; }

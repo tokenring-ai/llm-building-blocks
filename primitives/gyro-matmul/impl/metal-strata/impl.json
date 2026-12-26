@@ -1,0 +1,15 @@
+{
+  "name": "metal-strata",
+  "summary": "Straight from the GGUF bytes, the codebook in threadgroup memory: float32 multiply-adds for a few tokens; for more the M5's tensor operations on the codebook's own float16 numbers, with the weights decoded straight into an operand's registers for up to 64 tokens and shared through threadgroup memory for more",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Niko1221 and the Strata contributors", "Matthias Nott", "Laurent Zuijdwijk", "Kevin Read", "Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata, https://github.com/Niko1221/Strata at 464a7bde8c67caf98a65a971fa8bc9856720941c, engine/metal/kernels/quant.metal (deq_tq, deq_tqp), moe.metal (moe_down) and moe_mm.metal (stage_w, mm_down2, mm_down3, mm_gu4; MIT, copyright Niko1221 and the Strata contributors): reading the states with windows of 16-bit words around the ring, the codebook in threadgroup memory, float32 products with each decoded weight shared by several tokens, and for more tokens the tensor operations on rows unpacked to float16 in threadgroup memory or on runs of 4 columns decoded into the right operand's registers. Changed: any width, all six types in every kernel, a matrix instead of a layer's experts, a lane decodes 32 columns at once; the tiles multiply the codebook's own numbers and apply a block's scale to the sums, where Strata rounds each weight to float16; mul takes float32 activations as the sum of two float16 numbers, where Strata's tiles round them; and the columns are split for more parallel work. The staging loop, the split and the launch code are those of quantized-matmul/metal-tables (this repository, MIT). New here: decode. The formats and their first kernels are by Laurent Zuijdwijk, for two weights a state by Kevin Read. The codebook is that of https://github.com/agentionai/llama.cpp at 073bc9e68846cbc53376dca09a52b9281a9fe793, ggml/src/ggml-common.h (MIT, copyright the ggml authors), the same as in https://gitlab.com/agentionai-group/agention-gyro at 89f569c6deb530b3cc9ab9376313bfa52990ae89 (MIT, copyright AgentionAI (Laurent Zuijdwijk)); notices in LICENSE and gyro_codebook.h.",
+  "ops": {
+    "decode": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128, "max": 1048576}},
+    "mul": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128, "max": 1048576}},
+    "mul_f16": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128, "max": 1048576}}
+  }
+}

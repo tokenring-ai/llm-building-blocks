@@ -1,0 +1,13 @@
+{
+  "name": "rocm-strata",
+  "summary": "A bound on every logit from a 4-bit copy of the head on the matrix instructions, then the exact product of the rows that can still win",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves: RDNA3 (tested on gfx1151 only) or RDNA4 (gfx1200 and gfx1201; compiles, never run here), and memory for the 4-bit copy: 4.5 bits a weight, 5 for Q4_K and Q5_K, and 272 bytes a row",
+  "authors": ["Niko1221 and the Strata contributors"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata (https://github.com/Niko1221/Strata, MIT, copyright 2026 Niko1221 and the Strata contributors) at commit 464a7bde8c67caf98a65a971fa8bc9856720941c: engine/src/kernels/cuda/vhead_bitplane_r9700.cuh (the 4-bit copy and stage 1) and the HIP branches of engine/src/kernels/cuda/vhead_bitplane.cu and engine/include/strata/kernels/vhead_bitplane.hpp (the rest). Changed: the environment switches, the card profiles, the CUDA names, the report of non-finite logits and the headers it needed are gone; stage 1 on RDNA3 issues all loads of 256 columns before it waits for them and reads the tokens from 16-byte addresses, where Strata's have only 8; shuffles between lanes use DPP. Fixed: residual norms and scales beyond float16's range could end in NaN and drop a tile. Written for this repository: the binding; the exact product of a row for all four formats, because Strata's for Q6_K follows ggml's vec_dot_q6_K_q8_1 line by line; and stage 2, which has a bound for each row and one wave for each tile with up to 16 tokens, where Strata's has 128 waves for each token. The unpacking of the scales of Q4_K and Q5_K follows ggml (MIT, copyright 2023-2026 the ggml authors, notice in LICENSE).",
+  "ops": {
+    "argmax": {"type": {"values": [8, 12, 13, 14]}, "k": {"multiple_of": 256}}
+  }
+}

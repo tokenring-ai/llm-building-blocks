@@ -1,0 +1,197 @@
+{
+ "implementation": "cuda-strata-kq",
+ "source_sha256": "1b30560b9c0421d0ac256662e25365ac62c1f38e556c596f11e47c83a61224b4",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "NVIDIA GeForce RTX 4070",
+  "driver": "615.71.10"
+ },
+ "largest_error": {
+  "experts": {
+   "y": 0.07348196334987571
+  }
+ },
+ "lossy": {
+  "experts": {
+   "bound": {
+    "y": 3e-06
+   },
+   "cases": 151,
+   "cases_over_bound": 150,
+   "largest_median": 0.025849482509539404
+  }
+ },
+ "timings": [
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 12
+   },
+   "calls_per_batch": 512,
+   "median_us": 46.401,
+   "min_us": 46.364,
+   "max_us": 46.562,
+   "error": {
+    "y": 0.017494541771703054
+   },
+   "median_token_error": 0.017494541771703054
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 12
+   },
+   "calls_per_batch": 64,
+   "median_us": 382.191,
+   "min_us": 381.981,
+   "max_us": 382.567,
+   "error": {
+    "y": 0.02089640294686342
+   },
+   "median_token_error": 0.011528402305993453
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 12
+   },
+   "calls_per_batch": 32,
+   "median_us": 914.644,
+   "min_us": 912.434,
+   "max_us": 921.857,
+   "error": {
+    "y": 0.03048855672009724
+   },
+   "median_token_error": 0.012612490564686309
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 12
+   },
+   "calls_per_batch": 64,
+   "median_us": 476.818,
+   "min_us": 474.503,
+   "max_us": 477.637,
+   "error": {
+    "y": 0.012747843065204406
+   },
+   "median_token_error": 0.012747843065204406
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 2,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 12
+   },
+   "calls_per_batch": 32,
+   "median_us": 711.145,
+   "min_us": 709.481,
+   "max_us": 712.809,
+   "error": {
+    "y": 0.01527327696243236
+   },
+   "median_token_error": 0.012878792942376718
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 32,
+    "n": 32,
+    "k": 8,
+    "h": 7168,
+    "ffn": 2048,
+    "type": 12
+   },
+   "calls_per_batch": 16,
+   "median_us": 1492.151,
+   "min_us": 1487.259,
+   "max_us": 1498.35,
+   "error": {
+    "y": 0.02381820676400938
+   },
+   "median_token_error": 0.011233580292786101
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 14
+   },
+   "calls_per_batch": 512,
+   "median_us": 53.337,
+   "min_us": 53.218,
+   "max_us": 53.473,
+   "error": {
+    "y": 0.01887510893762229
+   },
+   "median_token_error": 0.01887510893762229
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 14
+   },
+   "calls_per_batch": 64,
+   "median_us": 551.701,
+   "min_us": 551.029,
+   "max_us": 551.975,
+   "error": {
+    "y": 0.020855396029658375
+   },
+   "median_token_error": 0.01276505643181625
+  },
+  {
+   "op": "experts",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 14
+   },
+   "calls_per_batch": 16,
+   "median_us": 1266.494,
+   "min_us": 1265.792,
+   "max_us": 1284.27,
+   "error": {
+    "y": 0.02783402265545717
+   },
+   "median_token_error": 0.013316866746622486
+  }
+ ]
+}

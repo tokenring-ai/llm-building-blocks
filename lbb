@@ -8,7 +8,8 @@
   ./lbb bench [PRIMITIVE[/IMPL]]     test, then time; --save NAME records the result
   ./lbb results [PRIMITIVE[/IMPL]]   recorded times side by side (no build needed)
 
-Exit status of test and bench: 0 all passed, 1 a failure, 2 nothing could be run here.
+Exit status of test and bench: 0 all passed, 1 a failure, 2 nothing could be run here, 3 no failure, but an
+implementation that is marked lossy ran: it does NOT meet the accuracy bound, and its errors are printed.
 
 Build first: cmake -B build -G Ninja && cmake --build build
 """
@@ -47,6 +48,8 @@ def cmd_list(args):
         print(f"{i.primitive}/{i.name}  [{m['backend']}, {m['license']}]  {m['summary']}")
         for op, limits in m["ops"].items():
             print(f"    {op}: {manifest.describe(limits)}")
+            if op in m.get("lossy", {}):
+                print(f"        LOSSY, misses the accuracy bound: {m['lossy'][op]['why']}")
 
 
 def cmd_check(_):
@@ -67,16 +70,31 @@ def test(impl, device, verbose):
         return None
     for line in r["failures"] if not verbose else r["lines"]:
         print("   ", line)
-    verdict = "FAILED" if r["failures"] else "passed"
+    verdict = "FAILED" if r["failures"] else "LOSSY, does not pass" if r["lossy"] else "passed"
     print(f"{impl.primitive}/{impl.name}: {verdict}, {r['ran']} cases run, {r['refused']} outside its limits refused")
     for op, outs in r["worst"].items():
         print(f"    {op}: largest error " + ", ".join(f"{k} {v:.1e}" for k, v in outs.items()))
+        if op in r["lossy"]:
+            m = r["lossy"][op]
+            print(f"        the bound is " + ", ".join(f"{k} {v:.0e}" for k, v in m["bound"].items())
+                  + f"; {m['cases_over_bound']} of {m['cases']} cases miss it; "
+                  f"the median token of a case is off by up to {m['largest_median']:.1e}")
     return r
 
 
 def status(results):
     ran = [r for r in results if r]
-    return 2 if not ran else int(any(r["failures"] for r in ran))
+    if any(r["failures"] for r in ran):
+        return 1
+    return 2 if not ran else 3 if any(r["lossy"] for r in ran) else 0
+
+
+def loss(row):
+    """What a benchmark row of a lossy operation has to say beside its time."""
+    if "error" not in row:
+        return ""
+    worst = ", ".join(f"{k} {v:.1e}" for k, v in row["error"].items())
+    return f"  LOSSY: error {worst} (worst token), {row['median_token_error']:.1e} (median)"
 
 
 def cmd_test(args):
@@ -97,7 +115,7 @@ def cmd_bench(args):
         rows = runner.bench(i, args.device)
         for b in rows:
             case = " ".join(f"{k}={v}" for k, v in b["params"].items())
-            print(f"    {b['op']:6} {case:24} {b['median_us']:10.2f} us/call  (fastest {b['min_us']:.2f}, slowest {b['max_us']:.2f})")
+            print(f"    {b['op']:6} {case:24} {b['median_us']:10.2f} us/call  (fastest {b['min_us']:.2f}, slowest {b['max_us']:.2f}){loss(b)}")
         if args.save:
             out = i.dir.parents[1] / "results" / f"{args.save}--{i.name}.json"
             out.parent.mkdir(exist_ok=True)
@@ -107,6 +125,7 @@ def cmd_bench(args):
                 "date": datetime.date.today().isoformat(),
                 "hardware": runner.hardware(i.library, i.manifest["backend"], args.device),
                 "largest_error": r["worst"],
+                **({"lossy": r["lossy"]} if r["lossy"] else {}),
                 "timings": rows,
             }
             out.write_text(json.dumps(record, indent=1) + "\n")
@@ -122,7 +141,7 @@ def cmd_results(args):
             old = "" if r["source_sha256"] == i.digest() else "  (code changed since)"
             for b in r["timings"]:
                 case = " ".join(f"{k}={v}" for k, v in b["params"].items())
-                rows.append((i.primitive, b["op"], b["params"].get("m", 0), case, b["median_us"], i.name, f.name.split("--")[0] + old))
+                rows.append((i.primitive, b["op"], b["params"].get("m", 0), case, b["median_us"], i.name, f.name.split("--")[0] + old + loss(b)))
     group = None
     for primitive, op, _, case, us, name, where in sorted(rows):
         if group != (primitive, op, case):

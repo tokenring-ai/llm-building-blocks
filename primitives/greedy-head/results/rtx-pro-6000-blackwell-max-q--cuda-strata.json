@@ -1,0 +1,240 @@
+{
+ "implementation": "cuda-strata",
+ "source_sha256": "0e0aa0737e9d40e487946153297ea3b8c9b214459435b2b99e6b6bb0cd3cf5de",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "driver": "620.70.06"
+ },
+ "largest_error": {
+  "argmax": {
+   "row": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 8,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 128,
+   "median_us": 224.562,
+   "min_us": 224.098,
+   "max_us": 224.95
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 8,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 64,
+   "median_us": 403.839,
+   "min_us": 403.015,
+   "max_us": 404.815
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 8,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 128,
+   "median_us": 286.404,
+   "min_us": 284.958,
+   "max_us": 286.822
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 8,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 32,
+   "median_us": 754.488,
+   "min_us": 751.781,
+   "max_us": 755.609
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 12,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 128,
+   "median_us": 259.884,
+   "min_us": 259.413,
+   "max_us": 260.554
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 12,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 128,
+   "median_us": 260.29,
+   "min_us": 259.796,
+   "max_us": 260.88
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 12,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 64,
+   "median_us": 314.829,
+   "min_us": 314.574,
+   "max_us": 315.243
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 12,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 64,
+   "median_us": 315.068,
+   "min_us": 314.662,
+   "max_us": 315.813
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 13,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 128,
+   "median_us": 261.346,
+   "min_us": 260.476,
+   "max_us": 261.993
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 13,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 64,
+   "median_us": 374.739,
+   "min_us": 374.191,
+   "max_us": 375.625
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 13,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 64,
+   "median_us": 315.353,
+   "min_us": 315.097,
+   "max_us": 315.688
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 13,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 32,
+   "median_us": 726.776,
+   "min_us": 725.589,
+   "max_us": 727.293
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 14,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 128,
+   "median_us": 227.424,
+   "min_us": 227.038,
+   "max_us": 227.808
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 14,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 64,
+   "median_us": 373.264,
+   "min_us": 372.894,
+   "max_us": 373.869
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 14,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 128,
+   "median_us": 280.174,
+   "min_us": 279.71,
+   "max_us": 280.555
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 14,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 32,
+   "median_us": 754.246,
+   "min_us": 753.48,
+   "max_us": 756.007
+  }
+ ]
+}

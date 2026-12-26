@@ -1,0 +1,46 @@
+{
+  "name": "cuda-strata",
+  "summary": "Scores on the tensor cores with float16 pairs, 64 tokens by 64 keys a block; then an exact choice by radix histograms, in many blocks a token for long histories",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later",
+  "authors": [
+    "Niko1221",
+    "the Strata contributors"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata (https://github.com/Niko1221/Strata, MIT, copyright 2026 Niko1221 and the Strata contributors) at commit 464a7bde8c67caf98a65a971fa8bc9856720941c, engine/src/nemochonk/ncx/: k_dsa_indexer_scores_fast and k_topk_det_fast of ncx_dsa_prefill.cuh, and ncx_topk_par.cuh. Changed: q, keys and w are float32 instead of bfloat16, so the products are of pairs of float16, with a power of two taken out of every row, and a kernel before the scores converts the queries, which are then read ahead of their use; up to 64 heads instead of 8, any dim that is a multiple of 4 from 16 to 256 instead of 128, and any number of tokens instead of 32 or more, with other shapes of a block for up to 16 tokens and for more than 16 heads; every token has its own limit; the many-block choice takes any number of tokens instead of 8 and 4,194,304 positions instead of 1,048,576, and its scores are asked for before the token's limit is known; dependent launch, which was slower here, is gone; shared memory is read with ldmatrix; the environment switch and the HIP branches are gone. Fixed for this repository's definition: NaN and -infinity are never chosen, 0 and -0 are equal, and a token with fewer than k available positions gets -1 in the rest, where the original chose NaN or wrote less than k. The binding is derived from cuda-tiled in this repository.",
+  "ops": {
+    "score": {
+      "heads": {
+        "max": 64
+      },
+      "dim": {
+        "min": 16,
+        "multiple_of": 4,
+        "max": 256
+      },
+      "m": {
+        "max": 65535
+      }
+    },
+    "select": {
+      "m": {
+        "max": 65535
+      }
+    },
+    "index": {
+      "heads": {
+        "max": 64
+      },
+      "dim": {
+        "min": 16,
+        "multiple_of": 4,
+        "max": 256
+      },
+      "m": {
+        "max": 65535
+      }
+    }
+  }
+}

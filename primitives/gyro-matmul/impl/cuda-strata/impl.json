@@ -1,0 +1,16 @@
+{
+  "name": "cuda-strata",
+  "summary": "Straight from the GGUF bytes, the codebook in shared memory: a block is decoded once for up to 4 tokens (mul_q8x1) and its products formed with byte dot products or float32 multiply-adds; tensor cores for more tokens, with the codebook's own float16 numbers in mul and mul_f16",
+  "backend": "cuda",
+  "requires": "compute capability 8.0 or later (tested on 12.0 only)",
+  "authors": ["Laurent Zuijdwijk", "Kevin Read", "Niko1221 and the Strata contributors", "Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata, https://github.com/Niko1221/Strata at 464a7bde8c67caf98a65a971fa8bc9856720941c, engine/src/kernels/cuda/iq_kernels.cu (row_dot_160_sub8, native_gu_multi_kernel, tq_states4, tq_load, tq_apply, tqp_states8) for few tokens, and engine/src/prefill/moe_fused_iq.cu (convert) for what the tile decodes (MIT, copyright Niko1221 and the Strata contributors). Strata's reading of the states follows https://github.com/agentionai/llama.cpp, ggml/src/ggml-cuda/tq.cuh, by Laurent Zuijdwijk (MIT, copyright the ggml authors); that of two weights a state is by Kevin Read. Nothing here is from the matrix product that Strata takes from llama.cpp. Changed: any width, all six types in both kernels, a matrix instead of a layer's experts, the columns shared out among warps or blocks where there are few rows. The tile around the decoding, the split of the columns and the launch code are from quantized-matmul/cuda-tables (this repository, MIT). New here: mul and mul_f16 with the codebook's own float16 values, and decode. The codebook is that of https://github.com/agentionai/llama.cpp at 073bc9e68846cbc53376dca09a52b9281a9fe793, ggml/src/ggml-common.h (MIT, copyright the ggml authors), the same as in https://gitlab.com/agentionai-group/agention-gyro at 89f569c6deb530b3cc9ab9376313bfa52990ae89 (MIT, copyright AgentionAI (Laurent Zuijdwijk)); notices in LICENSE and gyro_codebook.h.",
+  "ops": {
+    "decode": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128, "max": 1048576}},
+    "mul": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128, "max": 1048576}, "m": {"max": 65528}},
+    "mul_f16": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128, "max": 1048576}, "m": {"max": 65528}},
+    "mul_q8x1": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128, "max": 1048576}, "m": {"max": 65528}}
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "name": "cuda-strata-kq",
+  "summary": "LOSSY, for speed: activations rounded to 8 bits; picks grouped by expert, tiles of 16 on the integer tensor cores, straight from the GGUF bytes. For batches of 16 tokens and more",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later",
+  "authors": [
+    "Niko1221",
+    "Zachary Blasczyk",
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata, https://github.com/Niko1221/Strata at 464a7bde8c67caf98a65a971fa8bc9856720941c, engine/src/kernels/cuda/moe_tc_kq_w64.cuh, the kernels of its fast mode (MIT, copyright Niko1221 and the Strata contributors); by Niko1221 with changes by Zachary Blasczyk. The grouping of the picks by expert, the sum over a token's picks and the launches are from this repository's moe-experts/cuda-tr-infer (MIT, copyright Mark Dierolf), in place of Strata's tile builder. Changed: gate, up and down as three tensors, any multiple of 256 for h and ffn, more than 4,095 picks, picks of no expert, only Q2_K to Q6_K, no environment switches; the scale of 32 activations is a float32 where Strata has a float16, which overflows and loses digits (with a float16 the results were bit-equal to Strata's); the rounding of activations is written anew, and a value that is not finite stays one. The block layouts and the unpacking of the scales of Q4_K and Q5_K follow ggml (MIT, notice in LICENSE).",
+  "ops": {
+    "experts": {
+      "type": {
+        "values": [
+          10,
+          11,
+          12,
+          13,
+          14
+        ]
+      },
+      "h": {
+        "multiple_of": 256
+      },
+      "ffn": {
+        "multiple_of": 256
+      },
+      "n": {
+        "max": 512
+      },
+      "act": {
+        "values": [
+          0
+        ]
+      }
+    }
+  },
+  "lossy": {
+    "experts": {
+      "why": "x and the gated activations are rounded to 8 bits, each 32 columns by their largest magnitude",
+      "limit": {
+        "y": 0.1
+      },
+      "median_limit": 0.035
+    }
+  }
+}

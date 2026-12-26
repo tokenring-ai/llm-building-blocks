@@ -24,6 +24,8 @@ here for one of two reasons:
 4. **Compare speed at your sizes.** `./lbb results <primitive>` lists the recorded times. The best
    one for 1 token is often not the best for 256. Times from different hardware say little about
    each other, and "code changed since" means the time is of an older version.
+   **"LOSSY" beside a time or in `./lbb list` means that the implementation misses the accuracy bound on purpose.** Its
+   time is not comparable with the others'. Do not choose it unless your user accepts the error, which stands beside each time.
 5. **Check the licence** (next section) before you copy anything.
 6. **Test it on the target hardware** (below). Recorded results are claims by whoever recorded them.
 
@@ -75,8 +77,8 @@ cmake -B build -G Ninja && cmake --build build
 ./lbb bench <primitive>/<implementation>
 ```
 
-`test` and `bench` exit with 0 if everything passed, 1 on a failure, and 2 if nothing could be run
-on this machine. **"SKIPPED" and "not built" are not passes.** Use a GPU nobody else is using, or
+`test` and `bench` exit with 0 if everything passed, 1 on a failure, 2 if nothing could be run
+on this machine, and 3 if nothing failed but a lossy implementation ran. **"SKIPPED", "not built" and "LOSSY" are not passes.** Use a GPU nobody else is using, or
 the times mean nothing.
 
 Then copy only the kernel files and the licence: not the binding, not `harness/`. Test again in
@@ -87,5 +89,6 @@ the target project, with its real shapes, against its own reference.
 - the implementation, and this repository's commit;
 - its licence, copyright holder and origin, what you verified, and what you could not;
 - how its spec compares with their model;
+- if it is lossy: that it does not meet the accuracy bound, what it rounds, and its error;
 - what you ran yourself, on which hardware, with the error and time; and separately, what is only
   recorded in the repository.

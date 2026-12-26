@@ -1,0 +1,29 @@
+{
+  "name": "cuda-strata",
+  "summary": "Q8_0 times activations rounded to 8 bits, for a few tokens: integer tensor cores in blocks of 16 rows by 8 tokens, read a step ahead",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later",
+  "authors": [
+    "Niko1221",
+    "Zachary Blasczyk",
+    "the Strata contributors"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata (https://github.com/Niko1221/Strata, MIT, copyright 2026 Niko1221 and the Strata contributors) at commit 464a7bde8c67caf98a65a971fa8bc9856720941c, engine/src/kernels/cuda/dense_i8_tc.cu: dense_i8_tc_q8_cpasync_kernel (for up to 8 tokens) and dense_i8_tc_q8_k512_body; authors from its git history. Changed: one kernel for steps of 256 and of 512 columns; any number of tokens, 8 to a block; no dependent launch, environment switches or card profiles. The activations are rounded by a kernel written here to this repository's definition of mul_q8, from float32 and with the reciprocal of the scale before it is rounded; the original starts from float16 and divides, which gives other codes now and then. The binding is derived from cuda-tensor-core in this repository.",
+  "ops": {
+    "mul_q8": {
+      "type": {
+        "values": [
+          8
+        ]
+      },
+      "k": {
+        "multiple_of": 256
+      },
+      "m": {
+        "max": 65535
+      }
+    }
+  }
+}

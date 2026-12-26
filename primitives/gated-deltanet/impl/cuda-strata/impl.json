@@ -1,0 +1,13 @@
+{
+  "name": "cuda-strata",
+  "summary": "32 tokens at a time on the tensor cores with float16 pairs, each value head spread over several processors; token by token in float32 for short batches",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later",
+  "authors": ["Niko1221", "linxuhao", "Zachary Blasczyk", "BlueKingMuch", "sergiywith", "the Strata contributors"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata (https://github.com/Niko1221/Strata, MIT, copyright 2026 Niko1221 and the Strata contributors) at commit 464a7bde8c67caf98a65a971fa8bc9856720941c: gdn_tc_prep_kernel and gdn_tc_scan_8c_kernel of engine/src/prefill/gdn_tc.cuh, and gdn_rec_kh_kernel of engine/src/prefill/kernels.cu; authors from its git history. Its chunk algebra is the WY form that flash-linear-attention uses; no code of that project is in these files. Changed: any number of key heads, value heads and value heads to a key head, repeated or periodic; separate q, k and v, the norm optional, the state as [head][key][value]; scratch memory from the caller; powers of two are taken out of the rows of q and k, whose float16 images overflowed for rows that are not unit vectors, and every warp scales its operands by its own largest entry instead of one shared by two; the environment switches, card profiles, single-product variants, fused convolution and norm, and code for compute capability 7.5 are gone. Fixed: decays inside a chunk are multiplied up instead of taken as exp of differences of running sums, which lost the small gates that follow a large one (state wrong by 5e-4 to 1e-3 after a reset), and decays near 1 no longer lean to one side. The binding is derived from cuda-chunked in this repository.",
+  "ops": {
+    "delta": {"dk": {"values": [128]}, "dv": {"values": [128]}}
+  }
+}

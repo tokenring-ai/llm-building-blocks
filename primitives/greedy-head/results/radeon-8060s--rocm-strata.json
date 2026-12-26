@@ -1,0 +1,240 @@
+{
+ "implementation": "rocm-strata",
+ "source_sha256": "2231cbe0da2de6a5a62699ffb365b21a29e16a72a7c3155f582724485d47c8d0",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+  "driver": "HIP 7.14.60850"
+ },
+ "largest_error": {
+  "argmax": {
+   "row": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 8,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 16,
+   "median_us": 1435.869,
+   "min_us": 1425.38,
+   "max_us": 1444.22
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 8,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 8,
+   "median_us": 2583.243,
+   "min_us": 2566.902,
+   "max_us": 2592.411
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 8,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 16,
+   "median_us": 1510.703,
+   "min_us": 1500.934,
+   "max_us": 1519.17
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 8,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 8,
+   "median_us": 4134.735,
+   "min_us": 4128.59,
+   "max_us": 4141.993
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 12,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 16,
+   "median_us": 1624.078,
+   "min_us": 1621.564,
+   "max_us": 1646.505
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 12,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 16,
+   "median_us": 1619.871,
+   "min_us": 1617.327,
+   "max_us": 1623.508
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 12,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 16,
+   "median_us": 1731.858,
+   "min_us": 1727.565,
+   "max_us": 1762.543
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 12,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 16,
+   "median_us": 1724.113,
+   "min_us": 1720.938,
+   "max_us": 1748.08
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 13,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 16,
+   "median_us": 1619.251,
+   "min_us": 1614.695,
+   "max_us": 1623.574
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 13,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 16,
+   "median_us": 2137.601,
+   "min_us": 2130.726,
+   "max_us": 2162.164
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 13,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 16,
+   "median_us": 1737.575,
+   "min_us": 1722.297,
+   "max_us": 1740.205
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 13,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 8,
+   "median_us": 3817.388,
+   "min_us": 3804.637,
+   "max_us": 3865.803
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 14,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 16,
+   "median_us": 1428.565,
+   "min_us": 1424.22,
+   "max_us": 1435.218
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 14,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 16,
+   "median_us": 2172.363,
+   "min_us": 2169.198,
+   "max_us": 2178.53
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 14,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 16,
+   "median_us": 1511.082,
+   "min_us": 1506.598,
+   "max_us": 1515.79
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 14,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 8,
+   "median_us": 3562.584,
+   "min_us": 3556.935,
+   "max_us": 3580.414
+  }
+ ]
+}

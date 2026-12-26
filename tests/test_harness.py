@@ -5,6 +5,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -80,6 +81,72 @@ class Manifests(unittest.TestCase):
         found = self.problems_after(lambda d: (d / "LICENSE").write_text("Apache License\n  Version 2.0, January 2004\n"))
         self.assertEqual(len(found), 1)
         self.assertIn("does not read like MIT", found[0])
+
+
+class FakeSession:
+    """An implementation whose `y` is the right one times `factor`, whatever the operation."""
+    factor = 1.0
+
+    def __init__(self, lib, op, params, inputs, like, device=0):
+        self.y = like
+
+    def run(self, reps=1):
+        pass
+
+    def read(self):
+        return {"y": (self.y["y"] * self.factor).astype(np.float32)}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+
+class Lossy(unittest.TestCase):
+    LOSSY = {"why": "rounded", "limit": {"y": 0.1}, "median_limit": 0.05}
+
+    def judged(self, factor, lossy=True):
+        """runner.test of an implementation of moe-experts that is wrong by `factor`, on its first case."""
+        good = next(i for i in manifest.implementations(ROOT) if i.primitive == "moe-experts" and i.name == "cuda-grouped")
+        cases, ref = good.module("cases"), good.module("reference")
+        case = next(c for c in cases.TESTS if c[0] == "experts")
+        impl = mock.Mock(lib="", manifest={"ops": {"experts": {}}, "lossy": {"experts": self.LOSSY} if lossy else {}})
+        impl.module = lambda name: mock.Mock(wraps=cases, TESTS=[case], BOUNDS=cases.BOUNDS) if name == "cases" else ref
+        with mock.patch.object(runner, "Session", FakeSession), mock.patch.object(FakeSession, "factor", factor):
+            return runner.test(impl)
+
+    def test_a_lossy_error_is_reported_and_is_no_pass(self):
+        r = self.judged(1.02)
+        self.assertEqual(r["failures"], [])
+        self.assertEqual(r["lossy"]["experts"]["cases_over_bound"], 1)
+        self.assertAlmostEqual(r["worst"]["experts"]["y"], 0.02, places=5)
+
+    def test_the_same_error_without_the_mark_fails(self):
+        self.assertEqual(len(self.judged(1.02, lossy=False)["failures"]), 1)
+
+    def test_beyond_its_own_limits_or_not_finite_it_fails(self):
+        for factor in (1.07, 0.0, float("nan")):  # 1.07 is only beyond the median token's limit
+            self.assertTrue(self.judged(factor)["failures"], factor)
+
+    def test_an_exact_implementation_may_not_be_called_lossy(self):
+        self.assertIn("within the bound", self.judged(1.0)["failures"][0])
+
+
+class LossyManifests(unittest.TestCase):
+    problems_after = Manifests.problems_after
+
+    def test_an_incomplete_mark_is_reported(self):
+        good = manifest.implementations(ROOT)[0]
+        op = next(iter(good.manifest["ops"]))
+        bounds = good.module("cases").BOUNDS[op]
+        whole = {"why": "x", "limit": {k: 0.1 for k in bounds}, "median_limit": 0.05}
+        for lossy, count in ((whole, 0), ({**whole, "why": ""}, 1), ({**whole, "limit": {}}, 1), ({**whole, "median_limit": 0.2}, 1),
+                             ({**whole, "limit": bounds, "median_limit": 0}, 1)):
+            def change(d):
+                m = json.loads((d / "impl.json").read_text())
+                (d / "impl.json").write_text(json.dumps({**m, "lossy": {op: lossy}}))
+            self.assertEqual(len(self.problems_after(change)), count, lossy)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+{
+  "name": "cuda-strata",
+  "summary": "A bound on every logit from a 4-bit copy of the head on the integer tensor cores, then the exact product of the rows that can still win",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later, and memory for the 4-bit copy: 4.5 bits a weight, 5 for Q4_K and Q5_K, and 68 bytes a row",
+  "authors": ["Niko1221 and the Strata contributors"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata (https://github.com/Niko1221/Strata, MIT, copyright 2026 Niko1221 and the Strata contributors), engine/src/kernels/cuda/vhead_bitplane.cu and engine/include/strata/kernels/vhead_bitplane.hpp at commit 464a7bde8c67caf98a65a971fa8bc9856720941c; the integer conversion is from engine/include/strata/cuda/blackwell_sm120_common.cuh there. Changed: the HIP branch, the environment switches, the card profiles and the report of non-finite logits are gone, and it builds without Strata's other headers. Fixed: with more than 4 tokens and a number of 16-row tiles that is not a multiple of 4, threads without a tile left before they had copied their part of the tokens, and rows were chosen from uninitialised memory; residual norms and scales beyond float16's range could end in NaN and drop a tile. Written for this repository: the binding; the exact product of a row for all four formats, because Strata's for Q6_K follows ggml's vec_dot_q6_K_q8_1 line by line; and stage 2, which has a bound for each row and one warp for each tile with all tokens, where Strata's has 128 warps for each token, up to 30 times slower without a clear winner. The unpacking of the scales of Q4_K and Q5_K follows ggml (MIT, copyright 2023-2026 the ggml authors, notice in LICENSE).",
+  "ops": {
+    "argmax": {"type": {"values": [8, 12, 13, 14]}, "k": {"multiple_of": 256}}
+  }
+}

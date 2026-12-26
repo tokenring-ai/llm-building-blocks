@@ -260,6 +260,22 @@ weights are judged for the experts that were chosen. `idx` is judged by `errors(
 come before another, or be chosen over it, whose `s + bias` is larger by more than the bound, in units of
 `s + |bias|`. The bounds are there too.
 
+### Two lossy implementations of `experts`
+
+`cuda-strata-kq` and `cuda-strata-fp4` **do not meet the bound** (3e-6) and are marked as lossy. They round `x`, and the gated
+activations before `down`, by the largest magnitude of each few columns; nothing is calibrated. The weights are exact.
+Relative error of `y` on the benchmark cases, and time against the fastest exact implementation of the same back end, on an RTX PRO 6000:
+
+| | Activations | Median token | Worst token | 1 token | 16 tokens | 256 tokens |
+|---|---|---|---|---|---|---|
+| `cuda-strata-kq`, `Q4_K` | 8 bits, a scale for 32 columns | 1.2 to 1.7% | 3.0% | 1.5 times the time | 0.59 | 0.62 |
+| `cuda-strata-kq`, `Q6_K` | the same | 1.3 to 1.9% | 2.8% | 1.1 | 0.64 | 0.23 |
+| `cuda-strata-fp4`, NVFP4 | NVFP4 | 12 to 14% | 32% | 2.7 | 0.77 | 0.37 |
+
+(`n=128 k=8 h=2048 ffn=768`.) On the small test cases single tokens are off by up to 7% and 120%: those whose exact `y` is a small
+difference of large terms. If a checkpoint has static scales, `experts_quant` is the better way to 4-bit activations: it is
+specified exactly, tested against that, and faster than `cuda-strata-fp4` (299 against 392 microseconds for 256 tokens).
+
 ## Speed
 
 Two very different loads:

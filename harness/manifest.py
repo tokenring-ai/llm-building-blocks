@@ -20,6 +20,7 @@ LICENCE_WORDS = {
     "GPL-3.0-or-later": "gnu general public license version 3",
 }
 LIMITS = ("min", "max", "multiple_of", "values")
+LOSSY = ("why", "limit", "median_limit")  # of an operation that knowingly misses its accuracy bound
 
 
 @dataclasses.dataclass
@@ -88,6 +89,16 @@ def problems(impl):
             out.append(f"the primitive has no operation {op!r}")
         for name, limit in limits.items():
             out += [f"{op}.{name}: unknown limit {k!r}" for k in limit if k not in LIMITS]
+    for op, lossy in m.get("lossy", {}).items():
+        bounds = impl.module("cases").BOUNDS.get(op, {})
+        if op not in m["ops"]:
+            out.append(f"lossy: {op!r} is not among its operations")
+        elif set(lossy) != set(LOSSY) or not lossy["why"] or set(lossy["limit"]) != set(bounds):
+            out.append(f"lossy.{op}: needs 'why', a 'limit' for each of {', '.join(bounds)}, and a 'median_limit'")
+        elif min(lossy["limit"].values()) < lossy["median_limit"]:
+            out.append(f"lossy.{op}: the median token's limit is above the worst token's")
+        elif any(lossy["limit"][k] <= bounds[k] for k in bounds):
+            out.append(f"lossy.{op}: a limit within the accuracy bound is not lossy")
     if not any((impl.dir / f).is_file() for f in ("binding.cpp", "binding.mm")):
         out.append("no binding.cpp or binding.mm")
     if not (impl.dir / "CMakeLists.txt").is_file():

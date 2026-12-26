@@ -1,0 +1,13 @@
+{
+  "name": "metal-strata",
+  "summary": "A bound on every logit from a 4-bit copy of the head on the tensor operations of the M5, then the exact product of the rows that can still win",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2 (tested on macOS 27.0 only), and memory for the 4-bit copy: 4.5 bits a weight, 5 for Q4_K and Q5_K, and about 5 bytes a row for each token of a call",
+  "authors": ["Niko1221 and the Strata contributors"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata (https://github.com/Niko1221/Strata, MIT, copyright 2026 Niko1221 and the Strata contributors) at commit 464a7bde8c67caf98a65a971fa8bc9856720941c: engine/metal/kernels/vhead_bitplane.metal (the steps and their buffers, the seed, the finish) and its caller, vhead_init and vhead_encode in engine/metal/src/engine/window.cpp (the threads that make the copy). Changed: the copy has the 4-bit codes and residual norms of engine/src/kernels/cuda/vhead_bitplane.cu there, half the memory of the 8-bit codes Strata's Metal version keeps; stage 1 multiplies whole numbers, with float32 dot products or with matmul2d of int8 by int4, where Strata's multiplies float16 matrices, so the activations are no longer rounded; tiles have 32 rows; stage 2 has a bound for each row and unpacks a row once for all tokens. Fixed: residual norms and scales beyond float16's range could end in NaN and drop a tile. Written for this repository: the binding, and the exact product of a row, because Strata's decoders follow ggml's. The unpacking of the scales of Q4_K and Q5_K follows ggml (MIT, copyright 2023-2026 the ggml authors, notice in LICENSE).",
+  "ops": {
+    "argmax": {"type": {"values": [8, 12, 13, 14]}, "k": {"multiple_of": 256}}
+  }
+}

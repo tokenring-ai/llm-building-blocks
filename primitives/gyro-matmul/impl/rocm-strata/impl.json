@@ -1,0 +1,16 @@
+{
+  "name": "rocm-strata",
+  "summary": "Straight from the GGUF bytes, the codebook in shared memory: a block is decoded once for up to 4 tokens (mul_q8x1) or 2 and its products formed with byte dot products or float32 multiply-adds; matrix instructions for more, with the codebook's own float16 numbers in mul and mul_f16",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Laurent Zuijdwijk", "Kevin Read", "Niko1221 and the Strata contributors", "Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata, https://github.com/Niko1221/Strata at 464a7bde8c67caf98a65a971fa8bc9856720941c, engine/src/prefill/moe_fused_iq.cu (MIT, copyright Niko1221 and the Strata contributors): what a lane decodes, 32 columns with the 8-bit codebook in shared memory (load_unit and convert), the matrix instruction's operands and the float bias under its integer sums (native_w11_kernel). Reading the states follows Laurent Zuijdwijk's kernels in https://github.com/agentionai/llama.cpp (MIT, copyright the ggml authors), for two weights a state Kevin Read's. Changed: any width, all six types, a matrix instead of a layer's experts; and the kernels around the decoding are those of quantized-matmul/rocm-tables (this repository, MIT), in which the two lanes of a row decode into registers and exchange the codes. Strata's own kernel, which is compiled for 640 columns, takes up to 15% less time than mul_q8x1 here for 64 tokens and more at that width, and more time for fewer. New here: mul and mul_f16 with the codebook's own float16 values, and decode. The codebook is that of https://github.com/agentionai/llama.cpp at 073bc9e68846cbc53376dca09a52b9281a9fe793, ggml/src/ggml-common.h (MIT, copyright the ggml authors), the same as in https://gitlab.com/agentionai-group/agention-gyro at 89f569c6deb530b3cc9ab9376313bfa52990ae89 (MIT, copyright AgentionAI (Laurent Zuijdwijk)); notices in LICENSE and gyro_codebook.h.",
+  "ops": {
+    "decode": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128, "max": 1048576}},
+    "mul": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128, "max": 1048576}, "m": {"max": 65528}},
+    "mul_f16": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128, "max": 1048576}, "m": {"max": 65528}},
+    "mul_q8x1": {"type": {"min": 144, "max": 149}, "k": {"multiple_of": 128, "max": 1048576}, "m": {"max": 65528}}
+  }
+}

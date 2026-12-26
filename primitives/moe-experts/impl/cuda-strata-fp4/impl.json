@@ -1,0 +1,45 @@
+{
+  "name": "cuda-strata-fp4",
+  "summary": "LOSSY, for speed: NVFP4 weights as they are, activations rounded to NVFP4 without a calibration; picks grouped by expert, tiles of 64 on the 4-bit tensor cores. For batches of 16 tokens and more",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 12.0 (Blackwell), a build for 120a",
+  "authors": [
+    "Niko1221",
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata, https://github.com/Niko1221/Strata at 464a7bde8c67caf98a65a971fa8bc9856720941c, engine/src/prefill/moe_fp4_tc.cu (MIT, copyright Niko1221 and the Strata contributors). The grouping of the picks by expert, the sum over a token's picks and the launches are from this repository's moe-experts/cuda-tr-infer (MIT, copyright Mark Dierolf), in place of Strata's tile builder. Changed: any multiple of 256 for h and of 128 for ffn, picks of no expert, weights packed on the card from the layout of SPEC.md, no environment switches; a value that is not finite makes the results so, where Strata put zero. Otherwise the results are Strata's to within 2e-7.",
+  "ops": {
+    "experts": {
+      "type": {
+        "values": [
+          100
+        ]
+      },
+      "h": {
+        "multiple_of": 256
+      },
+      "ffn": {
+        "multiple_of": 128
+      },
+      "n": {
+        "max": 512
+      },
+      "act": {
+        "values": [
+          0
+        ]
+      }
+    }
+  },
+  "lossy": {
+    "experts": {
+      "why": "x and the gated activations are rounded to 4 bits (NVFP4)",
+      "limit": {
+        "y": 1.5
+      },
+      "median_limit": 0.25
+    }
+  }
+}

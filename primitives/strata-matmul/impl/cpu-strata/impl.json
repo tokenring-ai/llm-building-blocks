@@ -1,0 +1,49 @@
+{
+  "name": "cpu-strata",
+  "summary": "One thread, all nine formats straight from the file's bytes: AVX-512 for float32 activations, VNNI for 8-bit ones and AMX tiles for five tokens or more",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, DQ, VL, VNNI and VBMI, and BMI2 (Intel from Ice Lake, AMD from Zen 4); AMX-INT8 is used where there is one",
+  "authors": [
+    "Niko1221 and the Strata contributors",
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata (https://github.com/Niko1221/Strata, MIT, copyright 2026 Niko1221 and the Strata contributors), engine/src/q4lite/q4_moe_cpu_rdna23_avx512.cpp at commit 464a7bde8c67caf98a65a971fa8bc9856720941c: the product with float32 activations for one to four tokens, the transposed activations it needs and the Hadamard rotation; the exponential is from engine/src/q4lite/q4_codec.hpp and the two codebooks are those of that file and of tools/squant/codecs.py there. Changed: format S1.25 is new, a row may begin in the middle of a block, the thread pool is gone, and sums over lanes are added in another order. Written for this repository: the products for more tokens, which decode a row once, everything for 8-bit activations (Strata has its own in engine/src/quant/sk_codecs.cpp, not used here), the grouping of tokens by expert and the binding.",
+  "ops": {
+    "mul": {
+      "code": {
+        "min": 0,
+        "max": 8
+      },
+      "k": {
+        "multiple_of": 128
+      }
+    },
+    "mul_a8": {
+      "code": {
+        "min": 0,
+        "max": 8
+      },
+      "k": {
+        "multiple_of": 128
+      }
+    },
+    "experts": {
+      "h": {
+        "multiple_of": 128
+      },
+      "ffn": {
+        "multiple_of": 128
+      }
+    },
+    "experts_a8": {
+      "h": {
+        "multiple_of": 128
+      },
+      "ffn": {
+        "multiple_of": 128
+      }
+    }
+  }
+}

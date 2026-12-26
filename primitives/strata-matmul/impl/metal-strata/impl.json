@@ -1,0 +1,55 @@
+{
+  "name": "metal-strata",
+  "summary": "All nine formats straight from the file's bytes: up to four tokens at a time for a few, the M5's tensor operations for more, with float32 activations as pairs of float16; experts are grouped on the GPU",
+  "backend": "metal",
+  "requires": "Apple M5 or later (tensor operations), macOS 26.2",
+  "authors": [
+    "Niko1221 and the Strata contributors",
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata (https://github.com/Niko1221/Strata, MIT, copyright 2026 Niko1221 and the Strata contributors), engine/metal/kernels/q4m_moe.metal, q4m_mm.metal and sk_codes.metal at commit 464a7bde8c67caf98a65a971fa8bc9856720941c: the kernel that computes a row in a simdgroup, the one with tensor operations that decodes weights into a cooperative tensor, the readers of the formats, the Hadamard rotation and the step between an expert's two products. Gone: the header in front of an expert's data, the host's lists of tokens by expert and all environment switches. Changed: the formats' weights are doubled where they are halves, so that they are signed bytes; a row may begin in the middle of a block; experts of different formats are computed in one dispatch; rows of more than 4096 columns are summed in parts. The tensor operations get the weights as integers and the scale of each 64 is applied to their sums in float32, where the original rounds each scaled weight to float16; activations have a scale for each 64 too; a row is computed for up to four tokens at a time, and tiles hold 16 or 32. New here: S1.25, the matrix product without experts, the grouping of tokens by expert on the GPU, the experts' weighted sum, the kernels that rotate and round activations in one pass, and products with 8-bit activations, and the binding.",
+  "ops": {
+    "mul": {
+      "code": {
+        "min": 0,
+        "max": 8
+      },
+      "k": {
+        "multiple_of": 128
+      }
+    },
+    "mul_a8": {
+      "code": {
+        "min": 0,
+        "max": 8
+      },
+      "k": {
+        "multiple_of": 128
+      }
+    },
+    "experts": {
+      "n": {
+        "max": 2048
+      },
+      "h": {
+        "multiple_of": 128
+      },
+      "ffn": {
+        "multiple_of": 128
+      }
+    },
+    "experts_a8": {
+      "n": {
+        "max": 2048
+      },
+      "h": {
+        "multiple_of": 128
+      },
+      "ffn": {
+        "multiple_of": 128
+      }
+    }
+  }
+}

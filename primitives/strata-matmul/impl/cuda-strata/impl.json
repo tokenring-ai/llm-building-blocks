@@ -1,0 +1,55 @@
+{
+  "name": "cuda-strata",
+  "summary": "All nine formats straight from the file's bytes: up to four tokens at a time for a few, tensor-core tiles of 32 for more, with float32 activations as pairs of float16; experts are grouped on the GPU",
+  "backend": "cuda",
+  "requires": "NVIDIA GPU with compute capability 8.0 or later",
+  "authors": [
+    "Niko1221 and the Strata contributors",
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Strata (https://github.com/Niko1221/Strata, MIT, copyright 2026 Niko1221 and the Strata contributors), engine/src/kernels/cuda/q4s_expert.cu at commit 464a7bde8c67caf98a65a971fa8bc9856720941c: the readers of the formats, the kernels for a few tokens (float32, and DP4A for 8-bit activations) and those with tensor cores (float16 pairs and 8-bit), the Hadamard rotation and the step between an expert's two products. Gone: the header in front of an expert's data, the host's lists of tokens by expert and all environment switches. Changed: the formats' weights are doubled where they are halves, so that they are signed bytes; a row may begin in the middle of a block; experts of different formats are computed in one launch; rows of more than 4096 columns are summed in parts. S2_K also runs on tensor cores; below 32 tokens a tensor-core tile runs wherever it was faster; with 8-bit activations a few tokens may be rounded in the kernel of the product, 2048 columns at a time; the two parts of an activation come from a scale that is a power of two. New here: S1.25, the matrix product without experts, the grouping of tokens by expert on the GPU, the experts' weighted sum, the kernels that rotate and round activations in one pass, and the binding.",
+  "ops": {
+    "mul": {
+      "code": {
+        "min": 0,
+        "max": 8
+      },
+      "k": {
+        "multiple_of": 128
+      }
+    },
+    "mul_a8": {
+      "code": {
+        "min": 0,
+        "max": 8
+      },
+      "k": {
+        "multiple_of": 128
+      }
+    },
+    "experts": {
+      "n": {
+        "max": 4096
+      },
+      "h": {
+        "multiple_of": 128
+      },
+      "ffn": {
+        "multiple_of": 128
+      }
+    },
+    "experts_a8": {
+      "n": {
+        "max": 4096
+      },
+      "h": {
+        "multiple_of": 128
+      },
+      "ffn": {
+        "multiple_of": 128
+      }
+    }
+  }
+}
