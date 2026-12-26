@@ -11,6 +11,9 @@
 Exit status of test and bench: 0 all passed, 1 a failure, 2 nothing could be run here, 3 no failure, but an
 implementation that is marked lossy ran: it does NOT meet the accuracy bound, and its errors are printed.
 
+An implementation that runs on two GPUs takes 0 and 1, or --device A,B. Without two that reach each other's memory it is
+NOT RUN, which is not a pass. The last line says what was not run.
+
 Build first: cmake -B build -G Ninja && cmake --build build
 """
 import argparse
@@ -45,7 +48,8 @@ def built(impls):
 def cmd_list(args):
     for i in selected(args.what):
         m = i.manifest
-        print(f"{i.primitive}/{i.name}  [{m['backend']}, {m['license']}]  {m['summary']}")
+        two = ", two GPUs" if i.devices == 2 else ""
+        print(f"{i.primitive}/{i.name}  [{m['backend']}{two}, {m['license']}]  {m['summary']}")
         for op, limits in m["ops"].items():
             print(f"    {op}: {manifest.describe(limits)}")
             if op in m.get("lossy", {}):
@@ -61,12 +65,26 @@ def cmd_check(_):
     sys.exit(bool(bad))
 
 
-def test(impl, device, verbose):
+def gpus(text):
+    """--device: one GPU number, or two different ones."""
+    try:
+        found = tuple(int(n) for n in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a GPU number or two, as in 0,1")
+    if len(found) > 2 or min(found) < 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a GPU number or two, as in 0,1")
+    if len(set(found)) != len(found):
+        raise argparse.ArgumentTypeError(f"{text!r} is the same GPU twice")
+    return found
+
+
+def test(impl, chosen, verbose):
     """The test's results, printed; None if this machine cannot run the implementation."""
     try:
-        r = runner.test(impl, device)
+        r = runner.test(impl, runner.devices_for(impl, chosen))
     except runner.Unavailable as e:
-        print(f"{impl.primitive}/{impl.name}: SKIPPED, not tested: {e}")
+        why = "NOT RUN: needs two GPUs that reach each other" if impl.devices == 2 else "SKIPPED, not tested"
+        print(f"{impl.primitive}/{impl.name}: {why}: {e}")
         return None
     for line in r["failures"] if not verbose else r["lines"]:
         print("   ", line)
@@ -80,6 +98,15 @@ def test(impl, device, verbose):
                   + f"; {m['cases_over_bound']} of {m['cases']} cases miss it; "
                   f"the median token of a case is off by up to {m['largest_median']:.1e}")
     return r
+
+
+def finish(what, impls, results):
+    """Says in the last line what was not run, and ends with the exit status."""
+    missed = [f"{i.primitive}/{i.name}" for i, r in zip(impls, results) if not r]
+    unbuilt = len(selected(what)) - len(impls)
+    if missed or unbuilt:
+        print("NOT RUN, so not tested: " + ", ".join(missed + ([f"{unbuilt} not built (listed above)"] if unbuilt else [])))
+    sys.exit(status(results))
 
 
 def status(results):
@@ -98,13 +125,13 @@ def loss(row):
 
 
 def cmd_test(args):
-    results = [test(i, args.device, args.verbose) for i in built(selected(args.what))]
-    sys.exit(status(results))
+    impls = built(selected(args.what))
+    finish(args.what, impls, [test(i, args.device, args.verbose) for i in impls])
 
 
 def cmd_bench(args):
-    results = []
-    for i in built(selected(args.what)):
+    impls, results = built(selected(args.what)), []
+    for i in impls:
         r = test(i, args.device, False)
         results.append(r)
         if not r:
@@ -112,7 +139,8 @@ def cmd_bench(args):
         if r["failures"]:
             print("    not timed: wrong results have no speed")
             continue
-        rows = runner.bench(i, args.device)
+        device = runner.devices_for(i, args.device)
+        rows = runner.bench(i, device)
         for b in rows:
             case = " ".join(f"{k}={v}" for k, v in b["params"].items())
             print(f"    {b['op']:6} {case:24} {b['median_us']:10.2f} us/call  (fastest {b['min_us']:.2f}, slowest {b['max_us']:.2f}){loss(b)}")
@@ -123,14 +151,14 @@ def cmd_bench(args):
                 "implementation": i.name,
                 "source_sha256": i.digest(),
                 "date": datetime.date.today().isoformat(),
-                "hardware": runner.hardware(i.library, i.manifest["backend"], args.device),
+                "hardware": runner.hardware(i.library, i.manifest["backend"], device),
                 "largest_error": r["worst"],
                 **({"lossy": r["lossy"]} if r["lossy"] else {}),
                 "timings": rows,
             }
             out.write_text(json.dumps(record, indent=1) + "\n")
             print(f"    saved {out.relative_to(ROOT)}")
-    sys.exit(status(results))
+    finish(args.what, impls, results)
 
 
 def cmd_results(args):
@@ -159,7 +187,7 @@ def main():
         if name != "check":
             s.add_argument("what", nargs="?", metavar="PRIMITIVE[/IMPL]")
         if name in ("test", "bench"):
-            s.add_argument("--device", type=int, default=0, help="GPU number")
+            s.add_argument("--device", type=gpus, metavar="N[,M]", help="GPU number (0), or two for what runs on two (0,1)")
         if name == "test":
             s.add_argument("-v", "--verbose", action="store_true", help="print every case")
         if name == "bench":

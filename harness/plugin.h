@@ -43,7 +43,11 @@ typedef struct {
 int lbb_abi(void);
 // Allocate everything, copy the inputs in, and check the case is supported. Nothing is timed here.
 int lbb_open(const lbb_case* c, int device, void** state, char* err, size_t err_len);
-// Run the operation `reps` times in a row and return once all of it has finished. This is timed.
+// Instead of lbb_open, only for an implementation with "devices": 2 in its impl.json: open one case on several cards, which
+// are all different. Refuse with LBB_UNAVAILABLE if one of them is missing or they cannot reach each other's memory; never
+// go through host memory or a single card instead. The other functions stay the same: one state stands for all the cards.
+int lbb_open_devices(const lbb_case* c, const int* devices, int n_devices, void** state, char* err, size_t err_len);
+// Run the operation `reps` times in a row and return once all of it has finished, on every card. This is timed.
 int lbb_run(void* state, int reps, char* err, size_t err_len);
 // Copy the outputs to the host arrays of `c`.
 int lbb_read(void* state, const lbb_case* c, char* err, size_t err_len);

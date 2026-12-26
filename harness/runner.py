@@ -54,7 +54,8 @@ class Session:
     """One case opened in one implementation."""
 
     def __init__(self, library, op, params, inputs, outputs, device=0):
-        """`outputs`: name -> array of the shape and type wanted, such as the reference's result."""
+        """`outputs`: name -> array of the shape and type wanted, such as the reference's result.
+        `device`: a GPU's number, or a tuple of them for an implementation that runs on several."""
         self.lib = C.CDLL(str(library))
         if self.lib.lbb_abi() != ABI:
             raise RuntimeError(f"{library.name} was built for another harness: build again")
@@ -70,7 +71,14 @@ class Session:
         ps = (Param * len(params))(*[Param(k.encode(), v) for k, v in params.items()])
         self.case = Case(op.encode(), len(ps), len(inputs), len(self.outputs), ps, tensors(self.inputs), tensors(self.outputs))
         self.state = C.c_void_p()
-        self._call("lbb_open", C.byref(self.case), device, C.byref(self.state))
+        if isinstance(device, tuple):
+            if len(set(device)) != len(device):
+                raise ValueError(f"the same GPU twice: {device}")
+            if not hasattr(self.lib, "lbb_open_devices"):
+                raise RuntimeError(f"{library.name} has no lbb_open_devices, although its manifest asks for {len(device)} devices")
+            self._call("lbb_open_devices", C.byref(self.case), (C.c_int * len(device))(*device), len(device), C.byref(self.state))
+        else:
+            self._call("lbb_open", C.byref(self.case), device, C.byref(self.state))
 
     def _call(self, name, *args):
         err = C.create_string_buffer(1024)
@@ -127,6 +135,16 @@ def make(cases, op, params):
 
 def reference(ref, op, params, inputs):
     return ref.OPS[op](params, {k: v.astype(np.float64) if v.dtype.kind == "f" else v for k, v in inputs.items()})
+
+
+def devices_for(impl, chosen=None):
+    """The `device` to open an implementation with. `chosen`: None or a tuple of one or two GPU numbers.
+    One that needs a single GPU gets the first; one that needs two gets both, 0 and 1 if none was chosen."""
+    if impl.devices == 1:
+        return chosen[0] if chosen else 0
+    if chosen and len(chosen) != 2:
+        raise Unavailable("--device names one GPU")  # the others may be in use
+    return chosen or (0, 1)
 
 
 def test(impl, device=0):
@@ -253,8 +271,24 @@ def cpu_name():
     return first.get("model name") or (part and ARM_PARTS.get(part, f"Arm part {part}")) or platform.processor()
 
 
+def pcie(devices):
+    """How NVIDIA GPUs are linked: each one's PCIe link and the path between them, in nvidia-smi's words. An idle card lowers
+    its generation, so that is the highest one the card and the slot can do; the width is the one in use."""
+    q = ["nvidia-smi", "--id=" + ",".join(map(str, devices)), "--query-gpu=pcie.link.gen.max,pcie.link.width.current", "--format=csv,noheader"]
+    links = subprocess.run(q, capture_output=True, text=True, check=True).stdout.split("\n")
+    q = ["nvidia-smi", "topo", "-p", "-i", ",".join(map(str, devices))]
+    path = subprocess.run(q, capture_output=True, text=True, check=True).stdout.strip()
+    return {
+        "links": ["PCIe {} x{}".format(*l.split(", ")) for l in links if l],
+        "path": path.partition(" by way of ")[2].rstrip(".") or path,
+    }
+
+
 def hardware(library, backend, device=0):
     """What was measured. No host name: results are published."""
+    if isinstance(device, tuple):
+        each = [hardware(library, backend, d) for d in device]
+        return {"gpus": [h["gpu"] for h in each], "driver": each[0]["driver"], **(pcie(device) if backend == "cuda" else {})}
     if backend == "cuda":
         q = ["nvidia-smi", f"--id={device}", "--query-gpu=name,driver_version", "--format=csv,noheader"]
         name, driver = subprocess.run(q, capture_output=True, text=True, check=True).stdout.strip().split(", ")

@@ -40,6 +40,11 @@ class Implementation:
     def manifest(self):
         return json.loads((self.dir / "impl.json").read_text())
 
+    @property
+    def devices(self):
+        """How many GPUs one case runs on."""
+        return self.manifest.get("devices", 1)
+
     def module(self, name):
         """reference.py or cases.py of the primitive."""
         spec = importlib.util.spec_from_file_location(f"{self.primitive}_{name}", self.dir.parents[1] / f"{name}.py")
@@ -76,6 +81,11 @@ def problems(impl):
         out.append(f"name {m['name']!r} is not the directory's")
     if m["backend"] not in BACKENDS:
         out.append(f"backend {m['backend']!r} is not one of {', '.join(BACKENDS)}")
+    devices = m.get("devices", 1)
+    if type(devices) is not int or devices not in (1, 2):
+        out.append(f"devices {devices!r} is not 1 or 2")
+    elif devices == 2 and m["backend"] == "cpu":
+        out.append("devices: a cpu implementation has no GPUs")
     licence = impl.dir / m["license_file"]
     if licence.parent != impl.dir or not licence.is_file() or not licence.read_text().strip():
         out.append(f"licence text {m['license_file']!r} is not in the directory")

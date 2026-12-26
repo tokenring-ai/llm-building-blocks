@@ -78,8 +78,11 @@ cmake -B build -G Ninja && cmake --build build
 ```
 
 `test` and `bench` exit with 0 if everything passed, 1 on a failure, 2 if nothing could be run
-on this machine, and 3 if nothing failed but a lossy implementation ran. **"SKIPPED", "not built" and "LOSSY" are not passes.** Use a GPU nobody else is using, or
-the times mean nothing.
+on this machine, and 3 if nothing failed but a lossy implementation ran. **"SKIPPED", "NOT RUN", "not built" and "LOSSY" are not passes**; the last
+line names what was not run, also when the status is 0. Use a GPU nobody else is using, or the times mean nothing.
+
+A kernel with `"devices": 2` in `impl.json` runs on two GPUs at once and needs two that reach each other's memory: `--device A,B`, 0 and 1
+if you name none. On any other machine it is "NOT RUN": you have not tested it, whatever is recorded here.
 
 Then copy only the kernel files and the licence: not the binding, not `harness/`. Test again in
 the target project, with its real shapes, against its own reference.

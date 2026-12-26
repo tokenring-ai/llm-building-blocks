@@ -47,7 +47,8 @@ It is written so that an agent can follow it for its user; people follow the sam
    implementations show each of them.
 4. Refuse what you do not support: throw `lbb::Unsupported` from `lbb_open`, or
    `lbb::Unavailable` when the machine lacks the hardware. Never run an approximation instead,
-   unless the operation is marked as lossy (below).
+   unless the operation is marked as lossy (below). For one that runs on two GPUs at once, see
+   [Two GPUs](#two-gpus).
 5. Fill in `impl.json` and add the licence text.
 6. Run `./lbb check`, `./lbb test <primitive>/<name>` and `python3 -m unittest discover tests`.
 7. Record a benchmark of the final code: `./lbb bench <primitive>/<name> --save <hardware>`. Name the
@@ -66,6 +67,7 @@ It is written so that an agent can follow it for its user; people follow the sam
 | `license` | [SPDX](https://spdx.org/licenses/) identifier |
 | `license_file` | the full text, in the same directory |
 | `origin` | where the code comes from: "written for this repository", or project, file, commit and licence, and what you changed |
+| `devices` | how many GPUs one case runs on: 1, which is what it means if absent, or [2](#two-gpus) |
 | `ops` | the operations it has, each with its limits (`min`, `max`, `multiple_of`, `values`) by parameter |
 
 The harness holds you to the limits both ways: a case inside them must run and be right, and a
@@ -88,6 +90,19 @@ counts as passing. Prefer an operation of its own if the rounding can be specifi
 - `./lbb check` rejects the mark if a limit is within the primitive's bound, and `./lbb test` if every case is.
 - `summary` begins with "LOSSY", and so does the header, which says what is rounded. Add it to the table of lossy
   implementations in the README.
+
+### Two GPUs
+
+An implementation whose cases run on two GPUs at once has `"devices": 2` in `impl.json`, and its binding exports
+`lbb_open_devices` (see `harness/plugin.h`) instead of `lbb_open`. The other functions are the same.
+
+- One call of `lbb_run` drives both cards and returns once **both** have finished, so a time is that of the slower one.
+- Throw `lbb::Unavailable` if a card is missing or the two cannot reach each other's memory. Do not go through
+  host memory instead. `./lbb test` then prints "NOT RUN", which is not a pass, and nothing is timed.
+- A wait for the other card needs a time limit, and running into it must be an error, never a result.
+- The harness opens cards 0 and 1, or those of `--device A,B`. A recorded benchmark names both cards and the link between them.
+- The automatic checks have no GPU, let alone two: the results in the pull request are all there is. Races do not show in every run.
+  Repeat many exchanges with changing sizes and with either card late, and break the synchronisation on purpose to see the tests catch it.
 
 ### Code from elsewhere
 
@@ -128,7 +143,7 @@ cmake -B build -G Ninja && cmake --build build
 ./lbb test                              # everything your machine can run
 ```
 
-- **Your implementation must have run and passed.** Exit status 2, "SKIPPED" and "not built" mean it
+- **Your implementation must have run and passed.** Exit status 2, "SKIPPED", "NOT RUN" and "not built" mean it
   was not tested. A lossy one ends with status 3 instead. If you do not have the hardware, say so in the pull request; do not open it as
   ready.
 - **Show that the test can fail.** Break your kernel (drop an iteration, skip the last token), see

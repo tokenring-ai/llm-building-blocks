@@ -1,0 +1,134 @@
+{
+ "implementation": "cuda-slender",
+ "source_sha256": "69eee7c03dd5b2a512adce0695169670efed8af7df5f3786465f4828425b5273",
+ "date": "2026-12-26",
+ "hardware": {
+  "gpus": [
+   "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+   "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"
+  ],
+  "driver": "620.70.06",
+  "links": [
+   "PCIe 5 x16",
+   "PCIe 5 x8"
+  ],
+  "path": "an SMP interconnect link between NUMA nodes"
+ },
+ "largest_error": {
+  "sum": {
+   "y": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "sum",
+   "params": {
+    "n": 2048,
+    "wait": 0
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.125,
+   "min_us": 5.123,
+   "max_us": 5.15
+  },
+  {
+   "op": "sum",
+   "params": {
+    "n": 8192,
+    "wait": 0
+   },
+   "calls_per_batch": 4096,
+   "median_us": 6.42,
+   "min_us": 6.356,
+   "max_us": 6.486
+  },
+  {
+   "op": "sum",
+   "params": {
+    "n": 32768,
+    "wait": 0
+   },
+   "calls_per_batch": 2048,
+   "median_us": 13.064,
+   "min_us": 13.047,
+   "max_us": 13.128
+  },
+  {
+   "op": "sum",
+   "params": {
+    "n": 524288,
+    "wait": 0
+   },
+   "calls_per_batch": 256,
+   "median_us": 144.76,
+   "min_us": 144.699,
+   "max_us": 145.152
+  },
+  {
+   "op": "sum",
+   "params": {
+    "n": 8388608,
+    "wait": 0
+   },
+   "calls_per_batch": 16,
+   "median_us": 2265.313,
+   "min_us": 2264.645,
+   "max_us": 2273.117
+  },
+  {
+   "op": "sum",
+   "params": {
+    "n": 2048,
+    "wait": 1
+   },
+   "calls_per_batch": 2048,
+   "median_us": 11.794,
+   "min_us": 11.776,
+   "max_us": 11.829
+  },
+  {
+   "op": "sum",
+   "params": {
+    "n": 8192,
+    "wait": 1
+   },
+   "calls_per_batch": 2048,
+   "median_us": 13.243,
+   "min_us": 13.223,
+   "max_us": 13.286
+  },
+  {
+   "op": "sum",
+   "params": {
+    "n": 32768,
+    "wait": 1
+   },
+   "calls_per_batch": 1024,
+   "median_us": 20.158,
+   "min_us": 20.032,
+   "max_us": 20.254
+  },
+  {
+   "op": "sum",
+   "params": {
+    "n": 524288,
+    "wait": 1
+   },
+   "calls_per_batch": 256,
+   "median_us": 151.78,
+   "min_us": 151.58,
+   "max_us": 152.308
+  },
+  {
+   "op": "sum",
+   "params": {
+    "n": 8388608,
+    "wait": 1
+   },
+   "calls_per_batch": 16,
+   "median_us": 2274.564,
+   "min_us": 2271.404,
+   "max_us": 2278.693
+  }
+ ]
+}

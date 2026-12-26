@@ -1,0 +1,12 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "The driver's copy engines fetch the other card's part, CUDA events keep the order, and a kernel adds. No kernel waits for the other card. For large sums, as of a prompt",
+  "backend": "cuda",
+  "devices": 2,
+  "requires": "two NVIDIA GPUs with peer access to each other, and memory for one more copy of the largest sum on each",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda/peer.cu at 2c49521da: tr_peer_allreduce_eager and sum_peer. Changed: one thread queues the work of both cards, where tr-infer has a thread for each and lets them meet twice in every exchange; the result may go to other memory than the input. Not included: the form replayed from a CUDA graph, the kernels that wait for flags, bfloat16. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {"sum": {}}
+}

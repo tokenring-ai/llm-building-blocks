@@ -1,0 +1,12 @@
+{
+  "name": "cuda-slender",
+  "summary": "One kernel on each card: it puts its part in a buffer, signals the other card with a flag in memory, waits for the other's flag and adds what it reads from the other card's buffer. For small sums, as of a few tokens",
+  "backend": "cuda",
+  "devices": 2,
+  "requires": "two NVIDIA GPUs of compute capability 7.0 or later with peer access to each other; 16 MiB of buffers on each, or two of any other size",
+  "authors": ["Rafid Ahsan"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "SlenderEngine, https://github.com/rafid-dev/SlenderEngine at 8beb8f65497b3e66a1e33a1fd04ebd2249c69ae8 (MIT, copyright Niko1221 and the Strata contributors, and Rafid Ahsan), a fork of Strata; this kernel is the fork's own: k_p2p_allreduce_1shot and p2p_block_barrier of src/kernels/cuda/p2p_allreduce.cu. Fixed: when the other card did not come within the time limit, the kernel set a bit that all_reduce did not look at and added old data; now it writes NaN, as do its later exchanges, and a flag in host memory tells the caller. Changed: the time limit is a parameter; data that is not aligned to 16 bytes is read and written by values instead of bytes; a thread loads four vectors from the other card before it stores; the system fence of every thread before the signal is gone, because the barrier and the signal's release already order their stores. Left out: 3 and 4 cards, for which the order of the sum differed between the cards; float16 and bfloat16; the form in two steps for more than 256 KiB, which was no faster on two cards; the way through host memory; environment switches; HIP.",
+  "ops": {"sum": {}}
+}

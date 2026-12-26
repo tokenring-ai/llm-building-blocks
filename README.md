@@ -54,6 +54,7 @@ This is not an inference engine: no model loaders, no full layers, no scheduler.
 | [Short convolution](primitives/short-convolution/SPEC.md) (2 to 8 taps over a history, before Gated DeltaNet and Kimi Delta Attention or gated as in LFM2; inside a drafter's block with weights of each token) | `silu`, `silu_bf16`, `gated`, `block` | [`cpu-tr-infer`](primitives/short-convolution/impl/cpu-tr-infer), [`cuda-tr-infer`](primitives/short-convolution/impl/cuda-tr-infer), [`rocm-tr-infer`](primitives/short-convolution/impl/rocm-tr-infer), [`vulkan-tr-infer`](primitives/short-convolution/impl/vulkan-tr-infer), [`metal-tr-infer`](primitives/short-convolution/impl/metal-tr-infer) |
 | [Sinkhorn residual](primitives/sinkhorn/SPEC.md) (mHC) | `split`, `pre`, `post` | [`cpu-avx512`](primitives/sinkhorn/impl/cpu-avx512), [`cuda-tr-infer`](primitives/sinkhorn/impl/cuda-tr-infer), [`rocm-fused`](primitives/sinkhorn/impl/rocm-fused), [`vulkan-subgroup`](primitives/sinkhorn/impl/vulkan-subgroup), [`metal-fused`](primitives/sinkhorn/impl/metal-fused) |
 | [Sparse attention index](primitives/sparse-attention-index/SPEC.md) (DSA) | `score`, `select`, `index` | [`cpu-avx512`](primitives/sparse-attention-index/impl/cpu-avx512), [`cpu-tr-infer`](primitives/sparse-attention-index/impl/cpu-tr-infer), [`cuda-tiled`](primitives/sparse-attention-index/impl/cuda-tiled), [`cuda-strata`](primitives/sparse-attention-index/impl/cuda-strata), [`rocm-tiled`](primitives/sparse-attention-index/impl/rocm-tiled), [`vulkan-radix`](primitives/sparse-attention-index/impl/vulkan-radix), [`metal-tiled`](primitives/sparse-attention-index/impl/metal-tiled) |
+| [Sum over two GPUs](primitives/peer-sum/SPEC.md) (two cards' partial results, summed on both; needs two NVIDIA GPUs that reach each other's memory) | `sum` | [`cuda-slender`](primitives/peer-sum/impl/cuda-slender), [`cuda-tr-infer`](primitives/peer-sum/impl/cuda-tr-infer) |
 | [Wide residual](primitives/wide-residual/SPEC.md) (Mistral Large 5: streams with learned weights that do not depend on the token) | `read`, `write`, `write_read`, `read_rows` | [`cpu-tr-infer`](primitives/wide-residual/impl/cpu-tr-infer), [`cuda-tr-infer`](primitives/wide-residual/impl/cuda-tr-infer), [`rocm-tr-infer`](primitives/wide-residual/impl/rocm-tr-infer), [`vulkan-tr-infer`](primitives/wide-residual/impl/vulkan-tr-infer), [`metal-tr-infer`](primitives/wide-residual/impl/metal-tr-infer) |
 
 `./lbb results` prints the recorded times of all of them, on an RTX PRO 6000, an RTX 4070, a
@@ -112,7 +113,8 @@ These are errors of one step on random inputs. What they do to a model's output 
 - On a GPU, calls of a few microseconds are often limited by how fast the CPU can launch them, not by
   the kernel.
 - With several GPUs, choose one with `--device N`. Each back end counts them its own way, and
-  `bench --save` records the name of the one used.
+  `bench --save` records the name of the one used. What runs on two at once takes 0 and 1, or `--device A,B`; its time
+  ends when both have finished.
 - CPU implementations run on as many threads as they start themselves. Pin them (`numactl`,
   `taskset`) for steady numbers.
 
