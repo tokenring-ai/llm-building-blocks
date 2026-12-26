@@ -1,0 +1,171 @@
+{
+ "implementation": "rocm-tr-infer",
+ "source_sha256": "8c0ecefda93ebdc12941faf8f91a234ac8c6333c62809b69ad995dfe7e8a73b3",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+  "driver": "HIP 7.14.60850"
+ },
+ "largest_error": {
+  "inject": {
+   "streams": 6.31776994017929e-08
+  },
+  "inject_norm": {
+   "streams": 1.4451154386714786e-07
+  },
+  "inject_conv": {
+   "history": 1.7619967291467023e-07,
+   "streams": 1.0827322852498001e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "inject",
+   "params": {
+    "m": 1,
+    "hc": 4,
+    "h": 5120
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.197,
+   "min_us": 3.196,
+   "max_us": 3.199
+  },
+  {
+   "op": "inject",
+   "params": {
+    "m": 16,
+    "hc": 4,
+    "h": 5120
+   },
+   "calls_per_batch": 4096,
+   "median_us": 8.48,
+   "min_us": 8.472,
+   "max_us": 8.562
+  },
+  {
+   "op": "inject",
+   "params": {
+    "m": 256,
+    "hc": 4,
+    "h": 5120
+   },
+   "calls_per_batch": 128,
+   "median_us": 287.229,
+   "min_us": 287.014,
+   "max_us": 287.403
+  },
+  {
+   "op": "inject",
+   "params": {
+    "m": 1024,
+    "hc": 4,
+    "h": 5120
+   },
+   "calls_per_batch": 32,
+   "median_us": 1233.722,
+   "min_us": 1233.483,
+   "max_us": 1234.198
+  },
+  {
+   "op": "inject_norm",
+   "params": {
+    "m": 1,
+    "hc": 4,
+    "h": 3072
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.236,
+   "min_us": 3.235,
+   "max_us": 3.238
+  },
+  {
+   "op": "inject_norm",
+   "params": {
+    "m": 16,
+    "hc": 4,
+    "h": 3072
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.106,
+   "min_us": 5.097,
+   "max_us": 5.11
+  },
+  {
+   "op": "inject_norm",
+   "params": {
+    "m": 256,
+    "hc": 4,
+    "h": 3072
+   },
+   "calls_per_batch": 512,
+   "median_us": 53.428,
+   "min_us": 53.027,
+   "max_us": 53.731
+  },
+  {
+   "op": "inject_norm",
+   "params": {
+    "m": 1024,
+    "hc": 4,
+    "h": 3072
+   },
+   "calls_per_batch": 32,
+   "median_us": 758.909,
+   "min_us": 758.42,
+   "max_us": 759.346
+  },
+  {
+   "op": "inject_conv",
+   "params": {
+    "m": 1,
+    "hc": 4,
+    "h": 2560,
+    "kernel": 4
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.114,
+   "min_us": 4.111,
+   "max_us": 4.115
+  },
+  {
+   "op": "inject_conv",
+   "params": {
+    "m": 16,
+    "hc": 4,
+    "h": 2560,
+    "kernel": 4
+   },
+   "calls_per_batch": 2048,
+   "median_us": 11.994,
+   "min_us": 11.973,
+   "max_us": 12.002
+  },
+  {
+   "op": "inject_conv",
+   "params": {
+    "m": 256,
+    "hc": 4,
+    "h": 2560,
+    "kernel": 4
+   },
+   "calls_per_batch": 512,
+   "median_us": 74.967,
+   "min_us": 71.515,
+   "max_us": 79.838
+  },
+  {
+   "op": "inject_conv",
+   "params": {
+    "m": 1024,
+    "hc": 4,
+    "h": 2560,
+    "kernel": 4
+   },
+   "calls_per_batch": 32,
+   "median_us": 868.63,
+   "min_us": 867.073,
+   "max_us": 870.344
+  }
+ ]
+}

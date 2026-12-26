@@ -1,0 +1,15 @@
+{
+  "name": "rocm-tr-infer",
+  "summary": "A group a row: scaled to a size of 1 and added to another one in one pass, kept in registers",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 2c49521da, crates/tr-model/src/hip/kernels.hip: tple_inputs, tple_act_m (here gate) and tple_finish (add), each a group of 256 threads for a row, launched as there. Kept: the formulas and one launch for each operation. Changed, after cuda-tr-infer of this primitive: inputs and add are one kernel; a thread reads four columns at a time, more of them at once if the row is wide, and keeps them in registers, where the original read them again after the sum; the sum over a wave goes through its registers and only that over the waves through shared memory; a group has as many threads as the width needs; the division by sqrt(hidden), which the original leaves to the matrix product before it, is part of inputs; 1 + tanh(u) is 2 / (1 + exp(-2 u)). Left out: other activations. On a Radeon 8060S, microseconds, original against this: inputs of 1, 16 and 256 tokens 2.7, 6.3 and 74 against 2.1, 2.7 and 33; gate of 1 and 1024 tokens 2.1 and 6.3 against 2.0 and 5.2; add of 1, 256 and 1024 tokens 3.7, 9.5 and 28 against 2.4, 7.6 and 23, of 64 tokens of 3000 5.8 against 3.6; errors of the same size. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "inputs": {},
+    "gate": {},
+    "add": {}
+  }
+}

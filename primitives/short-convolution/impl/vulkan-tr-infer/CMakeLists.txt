@@ -1,0 +1,7 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  foreach(name causal inside)
+    lbb_vulkan_shader(${name}0 conv_${name}.comp)
+    lbb_vulkan_shader(${name}1 conv_${name}.comp -DODD)
+  endforeach()
+endif()

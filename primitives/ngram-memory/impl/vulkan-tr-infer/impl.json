@@ -1,0 +1,15 @@
+{
+  "name": "vulkan-tr-infer",
+  "summary": "A workgroup a stream of a token: all sums in one pass over its row, kept in registers; one dispatch for one token, two for more",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3 and subgroups of 32 (NVIDIA, AMD from RDNA)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 2c49521da, crates/tr-model/src/vulkan/ngram_inject.comp (inject_norm; inject is the same without its bias, norm and offset, as in cuda-tr-infer) and vulkan/ple.comp with operation 0 of vulkan/elem.comp, five dispatches, here inject_conv. Kept: the formulas, a workgroup for each stream of each token, and the four sums of inject_norm in one pass. Changed: an invocation reads four columns at a time, all it has at once, and keeps them in registers; sums go through subgroups instead of eight rounds with a barrier each; for one token inject_conv is one dispatch, which filters and moves the history on as well; for more it leaves two numbers a stream, from which the filter makes the normed rows that it needs, where the original stores them; an invocation of the filter has 12 tokens of 4 channels and writes the new history itself, so that there are two dispatches (three if the history has more than 12 rows); inverse square roots are refined by a step and the sigmoid is computed in more than float32, as Vulkan promises little of either; sign(0) is a parameter; live is uint8. Left out: the products with matrices, and the copies of the history that let a rejected draft be taken back. Microseconds, original against this: on an RTX 4070 inject_norm of 1, 256 and 1024 tokens (h 3072) 7.8, 62 and 407 against 5.9, 59 and 354, inject_conv of 1, 16, 256 and 1024 tokens (h 2560) 22, 27, 171 and 1046 against 9.0, 14, 62 and 411; on a Radeon 8060S 7.3, 85 and 1025 against 3.3, 48 and 763, and 22, 26, 399 and 2341 against 4.1, 9.9, 59 and 871. One dispatch for one token pays on the Radeon (4.1 against 6.1) and not on the RTX 4070, where it takes as long as two up to an h of 2560 and longer above, so there wider rows take two. Errors of the same size. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "inject": {"m": {"max": 65535}, "hc": {"max": 65535}},
+    "inject_norm": {"m": {"max": 65535}, "hc": {"max": 65535}},
+    "inject_conv": {"m": {"max": 65535}, "hc": {"max": 65535}}
+  }
+}

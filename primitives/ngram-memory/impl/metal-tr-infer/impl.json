@@ -1,0 +1,15 @@
+{
+  "name": "metal-tr-infer",
+  "summary": "A threadgroup a stream of a token: all sums in one pass over its row, kept in registers; one dispatch for one token, three for more",
+  "backend": "metal",
+  "requires": "an Apple M1 or later (GPU family Apple7) and macOS 14",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 2c49521da, crates/tr-model/src/metal/latent_attention.metal: eng_gate_value (inject) and pl_eng_inject (inject_norm), and metal/legacy.metal: ple_gate, ple_conv, ple_hist_stage and ple_hist_store, four dispatches, here inject_conv. Kept: the formulas and, of eng_gate_value, a threadgroup for each stream of each token. Changed: inject_norm is one dispatch of such threadgroups, where the original has a dispatch for each live token whose threadgroup takes the streams one after the other; a thread reads four columns at a time, all it has at once, and keeps them in registers; sums go through SIMD groups, and through threadgroup memory once for all four; for one token inject_conv is one dispatch, which filters and moves the history on as well; for more it leaves two numbers a stream, from which the filter makes the normed rows that it needs, where the original stores them; the filter reads four channels at a time, and the history needs one dispatch instead of two; sign(0) is a parameter; live is uint8. Left out: the products with matrices, several sequences in a batch, and the copies of the history that let a rejected draft be taken back. On an M5 Ultra, microseconds, original against this: inject of 1, 256 and 1024 tokens (h 5120) 14, 48 and 263 against 5.5, 36 and 254; inject_norm of 1 and 16 tokens (h 3072) 65 and 1044 against 5.5 and 6.6; inject_conv of 1, 16, 256 and 1024 tokens (h 2560) 56, 50, 84 and 302 against 7.5, 15, 42 and 128; for one token in separate dispatches it takes 13; errors of the same size. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "inject": {"h": {"max": 32768}},
+    "inject_norm": {"h": {"max": 32768}},
+    "inject_conv": {"h": {"max": 32768}}
+  }
+}

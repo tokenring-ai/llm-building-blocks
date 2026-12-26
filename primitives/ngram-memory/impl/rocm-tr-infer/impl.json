@@ -1,0 +1,15 @@
+{
+  "name": "rocm-tr-infer",
+  "summary": "A group a stream of a token: all sums in one pass over its row, kept in registers; one launch for one token, three for more",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 2c49521da, crates/tr-model/src/hip/ngram_inject.hip (inject_norm; inject is the same without its bias, norm and offset, as in cuda-tr-infer) and hip/kernels.hip: hc_rmsnorm, ple_gate, ple_conv and ple_history, five launches, here inject_conv. Kept: the formulas, a group for each stream of each token, and the four sums of inject_norm in one pass. Changed: a thread reads four columns at a time, all it has at once, and keeps them in registers; a sum over a wave goes through its registers and only that over the waves through shared memory, once for all four; for one token inject_conv is one launch, which filters and moves the history on as well; for more it leaves two numbers a stream, from which the filter makes the normed rows that it needs, where the original stores them; the filter reads four channels at a time, and there are three launches instead of five; sign(0) is a parameter; live is uint8. Left out: the products with matrices. On a Radeon 8060S, microseconds, original against this: inject_norm of 1, 256 and 1024 tokens (h 3072) 6.4, 97 and 936 against 3.2, 52 and 760; inject_conv of 1, 16, 256 and 1024 tokens (h 2560) 20, 30, 443 and 2323 against 4.1, 12, 71 and 870; for one token in separate launches it takes 6.6; errors of the same size. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "inject": {},
+    "inject_norm": {},
+    "inject_conv": {}
+  }
+}

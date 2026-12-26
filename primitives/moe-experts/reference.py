@@ -139,4 +139,23 @@ def experts_f16(p, t):
     return {"y": y}
 
 
-OPS = {"route": route, "experts": experts, "experts_quant": experts_quant, "experts_f16": experts_f16}
+NO_SHARED, SHARED, GATED_SHARED = range(3)  # the parameter `shared` of step
+
+
+def share(p, t):
+    """[m]: what each token's `shared` row is multiplied by."""
+    return sigmoid(t["x"] @ t["shared_gate"]) if p["shared"] == GATED_SHARED else np.ones(p["m"])
+
+
+def output(p, t, idx, weight):
+    """`y` of step for these picks and weights."""
+    y = experts(p, {**t, "idx": idx, "weight": weight})["y"]
+    return y + share(p, t)[:, None] * t["shared"] if p["shared"] else y
+
+
+def step(p, t):
+    picks = route(p, {"logits": t["x"] @ t["router"].reshape(p["n"], p["h"]).T, "bias": t["bias"]})
+    return {**picks, "y": output(p, t, **picks)}
+
+
+OPS = {"route": route, "experts": experts, "experts_quant": experts_quant, "experts_f16": experts_f16, "step": step}

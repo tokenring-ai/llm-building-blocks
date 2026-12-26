@@ -1,0 +1,14 @@
+{
+  "name": "cuda-fused",
+  "summary": "One launch for a step of the Markov head (lookup, product, logits, first maximum, confidence) and one for an argmax: blocks agree on the maximum by a 64-bit atomic; up to 16 sequences share a pass over the weights on tensor cores",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from compute capability 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The joined kernels are new, written for this repository. tr-infer (MIT) at commit 2c49521dad2e6221e0c798545135eff711d1c275 runs a step of the Markov head as six kernels in crates/tr-model/src/cuda: k_dspark_gather_w1, k_dspark_add_bias and k_dspark_conf of nvfp4_resident_chain.cuh, a projection of ggml_rows.cu, and dense_argmax_blocks and dense_argmax_reduce of nvfp4_decode_gemv.cuh. The operations, their order and the choice of the first maximum are from there; the agreement of the blocks by an atomic maximum, the shared pass over W2 and the products are not. Differences: with Q8_0 weights tr-infer rounds the rows of W1 to 8 bits, this does not; a not finite logit is skipped there. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "markov": {"format": {"values": [8, 30]}, "r": {"max": 1024, "multiple_of": 32}, "b": {"max": 65535}},
+    "argmax": {"m": {"max": 65535}}
+  }
+}

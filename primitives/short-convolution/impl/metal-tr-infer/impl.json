@@ -1,0 +1,16 @@
+{
+  "name": "metal-tr-infer",
+  "summary": "One dispatch for any number of tokens: a thread has 4 channels of 8 tokens, asks for all their inputs at once and keeps them in registers",
+  "backend": "metal",
+  "requires": "an Apple M1 or later (GPU family Apple7) and macOS 14",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT) at 2c49521da, crates/tr-model/src/metal/kernels.metal: conv_silu_rows (silu), which goes back to metal-columns of scaled-convolution in this repository, and shortconv_rows (gated). Kept: the formulas, the order of the sum, and that in silu a thread has several tokens of four channels and the first of them moves the history on. Changed: arrays are indexed by constants of the compiler only, without which they leave the registers; gated has the same form, where the original goes through all tokens in order with a thread to a channel; silu_bf16 rounds inside, where the original rounds in dispatches before and after. New: block, after cuda-tr-infer of this primitive. Left out: several sequences in a dispatch, copies of the history that let a rejected draft be taken back. On an M5 Ultra, microseconds, original against this: silu of 1, 16 and 512 tokens of 8192 channels 5.3, 12 and 29 against 3.9, 4.5 and 17, of 2048 tokens of 12288 channels 185 against 189; silu_bf16 of 512 tokens 70 against 19; gated of 1 and 512 tokens 4.5 and 294 against 3.9 and 10; errors of the same size. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "silu": {"taps": {"min": 2, "max": 8}},
+    "silu_bf16": {"taps": {"min": 2, "max": 8}},
+    "gated": {"taps": {"min": 2, "max": 8}},
+    "block": {"taps": {"min": 1, "max": 8}}
+  }
+}

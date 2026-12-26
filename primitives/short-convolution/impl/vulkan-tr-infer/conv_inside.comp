@@ -1,0 +1,47 @@
+#version 460
+// `block`: weights of each token, inside its block of tokens. -DODD: `group` is no multiple of 4, so that 4 channels may be of several groups.
+#extension GL_GOOGLE_include_directive : require
+#include "conv.glsl"
+layout(push_constant) uniform Push {
+    uint m, channels, group, sides, side;
+} p;
+layout(set = 0, binding = 0) readonly buffer X { ROW x[]; };              // [m][channels]
+layout(set = 0, binding = 1) readonly buffer Weight { ROW weight[]; };    // [sides][TAPS][channels], by lag
+layout(set = 0, binding = 2) readonly buffer Own { float own[]; };        // [m][sides][TAPS][channels / group], by lag
+layout(set = 0, binding = 3) readonly buffer Segment { int segment[]; };  // [m]
+layout(set = 0, binding = 4) writeonly buffer Y { ROW y[]; };             // [m][channels]
+
+void main() {
+    const uint n = p.channels, c = gl_GlobalInvocationID.x * 4, t0 = gl_WorkGroupID.y * TOKENS, tokens = min(TOKENS, p.m - t0);
+    if (c >= n) return;
+    const uvec4 near = min(c + uvec4(0, 1, 2, 3), uvec4(n - 1)), of = near / p.group;
+    const vec4 there = vec4(lessThan(c + uvec4(0, 1, 2, 3), uvec4(n)));
+    const uint groups = n / p.group;
+    vec4 now[BEFORE + TOKENS], w[TAPS], more[TOKENS * TAPS];
+    int block[BEFORE + TOKENS];
+    EACH(i, BEFORE + TOKENS) {
+        const uint t = max(t0 + i, BEFORE) - BEFORE;  // one before the first token is read as the first, but not used
+        if (t < p.m) {
+            now[i] = READ(x, t * n);
+            block[i] = segment[t];
+        }
+    }
+    EACH(lag, TAPS) w[lag] = READ(weight, (p.side * TAPS + lag) * n);
+    EACH(t, TOKENS) if (t < tokens) EACH(lag, TAPS) {
+        const uint row = (((t0 + t) * p.sides + p.side) * TAPS + lag) * groups;
+#ifdef ODD
+        more[t * TAPS + lag] = vec4(own[row + of.x], own[row + of.y], own[row + of.z], own[row + of.w]);
+#else
+        more[t * TAPS + lag] = vec4(own[row + of.x]);
+#endif
+    }
+    EACH(t, TOKENS) if (t < tokens) {
+        vec4 sum = vec4(0.0);
+        bool same = true;
+        EACH(lag, TAPS) {
+            same = same && t0 + t >= lag && block[BEFORE + t - lag] == block[BEFORE + t];
+            sum = same ? fma(w[lag] + more[t * TAPS + lag], now[BEFORE + t - lag], sum) : sum;
+        }
+        WRITE(y, (t0 + t) * n, sum);
+    }
+}

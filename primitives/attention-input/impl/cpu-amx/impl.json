@@ -1,0 +1,13 @@
+{
+  "name": "cpu-amx",
+  "summary": "One thread: AVX-512 row by row for a few tokens; for more AMX-BF16 tiles for all four types, the activations made tiles once for the three matrices",
+  "backend": "cpu",
+  "requires": "x86-64 Linux with AVX-512F, BW, DQ, VL, VBMI and BF16; batches need AMX-BF16 to be fast",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository, from kernels of its own (MIT, same author): a few tokens from quantized-matmul/cpu-avx512, float-quant-matmul/cpu-avx512 and dense-matmul/cpu-tr-infer (which has its rows from tr-infer's crates/tr-kernels/src/smallgemm.rs), the tiles from float-quant-matmul/cpu-amx, whose three bfloat16 an activation are from there too. New here: Q8_0 and Q4_K without rounding on the same tiles, their codes as bfloat16 and the scales applied to the sums of 32 columns; the activations normed while they are made tiles, once for the three matrices; the norms and the rotation in vectors, with the arithmetic of rmsnorm in tr-infer's crates/tr-kernels/src/elem.rs and of RopeTable::apply in rope.rs (at 2c49521, MIT), which computes the angles anew for every head. The block layouts and Q4_K's scale unpacking follow ggml (MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "prepare": {"type": {"values": [8, 12, 30, 100]}}
+  }
+}

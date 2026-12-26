@@ -1,0 +1,147 @@
+#version 460
+// A workgroup takes one stream of one token and goes over its row once. An invocation asks for all of its columns at once and keeps
+// them in registers while the workgroup adds up the four sums that the gate and the norms need, and then writes. For one token that is
+// all of inject_conv, too: the filter then sees nothing but the history and the token itself. For more tokens it leaves two numbers a
+// stream in `scales`, the gate and the gate over the size of the gated value.
+//
+// Needs subgroups of 32. Dispatch (hc, m, 1).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint GROUP = 64;   // a multiple of 32, at most 1024
+#define GROUP_COLUMNS GROUP
+#include "ngram.glsl"
+layout(constant_id = 1) const uint V = 1;        // ceil(h / (4 GROUP)): vec4 of a row that an invocation has
+layout(constant_id = 2) const bool KEEP = true;  // they stay in registers; else they are read twice
+layout(constant_id = 3) const uint KIND = 0;     // 0 inject, 1 inject_norm, 2 only `scales`, 3 all of inject_conv for one token
+layout(constant_id = 4) const uint K = 4;        // taps
+layout(constant_id = 5) const uint DILATION = 3;
+layout(push_constant) uniform Push {
+    uint m, hc, h, zero_sign;
+    float eps;
+} p;
+layout(set = 0, binding = 0) buffer Streams { ROW streams[]; };              // [m][hc][h]
+layout(set = 0, binding = 1) readonly buffer Key { ROW key[]; };             // [m][hc][h]
+layout(set = 0, binding = 2) readonly buffer Value { ROW value[]; };         // [m][h]
+layout(set = 0, binding = 3) readonly buffer Live { uint live[]; };          // [m] bytes, for the kinds 0 and 1
+layout(set = 0, binding = 4) readonly buffer KeyNorm { ROW key_norm[]; };    // [hc][h]
+layout(set = 0, binding = 5) readonly buffer QueryNorm { ROW query_norm[]; };  // [hc][h]
+layout(set = 0, binding = 6) readonly buffer KeyBias { ROW key_bias[]; };    // [hc][h], for 1
+layout(set = 0, binding = 7) readonly buffer ValueBias { ROW value_bias[]; };  // [h], for 1
+layout(set = 0, binding = 8) readonly buffer Gain { ROW gain[]; };           // [h], value_gain, for 1; [hc][h], conv_norm, for 3
+layout(set = 0, binding = 9) readonly buffer Offset { ROW offset[]; };       // [hc][h], for 1
+layout(set = 0, binding = 10) writeonly buffer Scales { vec2 scales[]; };    // [m][hc], for 2
+layout(set = 0, binding = 11) readonly buffer Weight { float weight[]; };    // [hc][h][K], for 3
+layout(set = 0, binding = 12) buffer History { ROW history[]; };             // [(K - 1) DILATION][hc][h], for 3
+
+const uint PAST = (K - 1) * DILATION, SPAN = GROUP * 4;
+const bool PLAIN = KIND == 0, NORMED = KIND == 1, ONE = KIND == 3;
+const bool EARLY = ONE && KEEP && PAST <= 12;  // the history is asked for with the rest
+const uint OWN = KEEP ? V : 1;
+
+shared vec4 by_subgroup[GROUP / 32];
+
+float over_root(float a, float b) {  // a / sqrt(b); Vulkan's inversesqrt may be off in the last digits
+    const float r = inversesqrt(b);
+    return a * fma(0.5 * r, fma(-b * r, r, 1.0), r);
+}
+// An error in the gate goes into a whole row, so this rounds only at the end: e^-z = 2^k (one + rest), and the first quotient is
+// corrected by what the sum and the division lost.
+float sigmoid(float z) {
+    z = clamp(z, -87.0, 87.0);
+    const float k = roundEven(z * -1.44269504);
+    float f = fma(k, -0.693145751953125, -z);
+    f = fma(k, -1.42860677e-6, f);
+    precise float e = fma(f, 1.0 / 5040.0, 1.0 / 720.0);
+    e = fma(e, f, 1.0 / 120.0);
+    e = fma(e, f, 1.0 / 24.0);
+    e = fma(e, f, 1.0 / 6.0);
+    e = fma(e, f, 0.5);
+    e = fma(e * f, f, f);  // e^f - 1
+    const float power = uintBitsToFloat(uint(int(k) + 127) << 23);
+    precise float one = 1.0 + e, rest = e - (one - 1.0), big = one * power;
+    precise float sum = 1.0 + big, most = max(1.0, big), lost = min(1.0, big) - (sum - most) + rest * power;
+    const float q = 1.0 / sum;
+    return fma(q, fma(-q, sum, 1.0) - q * lost, q);
+}
+
+vec4 xs[OWN], vs[OWN], gains[OWN], offsets[OWN], ws[ONE ? OWN * K : 1], rows[EARLY ? OWN * PAST : 1];
+vec4 sums = vec4(0.0);  // x * x, k * k, x * k * w, v * v
+
+// The four columns of d, if `there`; else others, that are not used: a branch would wait.
+void load(uint i, uint d, bool there) {
+    const uint token = gl_WorkGroupID.y, own = gl_WorkGroupID.x * p.h + d, at = token * p.hc * p.h + own, left = p.h - d;
+    vec4 x = READ(streams, at, left), k = READ(key, at, left), v = READ(value, token * p.h + d, left);
+    const vec4 w = READ(key_norm, own, left) * READ(query_norm, own, left);
+    if (NORMED) {
+        k += READ(key_bias, own, left);
+        v += READ(value_bias, d, left);
+        gains[i] = READ(gain, d, left);
+        offsets[i] = READ(offset, own, left);
+    }
+    if (ONE) {
+        gains[i] = READ(gain, own, left);
+        EACH(j, 4) EACH(t, K) ws[i * K + t][j] = weight[(own + min(j * STEP, left - 1)) * K + t];
+        if (EARLY) EACH(t, PAST) rows[i * PAST + t] = READ(history, t * p.hc * p.h + own, left);
+    }
+    xs[i] = x;
+    vs[i] = v;
+    if (there) sums += vec4(dot(x, x), dot(k, k), dot(x * w, k), PLAIN ? 0.0 : dot(v, v));
+}
+
+// The filter for one token, and the history moved on. `seen`: the token's own row.
+vec4 filter_one(uint i, uint d, vec4 seen) {
+    const uint own = gl_WorkGroupID.x * p.h + d, wide = p.hc * p.h, left = p.h - d;
+    vec4 sum = ws[i * K + K - 1] * seen;
+    if (EARLY) {
+        EACH(t, K - 1) sum = fma(ws[i * K + t], rows[i * PAST + t * DILATION], sum);
+        EACH(t, PAST) WRITE(history, t * wide + own, left, t + 1 < PAST ? rows[i * PAST + min(t + 1, PAST - 1)] : seen);
+    } else {
+        EACH(t, K - 1) sum = fma(ws[i * K + t], READ(history, t * DILATION * wide + own, left), sum);
+        for (uint t = 0; t + 1 < PAST; ++t) WRITE(history, t * wide + own, left, READ(history, (t + 1) * wide + own, left));
+        WRITE(history, (PAST - 1) * wide + own, left, seen);
+    }
+    return sum;
+}
+
+void write_row(uint i, uint d, float gate, float by) {
+    vec4 r;
+    if (PLAIN) r = fma(vec4(gate), vs[i], xs[i]);
+    else if (NORMED) r = fma(by * vs[i] * gains[i], gate + offsets[i], xs[i]);
+    else r = xs[i] + fma(vec4(gate), vs[i], silu(filter_one(i, d, by * vs[i] * gains[i])));
+    WRITE(streams, (gl_WorkGroupID.y * p.hc + gl_WorkGroupID.x) * p.h + d, p.h - d, r);
+}
+
+void main() {
+    const uint id = FIRST(gl_LocalInvocationIndex), h = p.h, token = gl_WorkGroupID.y;
+    if (KIND < 2 && (live[token / 4] >> token % 4 * 8 & 255) == 0) return;
+    if (KEEP) {
+        EACH(i, V) load(i, id + i * SPAN < h ? id + i * SPAN : 0, id + i * SPAN < h);
+    } else {
+        for (uint d = id; d < h; d += SPAN) load(0, d, true);
+    }
+    sums = subgroupAdd(sums);
+    if (GROUP > 32) {
+        if (subgroupElect()) by_subgroup[gl_SubgroupID] = sums;
+        barrier();
+        sums = subgroupAdd(gl_SubgroupInvocationID < GROUP / 32 ? by_subgroup[min(gl_SubgroupInvocationID, GROUP / 32 - 1)] : vec4(0.0));
+    }
+    const vec4 mean = sums / float(h);
+    const float match = over_root(over_root(over_root(sums.z, mean.x + p.eps), mean.y + p.eps), float(h));
+    const float size = max(abs(match), 1e-6), root = over_root(size, size);
+    const float gate = sigmoid(match > 0.0 ? root : match < 0.0 ? -root : p.zero_sign != 0 ? root : 0.0);
+    const float by = PLAIN ? 0.0 : NORMED ? over_root(1.0, mean.w + p.eps) : over_root(gate, gate * gate * mean.w + p.eps);
+    if (KIND == 2) {
+        if (gl_LocalInvocationIndex == 0) scales[token * p.hc + gl_WorkGroupID.x] = vec2(gate, by);
+        return;
+    }
+    if (KEEP) {
+        EACH(i, V) if (id + i * SPAN < h) write_row(i, id + i * SPAN, gate, by);
+    } else {
+        for (uint d = id; d < h; d += SPAN) {
+            load(0, d, false);
+            write_row(0, d, gate, by);
+        }
+    }
+}

@@ -33,14 +33,22 @@ BLOCKS = {
 # among them, and errors of the first are multiplied by the slope of the silu and by `up x`.
 # experts_quant is judged by what its roundings leave open (quant_error below).
 # experts_f16 likewise (f16_error). Its first implementation reaches 6e-7: the float16 tensor cores' additions cut digits off.
-BOUNDS = {"route": {"idx": 4e-7, "weight": 3e-7}, "experts": {"y": 3e-6}, "experts_quant": {"y": 3e-7}, "experts_f16": {"y": 2e-6}}
-BENCH_PARAMS = ("m", "n", "k", "h", "ffn", "type", "bits", "group", "act", "score")  # what tells the benchmark's rows apart
+# step: idx and weight in the units of step_errors, where the rounding of the logits counts (below); y as in experts.
+BOUNDS = {
+    "route": {"idx": 4e-7, "weight": 3e-7},
+    "experts": {"y": 3e-6},
+    "experts_quant": {"y": 3e-7},
+    "experts_f16": {"y": 2e-6},
+    "step": {"idx": 1e-7, "weight": 3e-7, "y": 3e-6},
+}
+BENCH_PARAMS = ("m", "n", "k", "h", "ffn", "type", "bits", "group", "act", "score", "shared")  # what tells the benchmark's rows apart
 
 TINY = float(np.finfo(np.float32).tiny)
 
 # The parameter `data`: how the inputs are drawn.
 RANDOM, TIES, NEAR_TIES, ALL_EQUAL, WIDE, SATURATED, SMALL, RULED_OUT = range(8)  # of route: the logits
 ROUTED, SAME, LADDER, ABSENT, REPEATED = range(5)  # of experts: which expert each token takes
+TWINS, NEIGHBOURS = 5, 6  # of step, beside ROUTED, SAME and LADDER: pairs of equal experts, and of almost equal ones
 
 
 def blocks(type, rows, cols, spread, rng):
@@ -213,6 +221,36 @@ def picks(p, rng):
     return idx
 
 
+def router(p, t, rng):
+    """The router's inputs of step. Changes `x` where the tokens have to be told apart."""
+    m, n, h, data, x = p["m"], p["n"], p["h"], p["data"], t["x"]
+    w = rng.normal(0, 1.5 / h**0.5, (n, h)) + rng.normal(0, 0.3 / h**0.5, h)
+    bias = rng.normal(0, 0.05, n) if p["biased"] else np.zeros(n)
+    if p["spread"]:
+        w[:, h // 3] /= p["peak"]  # routers have learnt to live with their model's huge column
+    if data != LADDER:  # logits within some tens, as trained routers have them: no score that is taken leaves float32's range
+        w *= min(1.0, 30 / abs(x @ w.T).max(initial=1.0))
+    if data == SAME:  # the bias alone decides: every token takes the last k experts, the last one first
+        bias = np.maximum(np.arange(n) - (n - p["k"]) + 1, 0) * 2.0
+    elif data == LADDER:  # expert e is taken by e tokens: each has a column that only its token has
+        assert p["k"] == 1 and m == n * (n - 1) // 2 and n <= h
+        size = np.abs(x).max(axis=1) + 1
+        x[:, :n], w[:, :n] = 0, 40 * np.eye(n)
+        x[np.arange(m), rng.permutation(np.repeat(np.arange(n), np.arange(n)))] = size
+    elif data in (TWINS, NEIGHBOURS):
+        a, b = rng.permutation(n)[: n // 2 * 2].reshape(2, -1)
+        w[a], bias[a] = w[b], bias[b]
+        if data == NEIGHBOURS:  # the last places of all weights differ
+            w = w.astype(np.float32)
+            w[a] = np.nextafter(w[a], rng.choice(np.float32([-9, 9]), (len(a), h)))
+    r = {"router": w.astype(np.float32), "bias": bias.astype(np.float32)}
+    if p["shared"]:
+        r["shared"] = (rng.normal(0, 0.3, x.shape) * (np.abs(x).mean(axis=1, keepdims=True) + 0.1)).astype(np.float32)
+    if p["shared"] == REF["GATED_SHARED"]:
+        r["shared_gate"] = (rng.normal(0, 1, h) / h**0.5 / np.where(np.arange(h) == h // 3, p["peak"], 1)).astype(np.float32)
+    return r
+
+
 def tensors(op, p, rng):
     m, n, k = p["m"], p["n"], p["k"]
     if op == "route":
@@ -249,11 +287,15 @@ def tensors(op, p, rng):
     if m > 2:
         x[m // 3] = 0
         x[m - 1, : h // 2] = 0
-    weight = rng.exponential(1, (m, k))
-    weight /= weight.sum(axis=1, keepdims=True)
-    if p.get("ties"):
-        x = tie(x.shape, rng)
-    t = {"idx": picks(p, rng).astype(np.int32), "weight": weight.astype(np.float32), "x": x.astype(np.float32)}
+    if op == "step":
+        t = {"x": x.astype(np.float32)}
+        t.update(router(p, t, rng))
+    else:
+        weight = rng.exponential(1, (m, k))
+        weight /= weight.sum(axis=1, keepdims=True)
+        if p.get("ties"):
+            x = tie(x.shape, rng)
+        t = {"idx": picks(p, rng).astype(np.int32), "weight": weight.astype(np.float32), "x": x.astype(np.float32)}
     for name, rows, cols in (("gate", ffn, h), ("up", ffn, h), ("down", h, ffn))[1 if p.get("act") else 0 :]:
         t.update(integer_weights(p, name, n, rows, cols, rng) if type >= AWQ else weights(type, name, n, rows, cols, spread, rng))
     if op == "experts_quant":
@@ -276,6 +318,8 @@ def errors(op, p, inputs, got, want):
         return {"y": quant_error(p, inputs, got["y"])}
     if op == "experts_f16":
         return {"y": f16_error(p, inputs, got["y"])}
+    if op == "step":
+        return step_errors(p, inputs, got)
     logits, bias, idx = inputs["logits"].astype(np.float64), inputs["bias"].astype(np.float64), got["idx"]
     score = REF["scores"](p, logits)
     if not all(choice_ok(p["n"], *row) for row in zip(idx, logits)):
@@ -398,6 +442,43 @@ def choice_error(idx, score, bias, logits):
     return worst
 
 
+def step_errors(p, t, got):
+    """The picks, their weights, and `y` for the picks and weights that came out, each judged by itself.
+
+    The logits are a matrix product here, so they have an error of their own: of r times A = sum over j of |router[e][j] x[t][j]|,
+    if r is the relative error of a float32 sum. `idx` and `weight` are given as that r, the relative error that every logit,
+    score and sum would need to explain them. Scores answer to an error of a logit by their derivative."""
+    t = {name: v.astype(np.float64) if v.dtype.kind == "f" else v for name, v in t.items()}
+    x, w, idx = t["x"], t["router"].reshape(p["n"], p["h"]), got["idx"]
+    logits, bias = x @ w.T, t["bias"]
+    if not all(choice_ok(p["n"], *row) for row in zip(idx, logits)):
+        return {"idx": float("inf"), "weight": float("inf"), "y": float("inf")}
+    size = abs(x) @ abs(w).T
+    score = REF["scores"](p, logits)
+    if p["score"] == SIGMOID:
+        moved = (1 - score) * size  # d ln(score) for an r of 1
+    else:
+        moved = (1 - 2 * score) * size + (score * size).sum(axis=1, keepdims=True)  # its own term counts 1 - score times
+    unit = np.maximum(score * (1 + moved) + abs(bias), TINY)
+    worst = 0.0
+    for token, picks in enumerate(idx.astype(np.int64)):
+        choice, left = score[token] + bias, np.ones(p["n"], bool)
+        for e in picks:
+            left[e] = False
+            # Experts whose products with the token are all the same have equal logits however they are added up: the lower one first.
+            rivals = np.flatnonzero(left[:e] & (bias[:e] == bias[e]) & (logits[token, :e] == logits[token, e]))
+            if any((w[i] * x[token] == w[e] * x[token]).all() for i in rivals):
+                return {"idx": float("inf"), "weight": float("inf"), "y": float("inf")}
+            over = (choice - choice[e] - TINY) / (unit[token] + unit[token, e])
+            worst = max(worst, float(over[left].max(initial=0.0)))
+    right, own = REF["weights"](p, score, idx), np.take_along_axis(moved, idx.astype(np.int64), axis=1)
+    if p["norm"]:
+        own = own + (own * right).sum(axis=1, keepdims=True) / p["scale"]
+    off = abs(got["weight"].astype(np.float64) - right) / np.maximum(right * (1 + own), TINY)
+    y = REF["output"](p, t, idx, got["weight"].astype(np.float64))
+    return {"idx": worst, "weight": float(off.max()) if np.isfinite(off).all() else float("inf"), "y": relative(got["y"], y)}
+
+
 # (logits, bias, picks with k = 2, right?) for sigmoid scores: what errors() has to accept and to reject.
 VERDICTS = (
     ([0, 2, 1, -1], [0, 0, 0, 0], [1, 2], True),
@@ -429,7 +510,36 @@ def check_errors():
         assert (e <= BOUNDS["route"]["idx"]) == right, f"errors() misjudges {idx[0]} for logits {logits}, bias {bias}"
 
 
+# (router rows as numbers for the columns 0 and 1 of a token of ones, picks with k = 2, factors on the weights, on y, right?)
+STEP_VERDICTS = (
+    ([(2, 0), (0, 1), (1, 2), (0, 0)], [2, 0], (1, 1), 1, True),
+    ([(2, 0), (0, 1), (1, 2), (0, 0)], [0, 2], (1, 1), 1, False),  # not in descending order
+    ([(2, 0), (0, 1), (1, 2), (0, 0)], [2, 1], (1, 1), 1, False),  # a better one left out
+    ([(2, 0), (0, 1), (1, 2), (0, 0)], [2, 2], (1, 1), 1, False),
+    ([(2, 0), (0, 1), (1, 2), (0, 0)], [2, 0], (1, 1.00001), 1, False),
+    ([(2, 0), (0, 1), (1, 2), (0, 0)], [2, 0], (1, 1), 1.00001, False),
+    ([(2, 0), (2, 0), (0, 0), (0, 0)], [0, 1], (1, 1), 1, True),
+    ([(2, 0), (2, 0), (0, 0), (0, 0)], [1, 0], (1, 1), 1, False),  # equal rows: the lower expert first
+    ([(2, 0), (0, 2), (0, 0), (0, 0)], [1, 0], (1, 1), 1, True),  # equal sums of other products: either
+    ([(9e6, -9e6), (9e6, -8999999), (0, 0), (0, -9)], [0, 1], (1, 1), 1, True),  # a difference that such large products hide
+    ([(9e6, -9e6), (9e6, -8999000), (0, 0), (0, -9)], [0, 1], (1, 1), 1, False),
+)
+
+
+def check_step_errors():
+    p = {"m": 1, "n": 4, "k": 2, "h": 32, "ffn": 32, "type": Q8_0, "score": SOFTMAX, "norm": 1, "eps": 0.0, "scale": 1.0, "shared": 1}
+    none = np.zeros((4, 32, 34), np.uint8)
+    for rows, idx, factors, factor, right in STEP_VERDICTS:
+        t = {"router": np.pad(np.float32(rows), ((0, 0), (0, 30))), "bias": np.zeros(4, np.float32), "x": np.ones((1, 32), np.float32)}
+        t.update(gate=none, up=none, down=none, shared=np.ones((1, 32), np.float32))
+        idx = np.array([idx], np.int32)
+        weight = REF["weights"](p, REF["scores"](p, t["x"].astype(np.float64) @ t["router"].astype(np.float64).T), idx) * factors
+        e = step_errors(p, t, {"idx": idx, "weight": weight, "y": t["shared"] * factor})
+        assert all(e[k] <= BOUNDS["step"][k] for k in e) == right, f"step_errors() misjudges {idx[0]} for the router {rows}: {e}"
+
+
 check_errors()  # on import, so that every test run checks its own judge first
+check_step_errors()
 
 
 def route(m, n, k, score=SOFTMAX, data=RANDOM, **p):
@@ -448,6 +558,11 @@ def experts(type, m, n, k, h, ffn, data=ROUTED, spread=1.0, peak=100.0):
 def relu2(case, limit=16.0):
     """The same case with the clamped squared ReLU."""
     return case[0], {**case[1], "act": 1, "limit": limit}
+
+
+def step(type, m, n, k, h, ffn, score=SOFTMAX, shared=0, data=ROUTED, spread=1.0, peak=100.0, **p):
+    q = {**route(m, n, k, score, **p)[1], **experts(type, m, n, k, h, ffn, data, spread, peak)[1], "shared": shared}
+    return "step", q
 
 
 def experts_quant(m, n, k, h, ffn, data=ROUTED, spread=1.0, peak=100.0, ties=0):
@@ -505,6 +620,38 @@ def of_a_type(t, all=True):
         + [op(t, 20, 5, 2, 512, 512, ROUTED, s, v) for op in (experts, experts_f16) for s, v in ((0.0, 1.0), (0.5, 1e4), (2.0, 100.0))]
         + [op(t, 12, 5, 4, 2048, 768) for op in (experts, experts_f16)]
     )  # fmt: skip
+
+
+STEP_SIZES = {
+    Q4_K: ((256, 256), (768, 512), (256, 1280)),
+    Q6_K: ((256, 256), (768, 512), (256, 1280)),
+    Q8_0: ((32, 32), (96, 160), (1056, 32), (288, 544)),
+    NVFP4: ((32, 32), (96, 160), (1056, 32), (288, 544)),
+}
+
+
+def steps():
+    """The cases of `step`."""
+    c = []
+    for t, sizes in STEP_SIZES.items():
+        small = (256, 256) if t in (Q4_K, Q6_K) else (96, 64)
+        # narrow and odd sizes; k = n; one token
+        c += [step(t, m, n, k, h, f, i % 2, i % 3) for i, ((h, f), (m, n, k)) in enumerate(itertools.product(sizes, ((1, 1, 1), (1, 5, 5), (3, 6, 2), (40, 7, 3))))]
+        # every size of group from 0 to 35, and each side of a multiple of 8, 32 or 64
+        c += [step(t, 630, 36, 1, *small, SIGMOID, 1, LADDER)]
+        c += [step(t, m, 3, 2, *small, m % 2, m % 3, SAME) for m in (1, 2, 3, 4, 7, 8, 9, 31, 33, 63, 64, 65, 97, 129, 260)]
+        # every way to split a batch of a real router: few tokens to many
+        c += [step(t, m, 24, 4, 512, 256, m % 2, m % 3) for m in (1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24, 32, 48, 100, 300)]
+        # tokens and columns of about one size, and of very different ones
+        c += [step(t, m, 9, 2, 512, 512, SIGMOID, 1, ROUTED, s, v) for m in (1, 40) for s, v in ((0.0, 1.0), (0.5, 1e4), (2.0, 100.0))]
+        c += [step(t, m, 16, 8, 2048, 768, shared=2) for m in (1, 60)]
+        c += [step(t, m, 5, 2, 7168, 2048, SIGMOID, 1) for m in (1, 6)]
+    # the router: one expert to 512, few picks to all; ties and near-ties
+    c += [step(Q8_0, m, n, k, 96, 64, s, s) for s in (SOFTMAX, SIGMOID) for n, k in ((2, 1), (15, 15), (16, 3), (17, 16), (33, 32), (60, 60), (128, 8), (255, 8), (257, 6), (384, 16), (512, 8)) for m in (1, 9)]
+    c += [step(Q8_0, m, n, 8, 288, 64, s, 2, d) for s in (SOFTMAX, SIGMOID) for d in (TWINS, NEIGHBOURS) for n in (9, 60) for m in (1, 3, 100)]
+    c += [step(Q8_0, m, 60, 8, 96, 64, s, 0, norm=norm, biased=biased) for s in (SOFTMAX, SIGMOID) for norm in (0, 1) for biased in (0, 1) for m in (2, 21)]
+    # a whole layer of a real model
+    return c + [step(Q4_K, m, **QWEN3_30B) for m in (1, 16, 256)]
 
 
 TESTS = (
@@ -573,6 +720,7 @@ TESTS = (
     # the clamped squared ReLU
     + [relu2(case) for t in (MXFP4, FP8_ROW) for case in of_a_type(t, t == MXFP4)]
     + [relu2(op(t, m, 9, 4, 128, 256), 2.5) for op in (experts, experts_f16) for t in (FP8_EXPERT, FP8_BLOCK, *INTEGERS) for m in (1, 30)]
+    + steps()
 )  # fmt: skip
 
 BENCH = (
@@ -593,4 +741,6 @@ BENCH = (
     + [experts_f16(t, m, **QWEN3_30B) for t in (INTEGERS[0], INTEGERS[3], INTEGERS[4]) for m in (16, 256)]
     + [relu2(experts(MXFP4, m, **QWEN3_30B)) for m in (1, 16, 256)]
     + [relu2(experts_f16(MXFP4, m, **QWEN3_30B)) for m in (16, 256)]
+    + [step(t, m, **QWEN3_30B) for t in STEP_SIZES for m in (1, 4, 16, 256)]
+    + [step(t, m, **DEEPSEEK_V3, score=SIGMOID, shared=1) for t in (Q4_K, NVFP4) for m in (1, 32)]
 )

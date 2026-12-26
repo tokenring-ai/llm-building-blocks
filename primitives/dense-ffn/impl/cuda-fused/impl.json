@@ -1,0 +1,14 @@
+{
+  "name": "cuda-fused",
+  "summary": "Two launches for one token: norm, gate, up and activation in the first, down in the second. Five for a batch, on the tensor cores, with gate and up side by side in one launch",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from 9.0, and the fast kernels for batches with bfloat16 weights need 12.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 2c49521dad2e6221e0c798545135eff711d1c275 (MIT), files of crates/tr-model/src/cuda. One or two tokens with bfloat16 weights: nvfp4_shared.cuh (shared_front_t: norm-free front of a shared expert) and nvfp4_decode_small.cuh (the product with down), with shared_add joined to the latter. Changed: one more operation without the roundings, the norm, six activations, no replacing of numbers that are not finite, four pairs of rows a block for large matrices, and three and more tokens go to the tensor cores, where the original stays with this kernel up to eight. New here, for tr-infer runs these steps one after another: the front and down for one token with Q8_0, Q4_K and NVFP4 weights, and the batch in five launches. Their products are from this repository (MIT, same author): dense-matmul/cuda-tr-infer (bfloat16 tiles, from bf16_ptx_tma.cuh), quantized-matmul/cuda-tensor-core (Q8_0, Q4_K) and the tile shapes of float-quant-matmul/cuda-tensor-core (NVFP4), changed to multiply with two matrices in one launch. The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "ffn": {"type": {"values": [8, 12, 30, 100]}, "m": {"max": 21824}},
+    "ffn_bf16": {"type": {"values": [30]}, "m": {"max": 21824}}
+  }
+}

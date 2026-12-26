@@ -46,6 +46,11 @@ class Errors(unittest.TestCase):
         self.assertEqual(runner.error(got, want), 0.25)
 
 
+def alone():
+    """A good implementation whose reference reads no other primitive's, so that a copy of its directory is enough."""
+    return next(i for i in manifest.implementations(ROOT) if i.primitive == "sinkhorn")
+
+
 class Limits(unittest.TestCase):
     def test_outside(self):
         limits = {"hc": {"min": 1, "max": 8}, "h": {"multiple_of": 4}, "src_minor": {"values": [0]}}
@@ -61,7 +66,7 @@ class Manifests(unittest.TestCase):
 
     def problems_after(self, change):
         """The manifest problems of a good implementation's copy after change(directory)."""
-        good = manifest.implementations(ROOT)[0]
+        good = alone()
         with tempfile.TemporaryDirectory() as tmp:
             d = pathlib.Path(tmp) / "sinkhorn" / "impl" / good.name
             d.mkdir(parents=True)
@@ -137,7 +142,7 @@ class LossyManifests(unittest.TestCase):
     problems_after = Manifests.problems_after
 
     def test_an_incomplete_mark_is_reported(self):
-        good = manifest.implementations(ROOT)[0]
+        good = alone()
         op = next(iter(good.manifest["ops"]))
         bounds = good.module("cases").BOUNDS[op]
         whole = {"why": "x", "limit": {k: 0.1 for k in bounds}, "median_limit": 0.05}

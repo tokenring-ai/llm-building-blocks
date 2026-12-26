@@ -1,0 +1,40 @@
+#version 460
+// The filter for more than one token: an invocation has 4 channels of BLOCK tokens, as in short-convolution. Only the first block needs
+// the history, so the invocation that has read it also writes the new one.
+//
+// Dispatch (ceil(h / 256), hc, ceil(m / BLOCK)).
+#extension GL_GOOGLE_include_directive : require
+#include "ngram_conv.glsl"
+layout(constant_id = 2) const uint BLOCK = 12;  // at least PAST
+
+void main() {
+    const uint c = COLUMN, s = gl_WorkGroupID.y, t0 = gl_WorkGroupID.z * BLOCK, h = p.h, m = p.m;
+    if (c >= h) return;
+    const uint left = h - c, at = s * h + c, wide = p.hc * h, tokens = min(BLOCK, m - t0);
+    vec4 w[K], line[PAST + BLOCK], x[BLOCK], v[BLOCK];  // line: what the filter sees, first of the tokens before this block's
+    EACH(j, 4) EACH(i, K) w[i][j] = weight[(at + min(j * STEP, left - 1)) * K + i];
+    const vec4 unit = READ(norm, at, left);
+#define SEEN(t, of) (scales[(t) * p.hc + s].y * (of) * unit)
+    if (t0 == 0) EACH(i, PAST) line[i] = READ(history, i * wide + at, left);
+    else EACH(i, PAST) line[i] = SEEN(t0 + i - PAST, READ(value, (t0 + i - PAST) * h + c, left));
+    EACH(t, BLOCK) if (t < tokens) {
+        v[t] = READ(value, (t0 + t) * h + c, left);
+        x[t] = READ(streams, (t0 + t) * wide + at, left);
+    }
+    EACH(t, BLOCK) if (t < tokens) {
+        line[PAST + t] = SEEN(t0 + t, v[t]);
+        vec4 sum = w[K - 1] * line[PAST + t];
+        EACH(i, K - 1) sum = fma(w[i], line[t + i * DILATION], sum);
+        WRITE(streams, (t0 + t) * wide + at, left, x[t] + fma(vec4(scales[(t0 + t) * p.hc + s].x), v[t], silu(sum)));
+    }
+    if (t0 == 0) {
+        vec4 last[PAST];
+        EACH(i, PAST) {
+            const uint row = m + i;  // of the history and what the filter saw, one after the other
+            if (row < PAST) last[i] = READ(history, row * wide + at, left);
+            else last[i] = SEEN(row - PAST, READ(value, (row - PAST) * h + c, left));
+        }
+        // All are read before the first is written: with few tokens the new rows are old ones moved up.
+        EACH(i, PAST) WRITE(history, i * wide + at, left, last[i]);
+    }
+}

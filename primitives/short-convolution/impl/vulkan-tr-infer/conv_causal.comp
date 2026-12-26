@@ -1,0 +1,81 @@
+#version 460
+// `silu`, `silu_bf16` and `gated`. In a long batch an invocation goes on with the next TOKENS (TURNS is 2), so that fewer inputs are read
+// by two of them: dispatch (ceil(channels / 256), ceil(m / (TOKENS TURNS)), 1).
+// Only the first tokens need the history, so the invocation that has read it also writes the new one.
+#extension GL_GOOGLE_include_directive : require
+#include "conv.glsl"
+layout(constant_id = 1) const uint FORM = 0;  // 0 silu, 1 silu_bf16, 2 gated
+layout(constant_id = 2) const uint TURNS = 1;
+layout(push_constant) uniform Push {
+    uint m, channels;
+} p;
+layout(set = 0, binding = 0) readonly buffer In { ROW x[]; };             // [m][channels], or [m][3][channels] for `gated`
+layout(set = 0, binding = 1) buffer History { ROW history[]; };           // [TAPS - 1][channels], the oldest first
+layout(set = 0, binding = 2) readonly buffer Weight { float weight[]; };  // [channels][TAPS], the oldest first
+layout(set = 0, binding = 3) writeonly buffer Y { ROW y[]; };             // [m][channels]
+
+const uint WIDE = FORM == 2 ? 3 : 1;  // rows of a token in x
+
+vec4 round_bf16(vec4 v) {  // halves to even; stays float32
+    const uvec4 bits = floatBitsToUint(v);
+    return uintBitsToFloat((bits + 0x7fffu + (bits >> 16 & 1u)) & 0xffff0000u);
+}
+// z / (1 + e^-z). Vulkan lets exp(-z) be the more wrong the larger z is, and a quotient by more than a rounding.
+vec4 silu(vec4 z) {
+    const vec4 a = clamp(z, -87.0, 87.0), k = roundEven(a * -1.44269504);
+    vec4 f = fma(k, vec4(-0.693145751953125), -a);  // ln 2 in two parts, the first with few bits
+    f = fma(k, vec4(-1.42860677e-6), f);
+    vec4 e = fma(f, vec4(1.0 / 5040.0), vec4(1.0 / 720.0));
+    e = fma(e, f, vec4(1.0 / 120.0));
+    e = fma(e, f, vec4(1.0 / 24.0));
+    e = fma(e, f, vec4(1.0 / 6.0));
+    e = fma(e, f, vec4(0.5));
+    e = fma(e * f, f, f) + 1.0;
+    return z / fma(e, uintBitsToFloat(uvec4(ivec4(k) + 127) << 23), vec4(1.0));
+}
+
+void main() {
+    const uint n = p.channels, c = gl_GlobalInvocationID.x * 4, first = gl_WorkGroupID.y * TOKENS * TURNS;
+    if (c >= n) return;
+    const uvec4 near = min(c + uvec4(0, 1, 2, 3), uvec4(n - 1));
+    const vec4 there = vec4(lessThan(c + uvec4(0, 1, 2, 3), uvec4(n)));
+    // INPUT(t): a token's, as it goes into the sum and into the history. One rounding: nothing may be contracted with the product.
+#define INPUT(into, t)                                          \
+    {                                                           \
+        const uint r_ = (t) * WIDE * n;                         \
+        const vec4 a_ = READ(x, r_);                            \
+        if (FORM == 2) {                                        \
+            const precise vec4 b_ = a_ * READ(x, r_ + 2 * n);   \
+            into = b_;                                          \
+        } else into = FORM == 1 ? round_bf16(a_) : a_;          \
+    }
+    vec4 old[TAPS], now[TOKENS], after[TOKENS], w[TAPS];  // the inputs before the first token, those of the tokens
+    if (first == 0) EACH(i, BEFORE) old[i] = READ(history, i * n);
+    else EACH(i, BEFORE) INPUT(old[i], first + i - BEFORE)
+    EACH(i, TAPS) EACH(k, 4) w[i][k] = weight[near[k] * TAPS + i];
+    EACH(turn, TURNS) {
+        const uint t0 = first + turn * TOKENS, tokens = min(TOKENS, max(p.m, t0) - t0);
+        EACH(t, TOKENS) if (t < tokens) {
+            INPUT(now[t], t0 + t)
+            if (FORM == 2) after[t] = READ(x, ((t0 + t) * 3 + 1) * n);
+        }
+        EACH(t, TOKENS) if (t < tokens) {
+            vec4 sum = w[BEFORE] * now[t];
+            // Both indices stay inside for the compiler, too.
+            EACH(i, BEFORE) sum = fma(w[i], t + i >= BEFORE ? now[max(t + i, BEFORE) - BEFORE] : old[min(t + i, BEFORE)], sum);
+            const vec4 v = FORM == 2 ? sum * after[t] : silu(sum);
+            WRITE(y, (t0 + t) * n, FORM == 1 ? round_bf16(v) : v);
+        }
+        EACH(i, BEFORE) old[i] = now[TOKENS + i - BEFORE];
+    }
+    if (first == 0) {
+        vec4 last[TAPS];
+        EACH(i, BEFORE) {
+            const uint row = p.m + i;  // of the history and the inputs, one after the other
+            if (row < BEFORE) last[i] = READ(history, row * n);
+            else INPUT(last[i], row - BEFORE)
+        }
+        // All are read before the first is written: with few tokens the new rows are old ones moved up.
+        EACH(i, BEFORE) WRITE(history, i * n, last[i]);
+    }
+}

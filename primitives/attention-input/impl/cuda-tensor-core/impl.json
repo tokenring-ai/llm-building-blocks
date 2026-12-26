@@ -1,0 +1,13 @@
+{
+  "name": "cuda-tensor-core",
+  "summary": "The whole step in one launch for one token, in three for a batch on the tensor cores: the activations are taken apart once for the three matrices",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; the fast bfloat16 kernels need 12.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The steps and their order are those of tr-infer at 2c49521 (MIT), files of crates/tr-model/src/cuda: decoder_block.cuh (add_norm_q8, which norms the input and converts it for the products in one launch; kv_store with norm_rope_head, which norms and turns queries and keys in one launch) and nvfp4_resident_block.cuh (the three launches one behind the other). The kernels of the products are this repository's (MIT, same author), changed to take the rows of all three matrices in one launch: bf16_tiles.cu from dense-matmul/cuda-tr-infer, which has them from tr-infer's bf16_ptx_tma.cuh; tiles.cu from quantized-matmul/cuda-tensor-core and float-quant-matmul/cuda-tensor-core. New here: one.cu, everything for one token in one launch; the norm's sum of squares in the launch that converts the activations, and its factor applied behind the products; the last launch, which adds shares and parts and does bias, norm and rotation. Left out of tr-infer's: activations rounded to 8 bits, one bfloat16 or one float16, which is another operation; writing to the cache; positions with several coordinates (a table does it); norms by groups of channels or with a mean. The block layouts and Q4_K's scale unpacking follow ggml (MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "prepare": {"m": {"max": 65528}, "type": {"values": [8, 12, 30, 100]}, "dim": {"max": 1024}}
+  }
+}

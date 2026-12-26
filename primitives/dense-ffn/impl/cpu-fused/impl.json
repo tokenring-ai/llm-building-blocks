@@ -1,0 +1,14 @@
+{
+  "name": "cpu-fused",
+  "summary": "One thread: 16 rows of gate, up and activation at a time for a few tokens; for a batch, AMX tiles with three bfloat16 an activation (bfloat16, NVFP4) or panels in float32, the activations laid out once for both products",
+  "backend": "cpu",
+  "requires": "x86-64 Linux with AVX-512 F, BW, DQ, VL and VBMI; AMX-BF16 is used if there is any",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository: tr-infer runs these steps one after another on a CPU. The products are from this repository (MIT, same author): quantized-matmul/cpu-avx512 (Q8_0, Q4_K), dense-matmul/cpu-tr-infer (bfloat16; from tr-infer's packed.rs and amx.rs), float-quant-matmul/cpu-avx512 and cpu-amx (NVFP4). The exponential function is exp512 of tr-infer at 2c49521dad2e6221e0c798545135eff711d1c275 (MIT), crates/tr-kernels/src/elem.rs, with a wider range. New: the order of the work, the block sizes, the normal distribution function for GELU, the panels for bfloat16 and NVFP4. The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "ffn": {"type": {"values": [8, 12, 30, 100]}},
+    "ffn_bf16": {"type": {"values": [30]}}
+  }
+}

@@ -1,0 +1,244 @@
+{
+ "implementation": "metal-tr-infer",
+ "source_sha256": "5942981e10fb5646a555d0b2c9069a99b61eaff0c6f706a8ec73773397a4afd5",
+ "date": "2026-12-25",
+ "hardware": {
+  "gpu": "Apple M5 Ultra",
+  "driver": "macOS Version 27.0.1 (Build 26A434)"
+ },
+ "largest_error": {
+  "silu": {
+   "y": 1.8346327893425183e-07,
+   "history": 0.0
+  },
+  "silu_bf16": {
+   "y": 0.0,
+   "history": 0.0
+  },
+  "gated": {
+   "y": 2.745580948251501e-07,
+   "history": 0.0
+  },
+  "block": {
+   "y": 1.6000485355332748e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "silu",
+   "params": {
+    "m": 1,
+    "channels": 8192,
+    "taps": 4
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.807,
+   "min_us": 3.655,
+   "max_us": 3.837
+  },
+  {
+   "op": "silu",
+   "params": {
+    "m": 1,
+    "channels": 10240,
+    "taps": 4
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.843,
+   "min_us": 3.777,
+   "max_us": 3.874
+  },
+  {
+   "op": "silu",
+   "params": {
+    "m": 16,
+    "channels": 8192,
+    "taps": 4
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.546,
+   "min_us": 4.41,
+   "max_us": 4.574
+  },
+  {
+   "op": "silu",
+   "params": {
+    "m": 512,
+    "channels": 8192,
+    "taps": 4
+   },
+   "calls_per_batch": 2048,
+   "median_us": 17.478,
+   "min_us": 17.42,
+   "max_us": 17.518
+  },
+  {
+   "op": "silu",
+   "params": {
+    "m": 512,
+    "channels": 10240,
+    "taps": 4
+   },
+   "calls_per_batch": 1024,
+   "median_us": 21.296,
+   "min_us": 21.218,
+   "max_us": 21.369
+  },
+  {
+   "op": "silu",
+   "params": {
+    "m": 2048,
+    "channels": 12288,
+    "taps": 4
+   },
+   "calls_per_batch": 128,
+   "median_us": 188.271,
+   "min_us": 187.858,
+   "max_us": 188.502
+  },
+  {
+   "op": "silu_bf16",
+   "params": {
+    "m": 1,
+    "channels": 8192,
+    "taps": 4
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.191,
+   "min_us": 4.167,
+   "max_us": 4.21
+  },
+  {
+   "op": "silu_bf16",
+   "params": {
+    "m": 512,
+    "channels": 8192,
+    "taps": 4
+   },
+   "calls_per_batch": 2048,
+   "median_us": 19.504,
+   "min_us": 19.429,
+   "max_us": 19.536
+  },
+  {
+   "op": "silu_bf16",
+   "params": {
+    "m": 512,
+    "channels": 10240,
+    "taps": 4
+   },
+   "calls_per_batch": 1024,
+   "median_us": 24.401,
+   "min_us": 24.307,
+   "max_us": 24.445
+  },
+  {
+   "op": "gated",
+   "params": {
+    "m": 1,
+    "channels": 2048,
+    "taps": 3
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.919,
+   "min_us": 3.828,
+   "max_us": 3.932
+  },
+  {
+   "op": "gated",
+   "params": {
+    "m": 1,
+    "channels": 2048,
+    "taps": 7
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.232,
+   "min_us": 4.162,
+   "max_us": 4.265
+  },
+  {
+   "op": "gated",
+   "params": {
+    "m": 16,
+    "channels": 2048,
+    "taps": 3
+   },
+   "calls_per_batch": 4096,
+   "median_us": 6.386,
+   "min_us": 6.293,
+   "max_us": 6.426
+  },
+  {
+   "op": "gated",
+   "params": {
+    "m": 512,
+    "channels": 2048,
+    "taps": 3
+   },
+   "calls_per_batch": 2048,
+   "median_us": 10.239,
+   "min_us": 10.14,
+   "max_us": 10.299
+  },
+  {
+   "op": "gated",
+   "params": {
+    "m": 512,
+    "channels": 2560,
+    "taps": 3
+   },
+   "calls_per_batch": 2048,
+   "median_us": 12.176,
+   "min_us": 12.047,
+   "max_us": 12.22
+  },
+  {
+   "op": "gated",
+   "params": {
+    "m": 512,
+    "channels": 2048,
+    "taps": 7
+   },
+   "calls_per_batch": 2048,
+   "median_us": 11.734,
+   "min_us": 11.675,
+   "max_us": 11.794
+  },
+  {
+   "op": "block",
+   "params": {
+    "m": 8,
+    "channels": 5120,
+    "taps": 2
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.11,
+   "min_us": 3.973,
+   "max_us": 4.129
+  },
+  {
+   "op": "block",
+   "params": {
+    "m": 16,
+    "channels": 2048,
+    "taps": 2
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.105,
+   "min_us": 4.052,
+   "max_us": 4.118
+  },
+  {
+   "op": "block",
+   "params": {
+    "m": 128,
+    "channels": 5120,
+    "taps": 2
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.383,
+   "min_us": 5.169,
+   "max_us": 5.438
+  }
+ ]
+}

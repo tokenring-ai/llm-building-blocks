@@ -1,0 +1,14 @@
+{
+  "name": "cuda-fused",
+  "summary": "One token in a single launch: norms, both projections and the sum, with every weight read once for up to four streams; more tokens on tensor cores in three launches",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from 9.0; k up to 16,384",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The joined kernels are new, written for this repository: tr-infer (MIT) at commit 2c49521dad2e6221e0c798545135eff711d1c275 runs these steps as separate kernels, namely draft_hidden_norm, the projections and draft_fuse of crates/tr-model/src/cuda/nvfp4_mtp.cuh and nvfp4_dense, nvfp4_dense_rows and gated_add of draft_projection.cu, whose formulas and order this follows. From this library, by the same author and under the same licence: the reading of NVFP4 weights in rows and the tiles on tensor cores (float-quant-matmul/cuda-tensor-core, dense-matmul/cuda-tr-infer). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "fuse": {"format": {"values": [0, 1]}, "k": {"max": 16384, "multiple_of": 16}, "streams": {"max": 64}},
+    "gated": {"format": {"values": [0, 1]}, "k": {"max": 16384, "multiple_of": 16}}
+  }
+}

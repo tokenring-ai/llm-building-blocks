@@ -1,0 +1,18 @@
+#version 460
+// The history after ngram_filter_any.comp, oldest row first: a row is read before it is replaced. Dispatch (ceil(h / 256), hc, 1).
+#extension GL_GOOGLE_include_directive : require
+#include "ngram_conv.glsl"
+
+void main() {
+    const uint c = COLUMN, s = gl_WorkGroupID.y, h = p.h;
+    if (c >= h) return;
+    const uint left = h - c, at = s * h + c, wide = p.hc * h;
+    const vec4 unit = READ(norm, at, left);
+    for (uint t = 0; t < PAST; ++t) {
+        const uint row = t + p.m;  // of the history and what the filter saw, one after the other
+        vec4 v;
+        if (row < PAST) v = READ(history, row * wide + at, left);
+        else v = scales[(row - PAST) * p.hc + s].y * READ(value, (row - PAST) * h + c, left) * unit;
+        WRITE(history, t * wide + at, left, v);
+    }
+}

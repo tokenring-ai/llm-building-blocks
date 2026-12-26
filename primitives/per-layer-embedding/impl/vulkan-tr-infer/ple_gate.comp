@@ -1,0 +1,19 @@
+#version 460
+// `gate`: an invocation takes four columns of a token. Dispatch (ceil(dim / 256), m, 1).
+#extension GL_GOOGLE_include_directive : require
+#include "ple.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push {
+    uint dim, first, apart;  // where the layer's inputs begin, and from one token's to the next one's
+} p;
+layout(set = 0, binding = 0) writeonly buffer Out { ROW result[]; };    // [m][dim]
+layout(set = 0, binding = 1) readonly buffer A { ROW a[]; };            // [m][dim]
+layout(set = 0, binding = 2) readonly buffer Inputs { ROW inputs[]; };  // [m][layers][dim]
+
+void main() {
+    const uint d = gl_GlobalInvocationID.x * 4, t = gl_WorkGroupID.y, at = t * p.dim + d, left = p.dim - d;
+    if (d >= p.dim) return;
+    const vec4 x = READ(a, at, left), to = READ(inputs, p.first + t * p.apart + d, left);
+    const vec4 u = 0.7978845608028654 * fma(0.044715 * x * x, x, x);
+    WRITE(result, at, left, x / (1.0 + exp(-2.0 * u)) * to);  // x / 2 * (1 + tanh(u))
+}

@@ -1,0 +1,14 @@
+{
+  "name": "cpu-fused",
+  "summary": "One thread, AVX-512 and AMX: a step of the Markov head is one pass over its matrix for up to 16 sequences, with the logits added and the maximum taken on the way",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, VL and BF16; AMX-BF16 is used if there",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The steps are those of markov and markov_gemm in crates/tr-model/src/dspark.rs of tr-infer (MIT) at commit 2c49521dad2e6221e0c798545135eff711d1c275; doing them in one pass over W2 is new, written for this repository. From this library, by the same author and under the same licence: the transposition and the horizontal sums (dense-matmul/cpu-tr-infer) and the product of a Q8_0 row (quantized-matmul/cpu-avx512). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "markov": {"format": {"values": [8, 30]}, "r": {"max": 1024, "multiple_of": 32}},
+    "argmax": {}
+  }
+}

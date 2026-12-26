@@ -1,0 +1,72 @@
+#version 460
+// `inputs` and `add`: a workgroup takes a row, scales it to a size of 1 and adds it to another one:
+//
+//     out = old * keep + y / sqrt(mean(y^2) * square + eps) * norm * by
+//
+// An invocation has a few times four columns, asks for all of them at once and keeps them in registers until the workgroup has the
+// sum of the squares. Needs subgroups of 32. Dispatch (rows of a token, tokens, 1).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "ple.glsl"
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint GROUP = 64;   // a multiple of 32
+layout(constant_id = 1) const uint V = 1;        // ceil(h / (4 GROUP)): vec4 of a row that an invocation has
+layout(constant_id = 2) const bool KEEP = true;  // they stay in registers; else y is read twice
+layout(constant_id = 3) const uint OLD = 1;      // where the old row is: 0 there is none, 1 in `old`, 2 in `result`
+layout(push_constant) uniform Push {
+    uint h;
+    float keep, square, eps, by;
+} p;
+layout(set = 0, binding = 0) buffer Out { ROW result[]; };
+layout(set = 0, binding = 1) readonly buffer Old { ROW old[]; };
+layout(set = 0, binding = 2) readonly buffer Y { ROW y[]; };
+layout(set = 0, binding = 3) readonly buffer Norm { ROW norm[]; };  // [h]
+
+shared float by_subgroup[GROUP / 32];
+
+vec4 old_at(uint at, uint left) {
+    if (OLD == 1) return READ(old, at, left);
+    if (OLD == 2) return READ(result, at, left);
+    return vec4(0.0);
+}
+
+void main() {
+    const uint id = gl_LocalInvocationIndex * 4, span = GROUP * 4, h = p.h;
+    const uint row = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * h;
+    vec4 ys[KEEP ? V : 1], olds[KEEP ? V : 1], norms[KEEP ? V : 1];
+    float sum = 0.0;
+    if (KEEP) {
+        EACH(i, V) {
+            const uint d = id + i * span < h ? id + i * span : 0;
+            ys[i] = READ(y, row + d, h - d);
+            norms[i] = READ(norm, d, h - d);
+            olds[i] = old_at(row + d, h - d);
+        }
+        EACH(i, V) sum += id + i * span < h ? dot(ys[i], ys[i]) : 0.0;
+    } else {
+        for (uint d = id; d < h; d += span) {
+            const vec4 v = READ(y, row + d, h - d);
+            sum += dot(v, v);
+        }
+    }
+    sum = subgroupAdd(sum);
+    if (GROUP > 32) {
+        if (subgroupElect()) by_subgroup[gl_SubgroupID] = sum;
+        barrier();
+        sum = 0.0;
+        EACH(i, GROUP / 32) sum += by_subgroup[i];
+    }
+    const float mean = sum / float(h) * p.square + p.eps;
+    float by = inversesqrt(mean);
+    by = p.by * fma(0.5 * by, fma(-mean * by, by, 1.0), by);  // Vulkan's inversesqrt may be off in the last digits
+    if (KEEP) {
+        EACH(i, V) {
+            const uint d = id + i * span;
+            if (d < h) WRITE(result, row + d, h - d, fma(by * ys[i], norms[i], p.keep * olds[i]));
+        }
+    } else {
+        for (uint d = id; d < h; d += span)
+            WRITE(result, row + d, h - d, fma(by * READ(y, row + d, h - d), READ(norm, d, h - d), p.keep * old_at(row + d, h - d)));
+    }
+}

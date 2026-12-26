@@ -1,0 +1,22 @@
+#version 460
+// The filter with a history longer than a block of ngram_filter.comp: a token to an invocation. Dispatch (ceil(h / 256), hc, m).
+#extension GL_GOOGLE_include_directive : require
+#include "ngram_conv.glsl"
+
+void main() {
+    const uint c = COLUMN, s = gl_WorkGroupID.y, token = gl_WorkGroupID.z, h = p.h;
+    if (c >= h) return;
+    const uint left = h - c, at = s * h + c, wide = p.hc * h;
+    const vec4 unit = READ(norm, at, left), v = READ(value, token * h + c, left);
+    vec4 sum = vec4(0.0);
+    for (uint i = 0; i < K; ++i) {
+        const uint back = (K - 1 - i) * DILATION;
+        vec4 row, w;
+        if (token < back) row = READ(history, (PAST + token - back) * wide + at, left);
+        else row = scales[(token - back) * p.hc + s].y * READ(value, (token - back) * h + c, left) * unit;
+        EACH(j, 4) w[j] = weight[(at + min(j * STEP, left - 1)) * K + i];
+        sum = fma(w, row, sum);
+    }
+    const uint to = token * wide + at;
+    WRITE(streams, to, left, READ(streams, to, left) + fma(vec4(scales[token * p.hc + s].x), v, silu(sum)));
+}

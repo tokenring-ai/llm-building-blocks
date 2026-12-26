@@ -1,0 +1,14 @@
+{
+  "name": "cpu-fused",
+  "summary": "One thread: few vectors in float32 with both norms written out first; batches on AMX tiles, with the norms applied while the tiles are made and activations as three bfloat16",
+  "backend": "cpu",
+  "requires": "x86-64 Linux with AVX-512F, BW, VL, DQ, VBMI and BF16; AMX-BF16 is used if there is any",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The steps are those of mtp_rms_streams and the fusion in crates/tr-model/src/exec_mtp.rs and program/draft.rs of tr-infer (MIT) at commit 2c49521dad2e6221e0c798545135eff711d1c275, which runs them one after another; their joining is new, written for this repository. From this library, by the same author and under the same licence: the AMX tiles, the transposition and the products of a few rows (dense-matmul/cpu-tr-infer) and the reading of NVFP4 weights (float-quant-matmul/cpu-avx512 and cpu-amx). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "fuse": {"format": {"values": [0, 1]}, "k": {"multiple_of": 16}, "streams": {"max": 64}},
+    "gated": {"format": {"values": [0, 1]}, "k": {"multiple_of": 16}}
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "cuda-fused",
+  "summary": "The whole step in three launches: the last block to finish a part of the router's product chooses the experts and groups the tokens; the last expert of a token adds up all; float32 rows for a few tokens; for a batch Q4_K and Q8_0 on the integer tensor cores, Q6_K and NVFP4 on the float16 ones",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; tensor cores are used from compute capability 8.0, dependent launch from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. tr-infer (at 2c49521da) has no kernel that joins the router's product with the choice, or the down product with the weighted sum; its one joined step, the choice with the plan of a batch (route_topk_plan in crates/tr-model/src/cuda/fused_steps.cuh, MIT), gave the idea, and the plan is a port of its expert_plan.cuh (MIT). The products in float32, by picks and by items, are those of its tr_f32_moe_nvfp4_fused (routed_nvfp4.cu, MIT) and of this repository's moe-experts/cuda-tr-infer (MIT, same author), for four types; those on the tensor cores are from moe-experts/cuda-grouped and float-quant-matmul/cuda-tensor-core (MIT, same author), changed: grouped tokens without padding, results written in the form that the next product takes. The conversion instruction for FP4 is from tr-infer's e2m1.cuh (MIT). The block layouts follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "step": {"type": {"values": [8, 12, 14, 100]}, "score": {"values": [0, 1]}, "n": {"max": 512}, "h": {"multiple_of": 32}, "ffn": {"multiple_of": 32}}
+  }
+}

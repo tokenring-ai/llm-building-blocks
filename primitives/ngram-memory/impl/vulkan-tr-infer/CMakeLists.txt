@@ -1,0 +1,7 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  foreach(name gate filter filter_any history)
+    lbb_vulkan_shader(${name}0 ngram_${name}.comp)
+    lbb_vulkan_shader(${name}1 ngram_${name}.comp -DODD)
+  endforeach()
+endif()

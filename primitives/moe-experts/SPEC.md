@@ -8,7 +8,9 @@ Papers: [DeepSeek-V3](https://arxiv.org/abs/2412.19437), [Qwen3](https://arxiv.o
 This file fixes the exact inference arithmetic. [`reference.py`](reference.py) is the same thing as
 code, in float64, and decides any disagreement.
 
-The reference's `experts` gives the numbers of `Qwen3MoeExperts` of
+The reference's `step` gives the numbers of transformers' whole blocks (5.27.1, their source with float64 in the place of
+float32): `Qwen3MoeSparseMoeBlock`, `Qwen2MoeSparseMoeBlock` with its gated shared expert, and `DeepseekV3MoE` with one group and its
+shared expert, to 5e-14, for all four of its types. The reference's `experts` gives the numbers of `Qwen3MoeExperts` of
 [transformers](https://github.com/huggingface/transformers) 5.27.1 in float64, to 1e-14, for all types, with
 the weights decoded by ggml's Python package, by compressed-tensors 0.21.0 (NVFP4, MXFP4, its integers), by PyTorch's own FP8 type, by
 AutoAWQ, by MLX, or for GPTQ from its rows read as one long integer (`type` 101 and above with transformers 5.17.0). So does
@@ -38,6 +40,9 @@ the experts of a token (1 to `n`), `h` the hidden size and `ffn` the experts' in
 | `gate_scale`, `gate_zero`, `gate_bias`, and so for `up`, `down` | see below | `type` 200 to 204 |
 | `gate_global`, `up_global`, `down_global` | float32 `[n]` | `type` 100 only: each expert's global scales; they divide |
 | `x_scale`, `f_scale` | float32 `[n]` | `experts_quant` only: each expert's static scales of the activations |
+| `router` | float32 `[n][h]` | `step` only: the router's matrix (`mlp.gate.weight`, `ffn_gate_inp.weight`) |
+| `shared` | float32 `[m][h]` | `step` with `shared` 1 or 2: the shared expert's output for the same tokens |
+| `shared_gate` | float32 `[h]` | `step` with `shared` 2: the matrix of one row that weighs it (`mlp.shared_expert_gate.weight`) |
 | `y` | float32 `[m][h]` | the sum over the token's experts |
 
 `logits` and `x` belong to the same tokens. Nothing is changed in place: `y` is written, not added to.
@@ -224,11 +229,40 @@ value) can move codes of the next product, and `y` by 1% of its size in the wors
 [`cases.py`](cases.py) follows every such value both ways and accepts what they can lead to, and nothing
 else: all other values must be within float32's precision.
 
+### `step`: `router, bias, x, gate, up, down`, `shared`, `shared_gate` -> `idx, weight, y`
+
+The whole layer in one call: the router's matrix product, `route`, `experts`, and the shared expert's output on top.
+
+```
+logits[t]   = router x[t]                            [n]
+idx, weight = route(logits, bias)
+y[t]        = experts(idx, weight, x)[t]
+shared 1:     y[t] += shared[t]
+shared 2:     y[t] += sigmoid(shared_gate . x[t]) * shared[t]
+```
+
+Parameters: those of `route` and `experts`, with `type` 8, 12, 14 or 100 (`Q8_0`, `Q4_K`, `Q6_K`, NVFP4) and without `act`; and `shared`: 0 none, 1
+added, 2 weighed by a gate first (Qwen2-MoE, Qwen3-Next).
+
+- Nothing is rounded between the steps: `logits` has about float32's precision, summed in any order. It is not an output.
+  Routers are stored as bfloat16 or float32; both are float32 here.
+- `h` and `ffn` are multiples of 32 for `Q8_0` and NVFP4 (whose rows elsewhere here may end after 16), and of 256 for `Q4_K` and `Q6_K`.
+- **Every choice that float32 can lead to is right.** The logits are sums with an error of their own. An expert may come before
+  another, or be taken in its place, if errors of the logits, scores and sums within the bound explain it: an error of a logit is
+  measured by `sum over j of |router[e][j] x[t][j]|`, and moves the scores by their derivative.
+- **Ties.** Experts whose products `router[e][j] * x[t][j]` are the same for every `j` and whose biases are equal are equal: the lower index comes first.
+  Equal rows of the router are such a case, and so is a token of zeros. Every row of the router must therefore be added up in the same way.
+- `weight` is right if it is that of the picks that came out, within what such errors of the logits do to it, and **`y` is judged for
+  the `idx` and `weight` that came out**, by `experts`' measure. An implementation that breaks a near-tie the other way passes; one whose `y`
+  does not belong to its `idx` does not.
+- `x` is finite, and logits are within some tens, as those of trained routers are: with `norm` 1 and an `eps` of 0, scores that all
+  vanish in float32 have no weights.
+
 The test cases also have the parameters `data`, `biased`, `spread`, `peak` and `ties`, which say how the
 inputs are drawn. They are not part of the arithmetic.
 
-**Before the operations:** the router's own matrix product. **After them:** the shared experts, which
-see the same `x` and are added to `y`.
+**Before `route`:** the router's own matrix product. **After `experts`:** the shared experts, which
+see the same `x` and are added to `y`. `step` has both, but for the shared experts' own product.
 
 ## How models differ
 
@@ -259,6 +293,9 @@ weights are judged for the experts that were chosen. `idx` is judged by `errors(
 [`cases.py`](cases.py): it must hold `k` different experts and keep the rule for ties, and no expert may
 come before another, or be chosen over it, whose `s + bias` is larger by more than the bound, in units of
 `s + |bias|`. The bounds are there too.
+
+For `step`, `idx` and `weight` are given as the relative error of a logit's sum, of a score and of what follows, one number for all,
+that would explain them (see [`step`](#step-router-bias-x-gate-up-down-shared-shared_gate---idx-weight-y)). In plain float32, with numpy, the test cases have 1.1e-8, 1.7e-7 and, for `y`, 2.8e-6.
 
 ### Two lossy implementations of `experts`
 
@@ -297,3 +334,35 @@ layers in between, so for a single token its time is that of reading from memory
 
 `experts_quant` exists for its speed on a prompt: the codes of weights and activations go to the
 hardware's narrowest products as they are, 4-bit on some GPUs' tensor cores and 8-bit on a CPU's.
+
+### Joined or one after another
+
+`step` in one call against its parts one after another. Each cell has two times: the joined kernels (`cuda-fused`, `cpu-fused`), then the
+same arithmetic with single ones of this repository: the router's product with `dense-matmul`'s `cuda-tr-infer` or `cpu-tr-infer`, then
+`route`, `experts` with the implementation that is fastest for the type and size, and an addition for the shared expert.
+
+| GPU, microseconds | m=1 | m=4 | m=8 | m=16 | m=256 |
+|---|---|---|---|---|---|
+| `Q4_K` | 25.2 / 25.7 | 64.6 / 74.7 | 118 / 128 | 193 / 207 | 671 / 703 |
+| `Q8_0` | 26.5 / 27.2 | 67.1 / 67.7 | 170 / 174 | 297 / 302 | 856 / 816 |
+| `Q6_K` | 30.5 / 33.0 | 93.3 / 104 | 176 / 212 | 304 / 345 | 1246 / 2450 |
+| NVFP4 | 21.3 / 23.3 | 50.6 / 59.0 | 96.3 / 118 | 183 / 338 | 812 / 1069 |
+
+| One CPU thread, milliseconds | m=1 | m=4 | m=16 | m=256 |
+|---|---|---|---|---|
+| `Q4_K` | 2.32 / 2.26 | 10.2 / 10.0 | 34.8 / 34.3 | 201 / 200 |
+| `Q8_0` | 2.81 / 2.78 | 11.9 / 11.5 | 40.0 / 39.7 | 225 / 223 |
+| `Q6_K` | 4.19 / 4.31 | 14.8 / 15.0 | 47.0 / 47.3 | 221 / 220 |
+| NVFP4 | 3.26 / 3.20 | 11.9 / 11.8 | 38.8 / 37.9 | 206 / 203 |
+
+`n=128 k=8 h=2048 ffn=768`, sigmoid scores and `shared` 1. On the RTX PRO 6000 (Max-Q) both ways ran in one process with the same buffers for
+`x` and the weights, in turns; every time is that of many calls started on one stream without waiting in between, and the median of 21. On one thread
+of the Xeon MAX 9470 likewise, softmax scores, other programs running on its other cores.
+
+- **On the GPU joining mostly pays**: 2 to 9% for one token, 8 to 18% for 4 and 8 (`Q8_0`: 1 to 3%). It saves two to four launches, a kernel that
+  only groups the tokens, and passes over numbers that the kernel before had at hand. For `Q8_0` and 256 tokens it lost 5%.
+  With DeepSeek-V3's sizes (`n=32 h=7168 ffn=2048`) one token took 2% longer with `Q4_K` and 5% less with NVFP4, 32 tokens 24% and 12% less.
+- The larger gains for 16 tokens and more are not from joining alone. NVFP4 at 16 tokens, and `Q6_K` and NVFP4 at 256, run here on other
+  kernels than the single ones have: rows by picks, and the float16 tensor cores.
+- **On one CPU thread it does not pay**: the joined times are from 3% lower to 3% higher, which is no more than they scatter. The router's product and the choice are at most 2%
+  of the time, and there is no launch to save. `cpu-fused` is there for the one call.

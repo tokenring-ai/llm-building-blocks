@@ -1,0 +1,7 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  foreach(name rows gate)
+    lbb_vulkan_shader(${name}0 ple_${name}.comp)
+    lbb_vulkan_shader(${name}1 ple_${name}.comp -DODD)
+  endforeach()
+endif()

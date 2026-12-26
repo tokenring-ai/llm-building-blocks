@@ -1,0 +1,13 @@
+{
+  "name": "cpu-fused",
+  "summary": "The whole step on one thread, straight from the checkpoint's bytes: the router's rows four at a time, then one expert at a time, row by row for one token and tiles of 4 decoded rows by 6 tokens for more",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, DQ and VL",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Put together for this repository from its moe-experts/cpu-avx512 (the choice, the tiles, Q8_0 and Q4_K) and moe-experts/cpu-tr-infer (Q6_K, NVFP4; from tr-infer, see there), MIT, same author; the router's product with the same tiles and the joined sum with the shared expert are new. tr-infer (at 2c49521da) runs these steps one after another: the choice in crates/tr-kernels/src/router.rs. The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
+  "ops": {
+    "step": {"type": {"values": [8, 12, 14, 100]}, "score": {"values": [0, 1]}, "h": {"multiple_of": 32}, "ffn": {"multiple_of": 32}}
+  }
+}
