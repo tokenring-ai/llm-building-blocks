@@ -1,0 +1,72 @@
+{
+ "implementation": "vulkan-bf16-split",
+ "source_sha256": "5771f0e101c0bc134d2a1927c12ad1eb0e89c299f7a59d6296a77d6831949f84",
+ "date": "2026-12-26",
+ "hardware": {
+  "gpu": "NVIDIA GeForce RTX 4070",
+  "driver": "NVIDIA 615.71.10"
+ },
+ "largest_error": {
+  "argmax_f32": {
+   "row": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 1,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 32,
+   "median_us": 1098.37,
+   "min_us": 1097.671,
+   "max_us": 1099.697
+  },
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 1,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 32,
+   "median_us": 1143.437,
+   "min_us": 1142.724,
+   "max_us": 1153.355
+  },
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 16,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 4,
+   "median_us": 6255.707,
+   "min_us": 6226.16,
+   "max_us": 6307.924
+  },
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 16,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 4,
+   "median_us": 7025.395,
+   "min_us": 7008.817,
+   "max_us": 7069.399
+  }
+ ]
+}

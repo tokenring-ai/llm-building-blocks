@@ -1,0 +1,72 @@
+{
+ "implementation": "cuda-bf16-split",
+ "source_sha256": "6e5fc38b393988f0996d604d909d6b14f4cc79d5921e6a72f508c6852f29a909",
+ "date": "2026-12-26",
+ "hardware": {
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "driver": "620.70.06"
+ },
+ "largest_error": {
+  "argmax_f32": {
+   "row": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 1,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 64,
+   "median_us": 340.179,
+   "min_us": 339.612,
+   "max_us": 340.592
+  },
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 1,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 64,
+   "median_us": 358.911,
+   "min_us": 358.383,
+   "max_us": 359.428
+  },
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 16,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 64,
+   "median_us": 573.712,
+   "min_us": 572.685,
+   "max_us": 574.759
+  },
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 16,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 32,
+   "median_us": 835.589,
+   "min_us": 834.136,
+   "max_us": 837.185
+  }
+ ]
+}

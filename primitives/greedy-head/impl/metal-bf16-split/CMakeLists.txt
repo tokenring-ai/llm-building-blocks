@@ -1,0 +1,5 @@
+if(LBB_METAL)
+  lbb_implementation(binding.mm)
+  target_compile_options(${LBB_TARGET} PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  lbb_metal_library(float_head.metal -std=metal3.1 -fmetal-math-mode=safe)
+endif()

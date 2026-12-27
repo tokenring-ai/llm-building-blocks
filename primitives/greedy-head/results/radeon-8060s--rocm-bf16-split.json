@@ -1,0 +1,72 @@
+{
+ "implementation": "rocm-bf16-split",
+ "source_sha256": "73f6f7eeca3f25818880eb48a1f984b145f6d34dd9bd55cc79482369af939166",
+ "date": "2026-12-26",
+ "hardware": {
+  "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+  "driver": "HIP 7.14.60850"
+ },
+ "largest_error": {
+  "argmax_f32": {
+   "row": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 1,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 8,
+   "median_us": 2558.162,
+   "min_us": 2534.724,
+   "max_us": 2586.074
+  },
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 1,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 8,
+   "median_us": 2676.834,
+   "min_us": 2663.165,
+   "max_us": 2695.379
+  },
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 16,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 8,
+   "median_us": 3755.981,
+   "min_us": 3696.888,
+   "max_us": 3858.193
+  },
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 16,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 4,
+   "median_us": 5492.763,
+   "min_us": 5402.612,
+   "max_us": 5580.532
+  }
+ ]
+}

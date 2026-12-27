@@ -1,0 +1,13 @@
+{
+  "name": "metal-bf16-split",
+  "summary": "For a BF16 head: a bound on every logit from the byte with sign, exponent and 2 bits of the mantissa, then the exact product of the rows that can still win; up to 8 tokens share a pass, but from about 4 on a full product can be faster; the matrix is rearranged in place, with 4 bytes a row beside it",
+  "backend": "metal",
+  "requires": "an Apple M1 or later (tested on an M5 Ultra only); memory for 4 bytes a row and a byte for every 64 rows. The matrix's own bytes are rearranged, so whatever else reads it must know the layout. It refuses a matrix in which the exponents of a tile of 64 rows are more than 37 apart",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "From tr-infer (MIT), crates/tr-model/src/metal/bf16_split_head.metal at commit 588ebd4f7f95b1a46bd2cfc69045aed58a9e3a24. The layout, the bound and its margin and the steps are from there. The escape codes, which let exponents be 37 apart instead of 30, and a base for each tile are from hip/bf16_split_head.hip of the same commit. Changed: up to 8 tokens share a pass, where the original takes one at a time; two weights are unpacked at once, as cuda/bf16_split_head.cuh does it; the rows of a tile are scaled by its base for the norms, which takes one reading instead of two; the checks for values that are not finite, the kernel for all logits and the lookup of embeddings are gone. New: a lookup of rows. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "argmax_f32": {"type": {"values": [30]}, "k": {"multiple_of": 128}}
+  }
+}

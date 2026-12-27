@@ -7,13 +7,14 @@ import numpy as np
 
 REF = runpy.run_path(str(pathlib.Path(__file__).with_name("reference.py")))
 Q8_0, Q4_K, Q5_K, Q6_K = TYPES = 8, 12, 13, 14
+BF16 = 30
 CENTRE = {Q8_0: 0, Q4_K: 8, Q5_K: 16, Q6_K: 32}  # the code of a weight near zero
 WIDTH = {Q8_0: 50, Q4_K: 3, Q5_K: 6, Q6_K: 12}  # codes for one standard deviation of the weights
 LAST = {Q8_0: 127, Q4_K: 15, Q5_K: 31, Q6_K: 63}
 
 # How much smaller the chosen row's product is than the largest, in units of sum |w| |x| of the largest.
 # One float32 rounding is 6e-8. See SPEC.md for what the bound is for.
-BOUNDS = {"argmax": {"row": 1e-6}}
+BOUNDS = {"argmax": {"row": 1e-6}, "argmax_f32": {"row": 1e-6}}
 BENCH_PARAMS = ("m", "type", "n", "k", "peak")
 
 NORMAL, COPIES, NEAR, NEGATIVE, WILD, END, LOW, CLOSE = range(8)  # the parameter `data`
@@ -97,7 +98,84 @@ def low_bits(p, rng):
     return x * sign, W.reshape(n, -1)
 
 
+def bf16(w):
+    """The bfloat16 numbers nearest to w, as bits; those below the normal numbers become 0."""
+    b = np.asarray(w, np.float32).view(np.uint32)
+    b = b + 0x7FFF + (b >> 16 & 1) >> 16
+    return np.where(b & 0x7F80, b, 0).astype("<u2")
+
+
+def float_tensors(p, rng):
+    """The same kinds of data for BF16 weights and float32 activations."""
+    m, n, k, data = p["m"], p["n"], p["k"], p["data"]
+    x = rng.normal(0, 1, (m, k))
+    # A row is a stretch of a long list of random numbers: new ones for each row of a vocabulary would take minutes.
+    pool = rng.normal(0, 0.02, 2**21)
+    if data == WILD:  # sizes over 33 powers of two, and zeros of both signs
+        x *= np.exp2(rng.integers(-12, 13, (m, k)))
+        x[:, k // 3] *= 300
+        kind = rng.integers(0, 16, len(pool))
+        pool = np.where(kind == 0, 0.0, np.where(kind == 1, -0.0, np.sign(pool) * np.exp2(rng.uniform(-40, -7, len(pool)))))
+    pool = bf16(pool)
+    at = rng.integers(0, len(pool) - k, n)
+    W = np.empty((n, k), "<u2")
+    for r in range(n):
+        W[r] = pool[at[r] : at[r] + k]
+    winner = rng.permutation(n)[:m] if n >= m else rng.integers(0, n, m)
+    if data == END:
+        winner[:] = n - 1
+    if data == WILD:  # every 64 rows have another size; the largest logits are not where the largest weights are
+        size = rng.integers(-60, 1, n // 64 + 1).repeat(64)[:n]
+        size[rng.integers(0, n, n // 8 + 1) // 64 * 64] = 0
+        W = np.where(W & 0x7FFF, W + (size.reshape(-1, 1) << 7), W).astype("<u2")
+    sign = -1 if data == NEGATIVE else 1
+    if p["peak"]:
+        for t, row in enumerate(winner):
+            w = p["peak"] * x[t] / x[t].std() + (1 - p["peak"] ** 2) ** 0.5 * rng.normal(0, 1, k)
+            W[row] = bf16(0.02 * sign * w)
+            if data in (COPIES, NEAR):
+                others = rng.integers(0, n, 3)
+                W[others] = W[row]
+                if data == NEAR:  # one weight's last bit differs
+                    W[others[0], 1] ^= 1
+    if data == NEGATIVE:  # every row points away from every token
+        x[:] = x[0]
+        away = bf16(-0.02 * (0.5 * x[0] + 0.8 * rng.normal(0, 1, (min(n, 64), k))))
+        W = away[rng.integers(0, min(n, 64), n)]
+    if data in (LOW, CLOSE):
+        # A mantissa is 128 + 32 a + b: a bound from a, the first 2 bits after the leading one, puts these rows in the wrong order.
+        # LOW: a token's winner has a = 1, b = 31 everywhere; another row has a = 2, b = 0 in 9 of 10 columns and a = 1, b = 0 in the
+        # rest. CLOSE: all rows have a = 1 and any b, and one row b = 31 everywhere.
+        s = np.where(rng.integers(0, 2, (m, k)) == 0, -1, 1)
+        x = rng.uniform(0.9, 1, (m, k))
+        if data == LOW:
+            s[0] = 1
+            W = bf16(np.ldexp(rng.integers(-255, 256, (n, k)) * (rng.integers(0, 8, (n, k)) == 0), -14))
+            rows = rng.permutation(np.arange(1, n - 1))
+            first, other = np.r_[n - 1, 0, rows][:m], rows[-m:]
+            W[first] = bf16(np.ldexp(s * 191.0, -14))
+            W[other] = bf16(np.ldexp(s * np.where(np.arange(k) % 10 < 9, 192.0, 160.0), -14))
+        else:
+            s[:] = s[0]
+            W = bf16(np.ldexp(s[0] * rng.integers(160, 192, (n, k)), -14))
+            first, other = rng.permutation(n)[:2]
+            W[first] = bf16(np.ldexp(s[0] * 191.0, -14))
+            W[other] = np.where(np.arange(k) % 16 == 0, bf16(np.ldexp(s[0] * 160.0, -14)), W[first])
+        x = x * s
+        if data == LOW:  # each token twice as large as the one before: a bound with another token's norm is too low
+            x *= np.exp2(np.arange(m))[:, None]
+    if data == WILD:
+        if m > 2:
+            x[m // 2] = 0  # every row ties
+        for r in range(0, n, 64):  # 2^37 between the exponents of 64 rows, no more: see SPEC.md
+            e = W[r : r + 64] >> 7 & 255
+            W[r : r + 64][e < max(int(e.max()) - 37, 1)] &= 0x8000
+    return {"W": np.ascontiguousarray(W).view(np.uint8).reshape(-1), "x": x.astype(np.float32).reshape(-1)}
+
+
 def tensors(op, p, rng):
+    if op == "argmax_f32":
+        return float_tensors(p, rng)
     m, n, k, type, data = p["m"], p["n"], p["k"], p["type"], p["data"]
     columns, size = REF["BLOCK"][type]
     x = rng.normal(0, 1, (m, k))
@@ -156,7 +234,7 @@ def errors(op, p, inputs, got, want):
 
 
 def case(type, n, k, m, data=NORMAL, peak=0.4):
-    return "argmax", {"type": type, "n": n, "k": k, "m": m, "data": data, "peak": peak}
+    return "argmax_f32" if type == BF16 else "argmax", {"type": type, "n": n, "k": k, "m": m, "data": data, "peak": peak}
 
 
 SHAPES = ((1, 256, 1), (15, 256, 2), (16, 512, 3), (17, 768, 8), (33, 1280, 9), (1000, 1024, 16), (4099, 2048, 17), (20011, 2560, 4))
@@ -172,6 +250,13 @@ TESTS = (
     # every row can win: the winner is anywhere in the list of rows that are left
     + [case(t, n, 256, 1, CLOSE, 0.0) for t in TYPES for n in range(33, 73)]
     + [case(t, n, 1024, m, CLOSE, 0.0) for t in TYPES for n in (100, 2100) for m in (1, 3)]
+    # float32 activations and BF16 weights
+    + [case(BF16, n, k, m) for n, k, m in SHAPES + ((64, 1152, 2), (129, 896, 5), (300, 4096, 6), (300, 5120, 7), (131072 + 5, 2048, 16))]
+    + [case(BF16, 5003, 1024, m, data) for data in (COPIES, NEAR, NEGATIVE, WILD, END) for m in (1, 7, 16)]
+    + [case(BF16, n, 1024, m, data, 0.0) for data in (NORMAL, WILD) for n in (31, 5003) for m in (1, 5, 18)]
+    + [case(BF16, n, k, m, LOW, 0.0) for n, k, m in ((5, 256, 1), (65, 1024, 2), (200, 2560, 5), (3001, 1024, 16))]
+    + [case(BF16, n, 256, 1, CLOSE, 0.0) for n in range(33, 73)]
+    + [case(BF16, n, 1024, m, CLOSE, 0.0) for n in (100, 2100) for m in (1, 3)]
 )
 # A vocabulary of 248,320 tokens, as Qwen's; without a clear winner, bounds rule out little
-BENCH = [case(t, 248320, 2048, m, NORMAL, peak) for t in TYPES for m in (1, 16) for peak in (0.4, 0.0)]
+BENCH = [case(t, 248320, 2048, m, NORMAL, peak) for t in TYPES + (BF16,) for m in (1, 16) for peak in (0.4, 0.0)]

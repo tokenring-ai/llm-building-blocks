@@ -1,0 +1,337 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// The row of a BF16 matrix with the largest product, on Vulkan. Formulas: ../../SPEC.md, `argmax_f32`.
+//
+// The matrix is rearranged in place, once: the byte with a weight's sign, exponent and first 2 bits of the mantissa goes apart from the
+// byte with the rest. The first bytes give every row an upper bound; the others are read only for the rows that can still win.
+//
+// It pays for up to 4 tokens: 50 to 80% of the time of a full product (248,320 x 2,048) on a GeForce RTX 4070 and a Radeon 8060S. For 8
+// the full product is faster on the first. No cooperative matrices are used.
+//
+// Layout: tiles of 64 rows (the last may have fewer), each as many bytes as the same rows had before:
+//     high [rows][k]   sign 1 bit, exponent code 5 bits, the mantissa's upper 2 bits
+//     low  [rows][k]   escape 3 bits, the mantissa's lower 5 bits
+// The exponent is base + code - 1, `base` being the tile's. Code 0 is a weight 2^1 to 2^7 below the others: its exponent is
+// base - escape; or, with escape 0, it is a zero. So a tile holds exponents up to 37 apart. Nothing is rounded.
+//
+// The bound: a weight's high byte says which quarter of a power of two it lies in; v is the middle of it, or 0 for a weight without an
+// exponent code. Then for a row w and a token x
+//     w * x = v * x + (w - v) * x <= v * x + |w - v| |x|
+// with the 2-norms (Cauchy and Schwarz). |w - v| is a number for each row, stored when the matrix is packed, with room for the
+// rounding of all sums.
+//
+// This file is nine shaders, chosen with -D. All use the bindings and push constants below, workgroups of 256 and subgroups of 32,
+// which the pipeline must require. tiles = ceil(n / 64). A barrier belongs after each. Once for a matrix:
+//     BASE      groups (tiles)      reads W, writes base; state[0].count, which must be 0 before, becomes 1 if the matrix cannot be packed
+//     PACK      groups (rows)       rows `first` to `first` + rows, `first` a multiple of 64, from W to `copy`, whence they must be
+//                                   copied to the same place in W; writes `rest`
+//     ROWS      groups (rows)       reads the packed W: rows list[..] as float32 to y [rows][k], for a model's embeddings
+// For each call, at most TOKENS tokens from token `first` on, m of them:
+//     NORM      groups (m)          |x|
+//     ESTIMATE  groups (blocks)     v * x, from the high bytes, half of the matrix. Constant 0 is m. `blocks` = min(1024, ceil(n / 32)) for
+//                                   m = 1, min(1024, ceil(n / 16)) for more
+//     BAR       groups (m)          the exact product of the row with the largest estimate
+//     FILTER    groups (ceil(n / 256), m)   lists the other rows whose bound is not below it
+//     REFINE    groups (256, m)     their exact products
+//     FINISH    groups (m)          the first of the largest
+// Limits: k a multiple of 128.
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint M = 1;
+layout(push_constant) uniform Push { uint n, k, first, blocks; };
+
+const uint TILE = 64, THREADS = 256, WAVES = 8, REFINE_BLOCKS = 256, ESTIMATE_BLOCKS = 1024;
+
+struct Token {
+    float norm, bar;
+    uint row;    // whose product is the bar
+    uint count;  // of the rows to refine
+};
+#if defined(BASE) || defined(PACK)
+layout(binding = 0) readonly buffer W { uint w[]; };             // [n][k / 2]
+#else
+layout(binding = 0) readonly buffer W { uvec4 w[]; };            // the same bytes, packed
+#endif
+layout(binding = 1) readonly buffer X { vec4 x[]; };             // [tokens][k / 4]
+layout(binding = 2) buffer Bases { uint bases[]; };              // [tiles]: a byte each would do; a word saves the unpacking
+layout(binding = 3) buffer Rest { float rest[]; };               // [n]
+layout(binding = 4) buffer States { Token state[]; };            // [TOKENS]
+layout(binding = 5) buffer Y { float y[]; };                     // [TOKENS][n]
+layout(binding = 6) buffer Lists { uint list[]; };               // [TOKENS][n]
+layout(binding = 7) buffer Values { float values[]; };           // [TOKENS][1024]
+layout(binding = 8) buffer BestRows { uint rows[]; };            // [TOKENS][1024]
+layout(binding = 9) buffer Out { uint result[]; };               // [tokens]: the result
+layout(binding = 10) writeonly buffer Copy { uint copy[]; };     // for PACK
+
+const uint NONE = 0xffffffffu;
+
+uint twice(uint v) { return v | v << 16; }
+uint lower2(uint v) { return (v & 0xff) | (v & 0xff00) << 8; }
+uint upper2(uint v) { return lower2(v >> 16); }
+// In each half, a byte's number: all ones where bits 2-6 are not all 0
+uint coded(uint h) { return (((h & 0x007c007cu) + 0x007c007cu & 0x00800080u) >> 7) * 0xffffu; }
+// Two high bytes, in bits 0-7 and 16-23, to the bfloat16 in the middle of the numbers with them. middle = twice((base - 1) << 7 | 16)
+uint middle_of(uint h, uint middle) { return ((h & 0x00800080u) << 8 | ((h & 0x007f007fu) << 5) + middle) & coded(h); }
+// With the low bytes: the numbers themselves. exponent = twice(base << 7)
+uint exact(uint h, uint l, uint exponent) {
+    const uint escape = l & 0x00e000e0u, some = ((escape + 0x00e000e0u & 0x01000100u) >> 8) * 0xffffu, own = coded(h);
+    const uint e = (((h & 0x007c007cu) << 5) + exponent - 0x00800080u & own) | (exponent - (escape << 2) & some & ~own);
+    return (h & 0x00800080u) << 8 | e | (h & 0x00030003u) << 5 | (l & 0x001f001fu);
+}
+vec4 floats(uint two, uint more) { return uintBitsToFloat(uvec4(two << 16, two & 0xffff0000u, more << 16, more & 0xffff0000u)); }
+vec4 middles(uint h, uint middle) { return floats(middle_of(lower2(h), middle), middle_of(upper2(h), middle)); }
+
+// Where row r's high bytes begin, in 16 bytes; and how far on its low bytes are.
+uint high_at(uint r) { return r / TILE * TILE * (k / 8) + r % TILE * (k / 16); }
+uint low_after(uint r) { return min(TILE, n - r / TILE * TILE) * (k / 16); }
+
+float add4(vec4 a, vec4 b, float sum) {
+    precise float s = fma(a.x, b.x, sum);
+    s = fma(a.y, b.y, s);
+    s = fma(a.z, b.z, s);
+    return fma(a.w, b.w, s);
+}
+
+#if defined(BAR) || defined(REFINE)
+// The exact product of a row, by a subgroup.
+float product(uint r, uint t) {
+    const uint at = high_at(r), low = low_after(r), exponent = twice(bases[r / TILE] << 7), from = (first + t) * (k / 4);
+    float s = 0;
+    for (uint c = gl_SubgroupInvocationID; c < k / 16; c += 32) {
+        const uvec4 h = w[at + c], l = w[at + low + c];
+        for (uint i = 0; i < 4; ++i)
+            s = add4(floats(exact(lower2(h[i]), lower2(l[i]), exponent), exact(upper2(h[i]), upper2(l[i]), exponent)), x[from + c * 4 + i], s);
+    }
+    return subgroupAdd(s);
+}
+#endif
+
+bool better(float v, uint r, float than, uint row) { return r != NONE && (row == NONE || v > than || (v == than && r < row)); }
+
+#if defined(BAR) || defined(FINISH)
+shared float all_value[THREADS];
+shared uint all_row[THREADS];
+// The best of `count` entries of values and rows from `at` on, in all_value[0] and all_row[0].
+void best_of(uint at, uint count) {
+    const uint id = gl_LocalInvocationID.x;
+    float value = 0;
+    uint row = NONE;
+    for (uint i = id; i < count; i += THREADS)
+        if (better(values[at + i], rows[at + i], value, row)) value = values[at + i], row = rows[at + i];
+    all_value[id] = value, all_row[id] = row;
+    barrier();
+    for (uint s = THREADS / 2; s > 0; s >>= 1) {
+        if (id < s && better(all_value[id + s], all_row[id + s], all_value[id], all_row[id]))
+            all_value[id] = all_value[id + s], all_row[id] = all_row[id + s];
+        barrier();
+    }
+}
+#endif
+
+#if defined(ESTIMATE) || defined(REFINE)
+shared float wave_value[WAVES];
+shared uint wave_row[WAVES];
+// The best of the subgroups' (invocation 0 of each has one), to values and rows [at].
+void best_of_waves(float value, uint row, uint at) {
+    if (gl_SubgroupInvocationID == 0) wave_value[gl_SubgroupID] = value, wave_row[gl_SubgroupID] = row;
+    barrier();
+    if (gl_LocalInvocationID.x == 0) {
+        value = wave_value[0], row = wave_row[0];
+        for (uint i = 1; i < WAVES; ++i)
+            if (better(wave_value[i], wave_row[i], value, row)) value = wave_value[i], row = wave_row[i];
+        values[at] = value, rows[at] = row;
+    }
+}
+#endif
+
+#ifdef BASE
+shared uint least, most, odd;
+void main() {
+    const uint tile = gl_WorkGroupID.x, start = tile * TILE * (k / 2), count = min(TILE, n - tile * TILE) * (k / 2);
+    if (gl_LocalInvocationID.x == 0) least = 255, most = 0, odd = 0;
+    barrier();
+    uint lo = 255, hi = 0, wrong = 0;
+    for (uint i = gl_LocalInvocationID.x; i < count; i += THREADS) {
+        const uint two = w[start + i];
+        for (uint s = 0; s < 32; s += 16) {
+            const uint v = two >> s & 0x7fff, e = v >> 7;
+            if (v != 0) lo = min(lo, e), hi = max(hi, e), wrong |= uint(e == 0 || e == 255);
+        }
+    }
+    atomicMin(least, lo), atomicMax(most, hi), atomicOr(odd, wrong);
+    barrier();
+    if (gl_LocalInvocationID.x != 0) return;
+    if (odd != 0 || (most != 0 && most - least > 37)) atomicOr(state[0].count, 1);
+    bases[tile] = most == 0 ? 1 : max(int(least), int(most) - 30);
+}
+#endif
+
+#ifdef PACK
+shared float shared_off[WAVES], shared_all[WAVES];
+void main() {
+    const uint r = gl_WorkGroupID.x, tile = r / TILE * TILE, base = bases[(first + r) / TILE], middle = twice((base - 1) << 7 | 16);
+    if (first + r >= n) return;
+    const uint high = tile * (k / 2) + r % TILE * (k / 4), low = high + min(TILE, n - first - tile) * (k / 4);
+    // The squares are of weights over 2^(top - 127), which are below 4 and mostly above 2^-37: no float32 is too small or too large.
+    const uint top = min(base + 30, 253);
+    const float scale = uintBitsToFloat((254 - top) << 23);
+    float off = 0, all = 0;
+    for (uint c = gl_LocalInvocationID.x; c < k / 4; c += THREADS) {
+        uint h = 0, l = 0;
+        for (uint j = 0; j < 4; ++j) {
+            const uint v = w[(first + r) * (k / 2) + c * 2 + j / 2] >> j % 2 * 16 & 0xffff, mantissa = v & 127;
+            const int code = int(v >> 7 & 255) - int(base) + 1;
+            uint a = v >> 8 & 0x80, b = 0;
+            if ((v & 0x7fff) != 0) {
+                a |= mantissa >> 5 | (code > 0 ? uint(code) << 2 : 0);
+                b = (mantissa & 31) | (code > 0 ? 0 : uint(1 - code) << 5);
+            }
+            h |= a << j * 8, l |= b << j * 8;
+            const float exactly = uintBitsToFloat(v << 16) * scale, d = exactly - uintBitsToFloat(middle_of(a, middle) << 16) * scale;
+            off += d * d, all += exactly * exactly;
+        }
+        copy[high + c] = h, copy[low + c] = l;
+    }
+    off = subgroupAdd(off), all = subgroupAdd(all);
+    shared_off[gl_SubgroupID] = off, shared_all[gl_SubgroupID] = all;
+    barrier();
+    if (gl_LocalInvocationID.x != 0) return;
+    off = 0, all = 0;
+    for (uint i = 0; i < WAVES; ++i) off += shared_off[i], all += shared_all[i];
+    // An estimate has k / 32 + 5 roundings of 2^-24. For k >= 128 the second term is more than that and than what the bound's own sums lose.
+    rest[first + r] = (sqrt(off) * 1.001 + float(k) * 4 * 1.1920929e-7 * sqrt(all)) * uintBitsToFloat(top << 23);
+}
+#endif
+
+#ifdef ROWS
+void main() {
+    const uint r = list[gl_WorkGroupID.x], at = high_at(r), exponent = twice(bases[r / TILE] << 7);
+    for (uint j = gl_LocalInvocationID.x; j < k; j += THREADS) {
+        const uint h = w[at + j / 16][j / 4 % 4] >> j % 4 * 8 & 255, l = w[at + low_after(r) + j / 16][j / 4 % 4] >> j % 4 * 8 & 255;
+        y[gl_WorkGroupID.x * k + j] = uintBitsToFloat(exact(h, l, exponent) << 16);
+    }
+}
+#endif
+
+#ifdef NORM
+shared float part[WAVES];
+void main() {
+    const uint t = gl_WorkGroupID.x, at = (first + t) * (k / 4);
+    float size = 0;
+    for (uint c = gl_LocalInvocationID.x; c < k / 4; c += THREADS) {
+        const vec4 a = abs(x[at + c]);
+        size = max(size, max(max(a.x, a.y), max(a.z, a.w)));
+    }
+    part[gl_SubgroupID] = subgroupMax(size);
+    barrier();
+    size = 0;
+    for (uint i = 0; i < WAVES; ++i) size = max(size, part[i]);
+    barrier();
+    float sum = 0;
+    if (size > 0)
+        for (uint c = gl_LocalInvocationID.x; c < k / 4; c += THREADS) sum += dot(x[at + c] / size, x[at + c] / size);
+    part[gl_SubgroupID] = subgroupAdd(sum);
+    barrier();
+    if (gl_LocalInvocationID.x != 0) return;
+    sum = 0;
+    for (uint i = 0; i < WAVES; ++i) sum += part[i];
+    state[t].norm = size * sqrt(sum) * 1.001;
+}
+#endif
+
+#ifdef ESTIMATE
+const uint R = M == 1 ? 4 : 2;  // rows a subgroup takes at once: they share the reads of x
+const uint NEAR_K = 4096;       // up to here a workgroup keeps a copy of a single token
+shared vec4 kept[M == 1 ? NEAR_K / 4 : 1];
+void main() {
+    const uint lane = gl_SubgroupInvocationID, from = first * (k / 4);
+    const bool near = M == 1 && k <= NEAR_K;
+    if (near) {
+        for (uint i = gl_LocalInvocationID.x; i < k / 4; i += THREADS) kept[i] = x[from + i];
+        barrier();
+    }
+    float value[M];
+    uint row[M];
+    for (uint t = 0; t < M; ++t) value[t] = 0, row[t] = NONE;
+    for (uint r = (gl_WorkGroupID.x * WAVES + gl_SubgroupID) * R; r < n; r += gl_NumWorkGroups.x * WAVES * R) {
+        const uint at = high_at(r), middle = twice((bases[r / TILE] - 1) << 7 | 16);
+        float sum[R * M];
+        for (uint i = 0; i < R * M; ++i) sum[i] = 0;
+        for (uint c = lane; c < k / 16; c += 32) {
+            for (uint s = 0; s < R; ++s) {
+                if (r + s >= n) break;
+                const uvec4 h = w[at + s * (k / 16) + c];
+                for (uint i = 0; i < 4; ++i) {
+                    const vec4 v = middles(h[i], middle);
+                    for (uint t = 0; t < M; ++t) sum[s * M + t] = add4(v, near ? kept[c * 4 + i] : x[from + t * (k / 4) + c * 4 + i], sum[s * M + t]);
+                }
+            }
+        }
+        for (uint s = 0; s < R; ++s) {
+            for (uint t = 0; t < M; ++t) {
+                const float v = subgroupAdd(sum[s * M + t]);
+                if (lane == 0 && r + s < n) {
+                    y[t * n + r + s] = v;
+                    if (better(v, r + s, value[t], row[t])) value[t] = v, row[t] = r + s;
+                }
+            }
+        }
+    }
+    for (uint t = 0; t < M; ++t) {
+        best_of_waves(value[t], row[t], t * ESTIMATE_BLOCKS + gl_WorkGroupID.x);
+        barrier();
+    }
+}
+#endif
+
+#ifdef BAR
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    best_of(t * ESTIMATE_BLOCKS, blocks);
+    if (gl_SubgroupID != 0) return;
+    const uint r = all_row[0];
+    const float bar = product(r, t);
+    if (gl_SubgroupInvocationID == 0) state[t].bar = bar, state[t].row = r, state[t].count = 0;
+}
+#endif
+
+#ifdef FILTER
+void main() {
+    const uint t = gl_WorkGroupID.y, r = gl_WorkGroupID.x * THREADS + gl_LocalInvocationID.x;
+    const bool keep = r < n && r != state[t].row && !(fma(state[t].norm, rest[r], y[t * n + r]) + 1e-5 < state[t].bar);
+    const uint some = subgroupAdd(uint(keep)), before = subgroupExclusiveAdd(uint(keep));
+    if (some == 0) return;
+    uint at = 0;
+    if (gl_SubgroupInvocationID == 0) at = atomicAdd(state[t].count, some);
+    at = subgroupAdd(at);
+    if (keep) list[t * n + at + before] = r;
+}
+#endif
+
+#if defined(REFINE) || defined(FINISH)
+// As many workgroups as there are subgroups' worth of rows
+uint working(uint t) { return min(REFINE_BLOCKS, (state[t].count + WAVES - 1) / WAVES); }
+#endif
+
+#ifdef REFINE
+void main() {
+    const uint t = gl_WorkGroupID.y, count = state[t].count, groups = working(t);
+    if (gl_WorkGroupID.x >= groups) return;
+    float value = 0;
+    uint row = NONE;
+    for (uint i = gl_WorkGroupID.x * WAVES + gl_SubgroupID; i < count; i += groups * WAVES) {
+        const uint r = list[t * n + i];
+        const float v = product(r, t);
+        if (better(v, r, value, row)) value = v, row = r;
+    }
+    best_of_waves(value, row, t * ESTIMATE_BLOCKS + gl_WorkGroupID.x);
+}
+#endif
+
+#ifdef FINISH
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    best_of(t * ESTIMATE_BLOCKS, working(t));
+    if (gl_LocalInvocationID.x == 0) result[first + t] = better(all_value[0], all_row[0], state[t].bar, state[t].row) ? all_row[0] : state[t].row;
+}
+#endif

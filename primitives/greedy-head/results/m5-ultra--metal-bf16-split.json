@@ -1,0 +1,72 @@
+{
+ "implementation": "metal-bf16-split",
+ "source_sha256": "dac2c3c7a02776f23cfa2a8f29d10586c6f669a0f50e4bc5f8871ae35c0d4cc7",
+ "date": "2026-12-26",
+ "hardware": {
+  "gpu": "Apple M5 Ultra",
+  "driver": "macOS Version 27.0.1 (Build 26A434)"
+ },
+ "largest_error": {
+  "argmax_f32": {
+   "row": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 1,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 64,
+   "median_us": 520.018,
+   "min_us": 519.49,
+   "max_us": 520.592
+  },
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 1,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 32,
+   "median_us": 655.061,
+   "min_us": 649.049,
+   "max_us": 659.014
+  },
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 16,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 8,
+   "median_us": 2829.448,
+   "min_us": 2808.74,
+   "max_us": 2851.297
+  },
+  {
+   "op": "argmax_f32",
+   "params": {
+    "m": 16,
+    "type": 30,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 8,
+   "median_us": 3674.88,
+   "min_us": 3647.365,
+   "max_us": 3712.953
+  }
+ ]
+}

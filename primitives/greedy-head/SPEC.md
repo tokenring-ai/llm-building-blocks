@@ -19,6 +19,7 @@ There is no paper. The operation is an ordinary matrix product and an argmax;
 | `W` | uint8 `[n][row bytes]` | the matrix's bytes, exactly as in the GGUF file |
 | `xq` | int8 `[m][k]` | the hidden states as 8-bit codes, -127 to 127 |
 | `xd` | uint16 `[m][k / 32]` | the bits of a float16 scale for every 32 codes; finite, not negative |
+| `x` | float32 `[m][k]` | `argmax_f32`: the hidden states, in place of `xq` and `xd` |
 | `row` | int32 `[m]` | the result: a row number for each token |
 
 `k` is the width of the hidden state, `n` the number of rows, `m` the number of tokens. Nothing is
@@ -26,9 +27,12 @@ changed in place. Everything is finite.
 
 Parameters: `m`, `n`, `k`, and `type`, ggml's number of the matrix's format: 8 `Q8_0`, 12 `Q4_K`, 13
 `Q5_K`, 14 `Q6_K`. [Block-quantized matrix product](../quantized-matmul/SPEC.md) describes their blocks.
-`k` must be a multiple of 256, or of 32 for `Q8_0`. (`data` and `peak` only shape the test data.)
+`k` must be a multiple of 256, or of 32 for `Q8_0`. `argmax_f32` has `type` 30, `BF16`, whose rows are `k`
+numbers of 2 bytes, each the upper half of a float32; any `k`. (`data` and `peak` only shape the test data.)
 
-## Formula
+## Operations
+
+### `argmax`
 
 ```
 x[t][j]   = float16(xd[t][j / 32]) * xq[t][j]
@@ -39,6 +43,21 @@ row[t]    = the lowest r with y[t][r] = max over r of y[t][r]
 The 8-bit codes are part of the input, not a choice of the implementation: they are what `mul_q8` of
 the block-quantized matrix product makes of float32 activations with `Q8_0` weights, and what
 llama.cpp's CUDA kernels use for all of these formats. Rounding them otherwise is another operation.
+
+### `argmax_f32`
+
+```
+y[t][r]   = sum over j of W[r][j] * x[t][j]
+row[t]    = the lowest r with y[t][r] = max over r of y[t][r]
+```
+
+For a head that is not quantized: `BF16` weights and the hidden states as they are. The weights are finite,
+and those that are not zero are normal numbers (at least 2^-126 in size).
+
+An implementation that packs the exponents more tightly may refuse a matrix whose weights differ too much
+in size. It must do so while it prepares the matrix, before it has changed it, and `requires` of its
+`impl.json` must name the limit. In the test data the weights of each 64 rows (from a multiple of 64 on)
+that are not zero have exponents no more than 37 apart.
 
 ## What counts as correct
 

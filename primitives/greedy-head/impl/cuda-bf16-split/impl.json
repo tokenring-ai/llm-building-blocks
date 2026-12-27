@@ -1,0 +1,13 @@
+{
+  "name": "cuda-bf16-split",
+  "summary": "For a BF16 head: a bound on every logit from the byte with sign, exponent and 2 bits of the mantissa, then the exact product of the rows that can still win; up to 16 tokens share a pass on the tensor cores, which pays up to 8, and to 16 if the winners stand out; the matrix is rearranged in place, with 4 bytes a row beside it",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from compute capability 9.0; memory for 4 bytes a row and a byte for every 64 rows. The matrix's own bytes are rearranged, so whatever else reads it must know the layout. It refuses a matrix in which the exponents of a tile of 64 rows are more than 37 apart",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "From tr-infer (MIT), crates/tr-model/src/cuda/bf16_split_head.cuh, with pdl.cuh beside it, at commit 588ebd4f7f95b1a46bd2cfc69045aed58a9e3a24. The layout with its escape codes, the bound and its margin and the kernels are from there; an exponent base for each tile instead of one for the matrix is from hip/bf16_split_head.hip of the same commit. Changed: up to 16 tokens share a pass instead of 8; the tokens of a pass are filtered and refined by one launch instead of two each; the list of forbidden tokens, the scaling and capping of logits, the list of tokens for min-p sampling, the check for values that are not finite, and the kernels for all logits are gone; the lookup of embeddings has no norm. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "argmax_f32": {"type": {"values": [30]}, "k": {"multiple_of": 128}}
+  }
+}

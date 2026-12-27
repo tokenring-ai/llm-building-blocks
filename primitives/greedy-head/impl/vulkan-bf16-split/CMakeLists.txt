@@ -1,0 +1,6 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  foreach(mode BASE PACK ROWS NORM ESTIMATE BAR FILTER REFINE FINISH)
+    lbb_vulkan_shader(${mode} float_head.comp -D${mode})
+  endforeach()
+endif()

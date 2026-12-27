@@ -2,12 +2,14 @@
 """The row with the largest product, in float64: the definition of a correct result."""
 import numpy as np
 
-Q8_0, Q4_K, Q5_K, Q6_K = 8, 12, 13, 14  # ggml's type numbers
-BLOCK = {Q8_0: (32, 34), Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210)}  # columns and bytes of a block
+Q8_0, Q4_K, Q5_K, Q6_K, BF16 = 8, 12, 13, 14, 30  # ggml's type numbers
+BLOCK = {Q8_0: (32, 34), Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210), BF16: (1, 2)}  # columns and bytes of a block
 
 
 def decode(type, b):
     """Blocks of GGUF bytes [..., row bytes] -> weights [rows][k]. Nothing is rounded."""
+    if type == BF16:  # the upper half of a float32
+        return (b.copy().view("<u2").astype(np.uint32) << 16).view(np.float32).astype(np.float64)
     rows, (_, size) = len(b), BLOCK[type]
     b = b.reshape(-1, size)
     whole = b.astype(np.int32)
@@ -31,7 +33,9 @@ def decode(type, b):
 
 
 def activations(p, t):
-    """[m][k]: the integer codes times the scale of their 32 columns."""
+    """[m][k]: the float32 numbers, or the integer codes times the scale of their 32 columns."""
+    if "x" in t:
+        return t["x"].reshape(p["m"], p["k"]).astype(np.float64)
     d = t["xd"].astype("<u2").view(np.float16).astype(np.float64)
     return (d.reshape(-1, 1) * t["xq"].reshape(-1, 32)).reshape(p["m"], p["k"])
 
@@ -49,4 +53,4 @@ def argmax(p, t):
     return {"row": row}
 
 
-OPS = {"argmax": argmax}
+OPS = {"argmax": argmax, "argmax_f32": argmax}

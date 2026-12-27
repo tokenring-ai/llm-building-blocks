@@ -1,0 +1,13 @@
+{
+  "name": "rocm-bf16-split",
+  "summary": "For a BF16 head: a bound on every logit from the byte with sign, exponent and 2 bits of the mantissa, then the exact product of the rows that can still win; up to 16 tokens share a pass on the matrix instructions; the matrix is rearranged in place, with 4 bytes a row beside it",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only); memory for 4 bytes a row and a byte for every 64 rows. The matrix's own bytes are rearranged, so whatever else reads it must know the layout. It refuses a matrix in which the exponents of a tile of 64 rows are more than 37 apart",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "From tr-infer (MIT), crates/tr-model/src/hip/bf16_split_head.hip and .h at commit 588ebd4f7f95b1a46bd2cfc69045aed58a9e3a24. The layout with its escape codes and a base for each tile, the bound and its margin and the kernels are from there. Changed: up to 16 tokens share a pass instead of 8; two weights are unpacked at once, as cuda/bf16_split_head.cuh of the same commit does it; the checks for values that are not finite and the kernel for all logits are gone. New: the lookup of embeddings. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "argmax_f32": {"type": {"values": [30]}, "k": {"multiple_of": 128}}
+  }
+}
