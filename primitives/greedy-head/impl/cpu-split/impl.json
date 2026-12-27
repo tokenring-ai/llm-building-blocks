@@ -1,0 +1,13 @@
+{
+  "name": "cpu-split",
+  "summary": "For one token at a time, on one thread: a bound on every logit from the high 4 bits of the codes, then the exact product of the rows that can still win; the matrix is rearranged in place and nothing is stored beside it",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F, BW, VL and VNNI; no copy of the matrix, but its bytes are rearranged, so whatever else reads it must know the layout",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Ported to C++ from tr-infer (MIT), crates/tr-kernels/src/q8_split_head.rs and its caller crates/tr-model/src/exec/pipeline/head.rs at commit 7c00f54c5d8ed41bb74751623ee0b6c3408c7b03. The layout, the bound and its margin are from there. Changed: the high halves are read for eight rows at a time instead of four, with the sums of a block in one register (the same bits, 1.6 times as fast); the tokens of a call share a pass over the matrix; the activations come as 8-bit codes; there is no path without VNNI. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "argmax": {"type": {"values": [8]}, "k": {"multiple_of": 32}}
+  }
+}

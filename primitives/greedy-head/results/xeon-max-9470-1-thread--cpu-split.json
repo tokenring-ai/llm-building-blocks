@@ -1,0 +1,71 @@
+{
+ "implementation": "cpu-split",
+ "source_sha256": "7eceab162fbdb4897ee1bf37cfa354340bd59638f2eaa1f92d559149ebbcc954",
+ "date": "2026-12-26",
+ "hardware": {
+  "cpu": "Intel(R) Xeon(R) CPU Max 9470"
+ },
+ "largest_error": {
+  "argmax": {
+   "row": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 8,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 1,
+   "median_us": 34263.148,
+   "min_us": 34113.7,
+   "max_us": 34656.881
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 1,
+    "type": 8,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 1,
+   "median_us": 83346.399,
+   "min_us": 82933.033,
+   "max_us": 133568.654
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 8,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.4
+   },
+   "calls_per_batch": 1,
+   "median_us": 298312.031,
+   "min_us": 275134.499,
+   "max_us": 316931.951
+  },
+  {
+   "op": "argmax",
+   "params": {
+    "m": 16,
+    "type": 8,
+    "n": 248320,
+    "k": 2048,
+    "peak": 0.0
+   },
+   "calls_per_batch": 1,
+   "median_us": 1034473.174,
+   "min_us": 1026160.084,
+   "max_us": 1071681.675
+  }
+ ]
+}

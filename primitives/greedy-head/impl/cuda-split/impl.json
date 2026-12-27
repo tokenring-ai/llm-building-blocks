@@ -1,0 +1,13 @@
+{
+  "name": "cuda-split",
+  "summary": "For one token at a time: a bound on every logit from the high 4 bits of the codes, then the exact product of the rows that can still win; the matrix is rearranged in place and nothing is stored beside it",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from compute capability 9.0; no copy of the matrix, but its bytes are rearranged, so whatever else reads it must know the layout",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "From tr-infer (MIT), crates/tr-model/src/cuda/q8_split_head.cuh, with helpers of bf16_split_head.cuh and pdl.cuh beside it, at commit 7c00f54c5d8ed41bb74751623ee0b6c3408c7b03. The layout, the bound and its margin and the five kernels are from there. Changed: the activations come as 8-bit codes instead of float32; the list of forbidden tokens, the scaling and capping of logits, the check for values that are not finite, and the kernel for all logits are gone; the lookup of embeddings has no norm. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "argmax": {"type": {"values": [8]}, "k": {"multiple_of": 256}}
+  }
+}
