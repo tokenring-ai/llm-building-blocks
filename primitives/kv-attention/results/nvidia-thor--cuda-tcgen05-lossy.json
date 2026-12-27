@@ -1,0 +1,247 @@
+{
+ "implementation": "cuda-tcgen05-lossy",
+ "source_sha256": "a48b6ed8d95bbb7537d3d055b8faa2caee6e6b4f6a04fcc29290bddbd062a386",
+ "date": "2026-12-26",
+ "hardware": {
+  "gpu": "NVIDIA Thor",
+  "driver": "580.00"
+ },
+ "largest_error": {
+  "attend": {
+   "y": 0.00012740951027861308
+  }
+ },
+ "lossy": {
+  "attend": {
+   "bound": {
+    "y": 1.5e-06,
+    "long": 3e-06
+   },
+   "cases": 55,
+   "cases_over_bound": 52,
+   "largest_median": 0.017633078214141576
+  }
+ },
+ "timings": [
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 1024,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 1024,
+   "median_us": 23.168,
+   "min_us": 22.893,
+   "max_us": 23.247,
+   "error": {
+    "y": 2.8232143470284124e-06
+   },
+   "median_token_error": 1.6056800480835307e-05
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 16384,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 64,
+   "median_us": 367.99,
+   "min_us": 363.556,
+   "max_us": 372.854,
+   "error": {
+    "long": 1.1805203382184557e-05
+   },
+   "median_token_error": 9.123493753521206e-05
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 16384,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 30,
+    "v_type": 30
+   },
+   "calls_per_batch": 64,
+   "median_us": 353.824,
+   "min_us": 348.195,
+   "max_us": 356.971,
+   "error": {
+    "long": 1.1661360491960382e-05
+   },
+   "median_token_error": 7.5375806726292e-05
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 131072,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 8,
+   "median_us": 2835.436,
+   "min_us": 2803.81,
+   "max_us": 2871.867,
+   "error": {
+    "long": 9.871944599027633e-05
+   },
+   "median_token_error": 0.0007381927180622487
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 16,
+    "n": 4096,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 512,
+   "median_us": 75.023,
+   "min_us": 74.691,
+   "max_us": 75.124,
+   "error": {
+    "y": 4.018146094002078e-06
+   },
+   "median_token_error": 2.3687203084204576e-05
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 64,
+    "n": 2048,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 512,
+   "median_us": 45.477,
+   "min_us": 45.161,
+   "max_us": 45.665,
+   "error": {
+    "y": 3.912252416986362e-06
+   },
+   "median_token_error": 1.6131089814001395e-05
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 64,
+    "n": 2048,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 30,
+    "v_type": 30
+   },
+   "calls_per_batch": 512,
+   "median_us": 43.118,
+   "min_us": 42.789,
+   "max_us": 43.337,
+   "error": {
+    "y": 2.3064392603596397e-05
+   },
+   "median_token_error": 9.690186244392109e-05
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 256,
+    "n": 2048,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 128,
+   "median_us": 168.586,
+   "min_us": 167.011,
+   "max_us": 168.825,
+   "error": {
+    "y": 4.51344217330545e-06
+   },
+   "median_token_error": 1.631263437238441e-05
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 512,
+    "n": 512,
+    "heads": 32,
+    "kv_heads": 8,
+    "dim": 128,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 256,
+   "median_us": 113.37,
+   "min_us": 111.693,
+   "max_us": 114.049,
+   "error": {
+    "y": 2.5899592899583193e-05
+   },
+   "median_token_error": 3.322072028123374e-05
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 1,
+    "n": 2048,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 512,
+   "median_us": 52.156,
+   "min_us": 51.669,
+   "max_us": 52.277,
+   "error": {
+    "y": 2.0590962231653805e-06
+   },
+   "median_token_error": 1.7344653036329363e-05
+  },
+  {
+   "op": "attend",
+   "params": {
+    "m": 8,
+    "n": 2048,
+    "heads": 24,
+    "kv_heads": 2,
+    "dim": 256,
+    "k_type": 1,
+    "v_type": 1
+   },
+   "calls_per_batch": 512,
+   "median_us": 60.111,
+   "min_us": 59.938,
+   "max_us": 60.287,
+   "error": {
+    "y": 2.314236556663086e-06
+   },
+   "median_token_error": 1.5245477831892164e-05
+  }
+ ]
+}

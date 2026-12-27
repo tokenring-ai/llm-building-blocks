@@ -1,0 +1,13 @@
+{
+  "name": "cuda-tcgen05",
+  "summary": "For prompts: 128 queries of a cache head (neighbouring tokens times the query heads that share it) share one pass over the cache on the tensor cores of NVIDIA Thor (tcgen05). Worth it from about 128 such queries on, from 256 if the cache is not float16; for fewer, cuda-walk and cuda-tensor-core are faster",
+  "backend": "cuda",
+  "requires": "NVIDIA Thor (compute capability 11.0); compiled for sm_110a, by CUDA 13.0 or later. Not built for other GPUs",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda at 588ebd4f7: attn_tc_attend_tma of attn_tcgen05.cuh, with its use of the copy engine and tensor memory. Changed: queries, weights and Q8_0 numbers are pairs of float16 numbers instead of one; queries are scaled by powers of two and weights by 256; sums over tiles are kept in float32; Q8_0 in two arrays; bfloat16 is read as float16; one plain cache instead of several sequences, pages and rings; heads of 64 channels too; several tiles under way at a time. The instructions follow NVIDIA's PTX manual. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "attend": {"dim": {"values": [64, 128, 256]}, "k_type": {"values": [1, 8, 30]}, "v_type": {"values": [1, 8, 30]}}
+  }
+}

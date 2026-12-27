@@ -1,0 +1,20 @@
+{
+  "name": "cuda-tcgen05-lossy",
+  "summary": "LOSSY, for prompts: 128 queries of a cache head (neighbouring tokens times the query heads that share it) share one pass over the cache on the tensor cores of NVIDIA Thor (tcgen05); queries and softmax weights are rounded to float16, for a bfloat16 cache to bfloat16. Worth it from about 128 such queries on",
+  "backend": "cuda",
+  "requires": "NVIDIA Thor (compute capability 11.0); compiled for sm_110a, by CUDA 13.0 or later. Not built for other GPUs",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda at 588ebd4f7: attn_tc_attend_tma of attn_tcgen05.cuh. Changed: one plain cache instead of several sequences, pages and rings; no gate on the output; no other formats of the cache; keys and values of different types; tokens whose query heads do not divide 128. The instructions follow NVIDIA's PTX manual. tr-infer is not public; its copyright holder contributed this.",
+  "lossy": {
+    "attend": {
+      "why": "queries and softmax weights are one float16 number each instead of a pair, for a bfloat16 cache one bfloat16 number, and sums over the whole cache stay in the tensor cores, which cut them off. The limits are as wide as the median token of a case with nearly one-hot weights needs",
+      "limit": {"y": 0.02, "long": 0.02},
+      "median_limit": 0.02
+    }
+  },
+  "ops": {
+    "attend": {"dim": {"values": [128, 256]}, "k_type": {"values": [1, 30]}, "v_type": {"values": [1, 30]}}
+  }
+}
