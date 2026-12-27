@@ -1,4 +1,5 @@
-// The row of a BF16 matrix with the largest product, on CUDA. Formulas: ../../SPEC.md, `argmax_f32`. All pointers are device memory.
+// The row of a BF16 matrix with the largest product, or all rows whose product is within a gap of it, on CUDA. Formulas: ../../SPEC.md,
+// `argmax_f32` and `within_f32`. All pointers are device memory.
 //
 // The matrix is rearranged in place, once: the byte with a weight's sign, exponent and first 2 bits of the mantissa goes apart from the
 // byte with the rest. The first bytes give every row an upper bound; the others are read only for the rows that can still win.
@@ -38,4 +39,13 @@ int float_head_rows(const void* W, const uint8_t* base, int n, int k, const int3
 // may overlap need one each.
 size_t float_head_scratch_bytes(int n, int m);
 int float_head_argmax(const void* W, const float* rest, const uint8_t* base, int n, int k, const float* x, int m, int32_t* row, void* scratch, cudaStream_t stream);
+
+// Token t's rows whose products are at least the largest minus gap[t], in ascending order: how many in count [m], their numbers in
+// row [m][most] and their products in logit [m][most]. If there are more than `most`, count is still their number, and what row and
+// logit hold for that token means nothing. gap [m] is finite and not negative.
+// It pays if the winners stand out. A row that any token of a pass keeps is read once more for all of them, so tokens without a clear winner
+// cost up to 2.8 times a plain product with all rows.
+size_t float_head_within_scratch_bytes(int n, int m);
+int float_head_within(const void* W, const float* rest, const uint8_t* base, int n, int k, const float* x, int m, const float* gap, int most, int32_t* count,
+                      int32_t* row, float* logit, void* scratch, cudaStream_t stream);
 }

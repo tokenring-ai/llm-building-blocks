@@ -1,5 +1,5 @@
 #include "plugin.h"
-#include "nvfp4_tcgen05.h"
+#include "float_quant_tcgen05.h"
 
 #include <vector>
 
@@ -40,8 +40,8 @@ struct Buffer {
 constexpr size_t PAD = 64;  // floats between two tokens' outputs and bytes after a buffer, which must stay as they are
 
 struct State {
-    int device, m;
-    nvfp4_matrix w;
+    int device, m, op;
+    float_quant_matrix w;
     Buffer<uint8_t> W, scale, packed, scratch;
     Buffer<float> x, y;
     cudaStream_t stream = nullptr;
@@ -50,20 +50,27 @@ struct State {
         int cards = 0;
         if (cudaGetDeviceCount(&cards) != cudaSuccess || device >= cards) throw lbb::Unavailable("no CUDA device " + std::to_string(device));
         check(cudaSetDevice(device), "cudaSetDevice");
-        if (!nvfp4_tcgen05_available()) throw lbb::Unavailable("needs NVIDIA Thor (compute capability 11.0)");
-        if (std::strcmp(c.op, "mul_quant")) throw lbb::Unsupported(std::string("no operation ") + c.op);
+        if (!float_quant_tcgen05_available()) throw lbb::Unavailable("needs NVIDIA Thor (compute capability 11.0)");
+        const std::string name = c.op;
+        const int format = int(lbb::param(c, "format"));
+        if (name == "mul_quant") op = FLOAT_QUANT_NVFP4;
+        else if (name == "mul_mxfp8") op = FLOAT_QUANT_MXFP8;
+        else if (name == "mul_mxfp8x2") op = FLOAT_QUANT_MXFP8X2;
+        else throw lbb::Unsupported("no operation " + name);
+        if (op == FLOAT_QUANT_NVFP4 ? format != 0 : format != 4 && format != 5) throw lbb::Unsupported("no " + name + " for this format");
         const int64_t n = int64_t(lbb::param(c, "n")), k = int64_t(lbb::param(c, "k"));
-        if (int(lbb::param(c, "format")) != 0) throw lbb::Unsupported("format 0 (NVFP4) only");
-        if (n < 1 || k < 1 || m < 1 || k % 16) throw lbb::Unsupported("k is not a whole number of groups of 16");
-        W.load(lbb::input<uint8_t>(c, "W", n * k / 2), n * k / 2);
-        scale.load(lbb::input<uint8_t>(c, "scale", n * k / 16), n * k / 16);
-        packed.alloc(nvfp4_tcgen05_packed_bytes(int(n), int(k)) + PAD);
-        w = {int(n), int(k), W.p, packed.p, *lbb::input(c, "global_scale", 1), *lbb::input(c, "x_scale", 1)};
+        const int64_t group = format ? 32 : 16, bytes = format == 5 ? n * k : n * k / 2;
+        if (n < 1 || k < 1 || m < 1 || k % group) throw lbb::Unsupported("k is not a whole number of groups of " + std::to_string(group));
+        W.load(lbb::input<uint8_t>(c, "W", bytes), bytes);
+        scale.load(lbb::input<uint8_t>(c, "scale", n * k / group), n * k / group);
+        packed.alloc(float_quant_tcgen05_packed_bytes(format, int(n), int(k)) + PAD);
+        w = {format, int(n), int(k), W.p, packed.p, 1.f, 1.f};
+        if (!format) w.global_scale = *lbb::input(c, "global_scale", 1), w.x_scale = *lbb::input(c, "x_scale", 1);
         x.load(lbb::input(c, "x", m * k), m * k);
         y.alloc(m * (n + PAD));
-        scratch.alloc(nvfp4_tcgen05_scratch_bytes(w.n, w.k, m) + PAD);
+        scratch.alloc(float_quant_tcgen05_scratch_bytes(format, op, w.n, w.k, m) + PAD);
         check(cudaStreamCreate(&stream), "cudaStreamCreate");
-        if (nvfp4_tcgen05_pack(w.n, w.k, W.p, scale.p, packed.p, stream)) throw std::runtime_error(nvfp4_tcgen05_error());
+        if (float_quant_tcgen05_pack(format, w.n, w.k, W.p, scale.p, packed.p, stream)) throw std::runtime_error(float_quant_tcgen05_error());
         check(cudaStreamSynchronize(stream), "pack");
         packed.untouched(PAD, "packed matrix");
     }
@@ -73,7 +80,7 @@ struct State {
     void run(int reps) {
         check(cudaSetDevice(device), "cudaSetDevice");
         for (int i = 0; i < reps; ++i)
-            if (nvfp4_tcgen05_mul_quant(&w, x.p, m, y.p, w.n + PAD, scratch.p, stream)) throw std::runtime_error(nvfp4_tcgen05_error());
+            if (float_quant_tcgen05_mul(&w, op, x.p, m, y.p, w.n + PAD, scratch.p, stream)) throw std::runtime_error(float_quant_tcgen05_error());
         check(cudaStreamSynchronize(stream), "run");
     }
     void read(const lbb_case& c) {

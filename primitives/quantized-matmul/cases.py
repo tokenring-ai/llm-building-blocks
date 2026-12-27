@@ -208,6 +208,8 @@ TESTS += (
     # a little more work than fills a large GPU once, where blocks of threads may share a tile
     + [case("mul_f16", t, 12200, 1280, 300) for t in (Q3_K, Q6_K, IQ1_S)]
     + [case("mul_f16", t, 16384, 512, 300) for t in (Q5_1, Q4_K, IQ4_NL)]
+    # more than 256 tokens and enough rows for a small GPU, where tiles may be higher
+    + [case("mul_f16", Q6_K, *s) for s in ((1290, 256, 257), (1300, 2304, 500), (700, 1280, 1030))]
     # thousands of products of one sign, in which sums that cut off digits lose the most
     + [case("mul_f16", t, 1600, 8192, 300, 0.0, one_sign=1) for t in (Q8_0, Q4_0, Q4_K, IQ3_S)]
 )

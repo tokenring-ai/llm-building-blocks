@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The row with the largest product, in float64: the definition of a correct result."""
+"""The row with the largest product, or all rows close to it, in float64: the definition of a correct result."""
 import numpy as np
 
 Q8_0, Q4_K, Q5_K, Q6_K, BF16 = 8, 12, 13, 14, 30  # ggml's type numbers
@@ -53,4 +53,23 @@ def argmax(p, t):
     return {"row": row}
 
 
-OPS = {"argmax": argmax, "argmax_f32": argmax}
+def products(p, t):
+    """y [n][m]"""
+    x, W = activations(p, t), t["W"].reshape(p["n"], -1)
+    step = max(1, 2**19 // p["k"])
+    return np.concatenate([decode(p["type"], W[at : at + step]) @ x.T for at in range(0, p["n"], step)])
+
+
+def within(p, t):
+    y, m, most = products(p, t), p["m"], p["most"]
+    count = np.zeros(m, np.int32)
+    row, logit = np.full((m, most), -1, np.int32), np.zeros((m, most))  # -1 and 0 where the result means nothing
+    for i in range(m):
+        found = np.flatnonzero(y[:, i] >= y[:, i].max() - float(t["gap"][i]))
+        count[i] = len(found)
+        if len(found) <= most:
+            row[i, : len(found)], logit[i, : len(found)] = found, y[found, i]
+    return {"count": count, "row": row, "logit": logit}
+
+
+OPS = {"argmax": argmax, "argmax_f32": argmax, "within_f32": within}

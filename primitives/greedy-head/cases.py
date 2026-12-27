@@ -15,7 +15,8 @@ LAST = {Q8_0: 127, Q4_K: 15, Q5_K: 31, Q6_K: 63}
 # How much smaller the chosen row's product is than the largest, in units of sum |w| |x| of the largest.
 # One float32 rounding is 6e-8. See SPEC.md for what the bound is for.
 BOUNDS = {"argmax": {"row": 1e-6}, "argmax_f32": {"row": 1e-6}}
-BENCH_PARAMS = ("m", "type", "n", "k", "peak")
+BOUNDS["within_f32"] = {"count": 1e-6, "row": 1e-6, "logit": 1e-6}
+BENCH_PARAMS = ("m", "type", "n", "k", "peak", "gap", "most")
 
 NORMAL, COPIES, NEAR, NEGATIVE, WILD, END, LOW, CLOSE = range(8)  # the parameter `data`
 
@@ -173,7 +174,26 @@ def float_tensors(p, rng):
     return {"W": np.ascontiguousarray(W).view(np.uint8).reshape(-1), "x": x.astype(np.float32).reshape(-1)}
 
 
+def gaps(p, t):
+    """within_f32: each token's gap. `rows` 0: about `gap`. Otherwise so that that many rows belong, or a multiple of it for some tokens, with
+    the limit halfway between two logits; if it is negative, the limit is the last row's logit itself, which is too close to decide."""
+    m, n, rows = p["m"], p["n"], abs(p["rows"])
+    if not rows:
+        return (p["gap"] * np.array([1, 0.5, 2, 0.1])[np.arange(m) % 4]).astype(np.float32)
+    out = np.zeros(m, np.float32)
+    y = REF["products"](p, t)
+    for i in range(m):
+        v = np.sort(y[:, i])[::-1]
+        last = min(rows * (1 + i % 3), n) - 1
+        below = v[last + 1 :][v[last + 1 :] < v[last]]
+        out[i] = v[0] - (v[last] if p["rows"] < 0 or not len(below) else (v[last] + below[0]) / 2)
+    return out
+
+
 def tensors(op, p, rng):
+    if op == "within_f32":
+        t = float_tensors(p, rng)
+        return {**t, "gap": gaps(p, t)}
     if op == "argmax_f32":
         return float_tensors(p, rng)
     m, n, k, type, data = p["m"], p["n"], p["k"], p["type"], p["data"]
@@ -216,7 +236,59 @@ def tensors(op, p, rng):
     return {"W": W.reshape(-1), "xq": q.reshape(-1), "xd": d.view(np.uint16)}
 
 
+def within_errors(p, t, got, want):
+    """See SPEC.md. `count` and `row`: how far on the wrong side a row is that is in the list or not; `logit`: the largest error."""
+    x, W, most, inf = REF["activations"](p, t), t["W"].reshape(p["n"], -1), p["most"], float("inf")
+    error = {"count": 0.0, "row": 0.0, "logit": 0.0}
+
+    def rows(i, which):
+        """The products and s of these rows with token i."""
+        step = max(1, 2**19 // p["k"])
+        parts = [REF["decode"](p["type"], W[which[at : at + step]]) for at in range(0, len(which), step)]
+        return np.concatenate([w @ x[i] for w in parts]), np.concatenate([abs(w) @ abs(x[i]) for w in parts])
+
+    def wrong(kind, e):
+        error[kind] = max(error[kind], float(e))
+
+    for i in range(p["m"]):
+        c, wanted = int(got["count"][i]), int(want["count"][i])
+        if not 1 <= c <= p["n"]:
+            return {**error, "count": inf}
+        if c > most and c == wanted:
+            continue
+        listed = got["row"].reshape(-1, most)[i, :c].astype(np.int64)
+        if c <= most:
+            if listed[0] < 0 or listed[-1] >= p["n"] or (np.diff(listed) <= 0).any():
+                return {**error, "row": inf}
+            y, s = rows(i, listed)
+            off = abs(got["logit"].reshape(-1, most)[i, :c].astype(np.float64) - y)
+            wrong("logit", np.where(off > 0, off / np.maximum(s, np.finfo(np.float32).tiny), 0).max() if np.isfinite(off).all() else inf)
+            if c == wanted and (listed == want["row"].reshape(-1, most)[i, :c]).all():
+                continue
+        y, s = rows(i, np.arange(p["n"]))  # the lists differ: is every difference too close to decide?
+        best = int(y.argmax())
+        side, unit = y - (y[best] - float(t["gap"][i])), np.maximum(s, s[best])
+        side = np.divide(side, unit, out=np.where(side < 0, -inf, inf), where=unit > 0)
+        if c > most:  # the c rows most likely to be in
+            order = np.sort(side)[::-1]
+            wrong("count", max(-order[c - 1], order[c] if c < p["n"] else 0))
+            continue
+        inside = np.zeros(p["n"], bool)
+        inside[listed] = True
+        differ = np.flatnonzero(inside != (side >= 0))
+        if len(differ):
+            wrong("row", abs(side[differ]).max())
+        for r in differ:
+            same = np.flatnonzero(W[:, 0] == W[r, 0])
+            same = same[(W[same] == W[r]).all(axis=1)]
+            if (inside[same] != inside[r]).any():
+                return {**error, "row": inf}
+    return error
+
+
 def errors(op, p, inputs, got, want):
+    if op == "within_f32":
+        return within_errors(p, inputs, got, want)
     x, W = REF["activations"](p, inputs), inputs["W"].reshape(p["n"], -1)
     worst = 0.0
     for t, (g, w) in enumerate(zip(np.asarray(got["row"]).tolist(), want["row"].tolist())):
@@ -235,6 +307,10 @@ def errors(op, p, inputs, got, want):
 
 def case(type, n, k, m, data=NORMAL, peak=0.4):
     return "argmax_f32" if type == BF16 else "argmax", {"type": type, "n": n, "k": k, "m": m, "data": data, "peak": peak}
+
+
+def near(n, k, m, data=NORMAL, peak=0.4, gap=3.0, rows=0, most=4096):
+    return "within_f32", {"type": BF16, "n": n, "k": k, "m": m, "data": data, "peak": peak, "gap": gap, "rows": rows, "most": most}
 
 
 SHAPES = ((1, 256, 1), (15, 256, 2), (16, 512, 3), (17, 768, 8), (33, 1280, 9), (1000, 1024, 16), (4099, 2048, 17), (20011, 2560, 4))
@@ -257,6 +333,22 @@ TESTS = (
     + [case(BF16, n, k, m, LOW, 0.0) for n, k, m in ((5, 256, 1), (65, 1024, 2), (200, 2560, 5), (3001, 1024, 16))]
     + [case(BF16, n, 256, 1, CLOSE, 0.0) for n in range(33, 73)]
     + [case(BF16, n, 1024, m, CLOSE, 0.0) for n in (100, 2100) for m in (1, 3)]
+    # all rows within a gap of the largest: one or a few
+    + [near(n, k, m, most=64) for n, k, m in SHAPES + ((64, 1152, 2), (129, 896, 5), (300, 4096, 6), (300, 5120, 7))]
+    + [near(131072 + 5, 2048, 16, rows=50)]
+    # the winner and its copies alone (gap 0), and more rows, with the limit between two logits and on one
+    + [near(5003, 1024, m, data, 0.4, rows=rows) for data in (COPIES, NEAR, NEGATIVE, WILD, END) for m in (1, 7) for rows in (-1, 20, -90)]
+    # no clear winner; a token that is all zero
+    + [near(n, 1024, m, data, 0.0, rows=rows, most=5003) for data in (NORMAL, WILD) for n in (31, 5003) for m in (1, 5, 18) for rows in (-1, 300)]
+    # the order is in the low bits; many logits are close to the limit
+    + [near(n, k, m, LOW, 0.0, rows=rows) for n, k, m in ((5, 256, 1), (65, 1024, 2), (3001, 1024, 16)) for rows in (1, -3)]
+    + [near(n, 1024, m, CLOSE, 0.0, rows=rows) for n in (100, 2100) for m in (1, 3) for rows in (-1, 40, -700)]
+    # as many rows as there is room for, one more, and many more
+    + [near(5003, 1024, m, NORMAL, 0.0, rows=rows, most=100) for m in (1, 2) for rows in (100, 101, 1500)]
+    + [near(5003, 1024, 2, NORMAL, 0.4, rows=2, most=1)]
+    # every row: a gap larger than all differences
+    + [near(n, 1024, 2, NORMAL, 0.4, gap=1e30, most=most) for n, most in ((255, 255), (256, 300), (5003, 5003), (5003, 5002))]
 )
 # A vocabulary of 248,320 tokens, as Qwen's; without a clear winner, bounds rule out little
 BENCH = [case(t, 248320, 2048, m, NORMAL, peak) for t in TYPES + (BF16,) for m in (1, 16) for peak in (0.4, 0.0)]
+BENCH += [near(248320, 2048, m, NORMAL, peak) for m in (1, 4, 16) for peak in (0.4, 0.15, 0.0)]

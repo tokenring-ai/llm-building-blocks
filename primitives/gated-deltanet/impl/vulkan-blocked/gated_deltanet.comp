@@ -117,6 +117,14 @@ void main() {
     }
 
     for (uint t = p.first; t < end; t += B) {
+        // Needed last, by the first subgroup; asked for first, so that they arrive while the sums are made.
+        float vt[B], bt[B], gt[B];
+        if (group == 0)
+            [[unroll]] for (uint i = 0; i < B; ++i) {
+                const uint token = min(t + i, end - 1) * p.nv + head;
+                vt[i] = v[token * p.dv + min(col0 + lane, p.dv - 1)], bt[i] = beta[token], gt[i] = g[token];
+            }
+
         // The sums over all keys that do not involve the state.
         float part[GROUPS][32];
         [[unroll]] for (uint a = 0; a < GROUPS; ++a)
@@ -176,8 +184,7 @@ void main() {
             [[unroll]] for (uint i = 0; i < B; ++i) {
                 const bool there = t + i < end && c < p.dv;
                 const uint token = min(t + i, end - 1) * p.nv + head;
-                const float vi = v[token * p.dv + min(c, p.dv - 1)], bi = beta[token], gi = g[token];
-                const float d = t + i < end ? exp1(gi) : 1.0;
+                const float d = t + i < end ? exp1(gt[i]) : 1.0;
                 const float ki = p.l2norm != 0 ? inversesqrt(sums[KK + pair(i, i)] + p.eps) : 1.0;
                 const float qi = p.l2norm != 0 ? scale * inversesqrt(sums[i] + p.eps) : scale;
                 all *= d;
@@ -187,7 +194,7 @@ void main() {
                     seen = fma(u[j], sums[KK + pair(j, i)], seen);
                     result = fma(u[j], sums[KQ + pair(j, i)], result);
                 }
-                u[i] = there ? ki * (bi * (vi - ki * seen)) : 0.0;
+                u[i] = there ? ki * (bt[i] * (vt[i] - ki * seen)) : 0.0;
                 result = fma(u[i], sums[KQ + pair(i, i)], result);
                 if (there) y[token * p.dv + c] = qi * result;
             }

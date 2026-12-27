@@ -6,15 +6,21 @@
   "authors": ["Mark Dierolf"],
   "license": "MIT",
   "license_file": "LICENSE",
-  "origin": "tr-infer (MIT), crates/tr-model/src/cuda at 588ebd4f7: attn_tc_attend_tma of attn_tcgen05.cuh. Changed: one plain cache instead of several sequences, pages and rings; no gate on the output; no other formats of the cache; keys and values of different types; tokens whose query heads do not divide 128. The instructions follow NVIDIA's PTX manual. tr-infer is not public; its copyright holder contributed this.",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda at 588ebd4f7, and at 4fe528627 for Q8_0 and FP8: attn_tc_attend_tma and attn_tc_attend of attn_tcgen05.cuh. Changed: one plain cache instead of several sequences, pages and rings; no gate on the output; no other formats of the cache; Q8_0 and FP8 in two arrays; keys and values of different types; tokens whose query heads do not divide 128; queries are also scaled up into float16's range; FP8's scales are taken relative to the largest one. The instructions follow NVIDIA's PTX manual. tr-infer is not public; its copyright holder contributed this.",
   "lossy": {
     "attend": {
-      "why": "queries and softmax weights are one float16 number each instead of a pair, for a bfloat16 cache one bfloat16 number, and sums over the whole cache stay in the tensor cores, which cut them off. The limits are as wide as the median token of a case with nearly one-hot weights needs",
+      "why": "queries, softmax weights and the numbers of a Q8_0 cache are one float16 number each instead of a pair, for a bfloat16 cache one bfloat16 number, and sums over the whole cache stay in the tensor cores, which cut them off. The limits are as wide as the median token of a case with nearly one-hot weights needs",
+      "limit": {"y": 0.02, "long": 0.02},
+      "median_limit": 0.02
+    },
+    "attend_fp8": {
+      "why": "as attend for a float16 cache, and the product of an E4M3 code and its scale is one float16 number too",
       "limit": {"y": 0.02, "long": 0.02},
       "median_limit": 0.02
     }
   },
   "ops": {
-    "attend": {"dim": {"values": [128, 256]}, "k_type": {"values": [1, 30]}, "v_type": {"values": [1, 30]}}
+    "attend": {"dim": {"values": [128, 256]}, "k_type": {"values": [1, 8, 30]}, "v_type": {"values": [1, 8, 30]}},
+    "attend_fp8": {"dim": {"values": [128, 256]}}
   }
 }

@@ -3,8 +3,17 @@
 import numpy as np
 
 F32, F16, Q8_0, BF16 = 0, 1, 8, 30  # ggml's numbers
+FP8 = 100  # what `attend_fp8` has, which takes no types; ggml has no number for it
 BLOCK = 32  # values that share a scale in Q8_0
 TOKENS = 64  # taken together, only to bound the memory
+
+
+def e4m3(codes):
+    """The numbers of uint8 codes: sign, 4 bits of exponent, 3 of fraction. 127 and 255 are NaN."""
+    c = codes.astype(np.int64)
+    e, f = c >> 3 & 15, c & 7
+    x = np.where(e > 0, (8 + f) * 2.0 ** (e - 10.0), f * 2.0**-9)
+    return np.where(c & 127 == 127, np.nan, np.where(c & 128, -x, x))
 
 
 def stored(t, name, type, rows, head):
@@ -13,6 +22,8 @@ def stored(t, name, type, rows, head):
         codes = t[name + "_codes"][rows, head].view(np.int8).astype(np.float64)
         scales = t[name + "_scales"][rows, head].view(np.float16).astype(np.float64)
         return codes * scales.repeat(BLOCK, axis=1)
+    if type == FP8:
+        return e4m3(t[name + "_codes"][rows, head]) * t[name + "_scales"][rows, head].astype(np.float64)[..., None]
     x = t[name][rows, head]
     if type == F16:
         x = x.view(np.float16)
@@ -39,8 +50,8 @@ def heads(p, t):
         j = np.arange(seen.start, seen.stop)
         visible = (j >= first[:, None]) & (j <= last[:, None])
         for kv in range(p["kv_heads"]):
-            k = stored(t, "k", p["k_type"], seen, kv)
-            v = stored(t, "v", p["v_type"], seen, kv)
+            k = stored(t, "k", p.get("k_type", FP8), seen, kv)
+            v = stored(t, "v", p.get("v_type", FP8), seen, kv)
             for h in range(kv * group, (kv + 1) * group):
                 q = t["q"][tokens, h].astype(np.float64)
                 s = np.where(visible, p["scale"] * (q @ k.T), -np.inf)
@@ -63,4 +74,13 @@ def steepness(p, t):
     return a
 
 
-OPS = {"attend": attend}
+def steepness_fp8(p, t):
+    """[token][head]: the larger of `steepness` and the same averaged by what the positions add to y, weight times size of the value."""
+    a = np.zeros((p["m"], p["heads"]))
+    for tokens, h, q, k, v, w in heads(p, t):
+        terms, adds = abs(p["scale"]) * (abs(q) @ abs(k).T), w * np.linalg.norm(v, axis=1)
+        a[tokens, h] = np.maximum((w * terms).sum(axis=1), (adds * terms).sum(axis=1) / np.maximum(adds.sum(axis=1), np.finfo(float).tiny))
+    return a
+
+
+OPS = {"attend": attend, "attend_fp8": attend}

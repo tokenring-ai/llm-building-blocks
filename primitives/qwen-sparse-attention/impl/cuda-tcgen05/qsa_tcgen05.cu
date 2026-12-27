@@ -5,13 +5,13 @@
 //   the 128 lanes of the tensor cores' own memory ("tensor memory", TMEM), reads the union of its lists once, in tiles of 64
 //   positions. A mask of 16 bits a position says which tokens listed it; for the others its score is minus infinity.
 //   A block of `tiles` is a pipeline:
-//     2 warps    bring keys and values into shared memory
+//     2 warps    bring keys and values into shared memory, one each
 //     1 thread   starts the products: scores = queries x keys, and sums = weights x values
 //     16 warps   turn a tile's scores into weights, a row of 128 four threads, and add up the tiles' sums
 //   Barriers in shared memory count what each step needs.
 //
 // Both compute with float16 pairs: a query, a weight and a Q8_0 number is the sum of two float16 numbers, about 23 bits. For the range that
-// float16 lacks, a query head is brought near 2^8 by a power of two and the weights are multiplied by 2^14. The softmax is a
+// float16 lacks, a query head is brought near 2^8 by a power of two and the weights are multiplied by one. The softmax is a
 // running one: a weight is relative to the largest score so far, and a new maximum shrinks what was added up before it.
 // The tensor cores cut their sums off instead of rounding them, so that sums over tiles are kept in float32 outside.
 //
@@ -38,11 +38,18 @@ namespace {
 constexpr int D = 256;  // channels of a head
 constexpr int F16 = 1, Q8_0 = 8;
 constexpr unsigned ALL = 0xffffffffu;
-constexpr float WEIGHT_ONE = 16384.f;  // what a weight of 1 is stored as
+constexpr float WEIGHT_ONE = 16384.f;  // what `rows` stores a weight of 1 as
 
 __host__ __device__ constexpr int up(int a, int b) { return (a + b - 1) / b; }
 
 __device__ __forceinline__ uint32_t shared_address(const void* p) { return uint32_t(__cvta_generic_to_shared(p)); }
+
+// 2^x, and 0 below 2^-126: exp2f would take several instructions to give subnormal numbers.
+__device__ __forceinline__ float two_to(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
 
 // Two numbers as two pairs: the nearest float16 numbers, and those nearest to what these leave.
 __device__ __forceinline__ void split(float a, float b, uint32_t& hi, uint32_t& lo) {
@@ -268,14 +275,14 @@ __global__ void __launch_bounds__(WARPS * 32) rows(const Args args) {
             best[h] = fmaxf(best[h], __shfl_xor_sync(ALL, best[h], 1));
             best[h] = fmaxf(best[h], __shfl_xor_sync(ALL, best[h], 2));
             const float higher = fmaxf(top[h], best[h]);
-            shrink[h] = exp2f(top[h] - higher);
+            shrink[h] = two_to(top[h] - higher);
             top[h] = higher;
             total[h] *= shrink[h];
         }
         uint32_t ph[4], pl[4];
         UNROLL for (int j = 0; j < 2; ++j)
             UNROLL for (int h = 0; h < 2; ++h) {
-                const float u = exp2f(s[j][2 * h] - top[h]) * WEIGHT_ONE, v = exp2f(s[j][2 * h + 1] - top[h]) * WEIGHT_ONE;
+                const float u = two_to(s[j][2 * h] - top[h]) * WEIGHT_ONE, v = two_to(s[j][2 * h + 1] - top[h]) * WEIGHT_ONE;
                 total[h] += u + v;
                 split(u, v, ph[2 * j + h], pl[2 * j + h]);
             }
@@ -446,6 +453,10 @@ __device__ __forceinline__ void tmem_load(uint32_t address, float (&r)[16]) {
                  : "r"(address) : "memory");
     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
 }
+__device__ __forceinline__ void tmem_store(uint32_t address, const uint32_t (&r)[8]) {
+    asm volatile("tcgen05.st.sync.aligned.32x32b.x8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};" ::"r"(address), "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]),
+                 "r"(r[4]), "r"(r[5]), "r"(r[6]), "r"(r[7]) : "memory");
+}
 __device__ __forceinline__ void tmem_store(uint32_t address, const uint32_t (&r)[16]) {
     asm volatile("tcgen05.st.sync.aligned.32x32b.x16.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16};" ::"r"(address), "r"(r[0]),
                  "r"(r[1]), "r"(r[2]), "r"(r[3]), "r"(r[4]), "r"(r[5]), "r"(r[6]), "r"(r[7]), "r"(r[8]), "r"(r[9]), "r"(r[10]), "r"(r[11]),
@@ -483,7 +494,8 @@ __device__ __forceinline__ void commit(uint64_t* bar) {
 // ---- The tiles of a union ----
 
 constexpr int WEIGHERS = 512;  // threads
-
+constexpr float UNIT = 256.f;  // what `tiles` stores a weight of 1 as
+constexpr float ROOM = 7.f;    // so a score may be this much above what the weights are relative to: 2^15 fits float16
 
 // Columns of tensor memory.
 constexpr uint32_t SCORES = 0;      // two tiles of 64
@@ -498,18 +510,20 @@ __device__ __forceinline__ int tile_place(int block, int row, int piece) { retur
 
 // Fills the 227 KiB of shared memory a block of Thor may have. There is room for two tiles of a float16 cache, or for one of
 // Q8_0, which is a pair.
-// - float16: loaders have the hardware copy a tile while the other one is computed.
+// - float16: loaders have the hardware copy a tile while the other one is computed. Keys and values each have their loaders, as the room
+//   for a tile's keys is free again long before that for its values.
 // - Q8_0: decoding is work for many threads, so the weighers do it: the next tile's keys once this one's scores are there, a tile's values
 //   once the last one's sums are. They ask for the codes one step earlier, so as not to wait for them.
 template <bool CODES>
 struct alignas(1024) Shared {
     static constexpr int LOADERS = CODES ? 0 : 64, THREADS = WEIGHERS + LOADERS + 32;
+    static constexpr int TOGETHER = CODES ? 2 : 1;  // tiles whose sums are added up in tensor memory
     static constexpr int BROUGHT = CODES ? 1 : 2;  // tiles of keys
     __half keys[2][KEYS * D], values[2][KEYS * D];  // of the two tiles, or the halves of the pair
     __half queries_low[LANES * D], weights[LANES * KEYS], weights_low[LANES * KEYS];
-    uint16_t masks[2][KEYS];
+    uint16_t masks[4][KEYS];  // four, as they come with the keys and are needed for longer
     float quarter[4][LANES];  // what the four threads of a lane tell each other
-    uint64_t brought[BROUGHT], used[2], scored[2], weighed, summed;
+    uint64_t brought[BROUGHT], values_here[2], keys_used[2], values_used[2], scored[2], weighed, summed;
     uint32_t tmem;
 };
 
@@ -519,7 +533,7 @@ __global__ void __launch_bounds__(Shared<CODES>::THREADS, 1) tiles(const Args ar
     PDL_WAIT();
     extern __shared__ __align__(1024) unsigned char raw[];
     using S = Shared<CODES>;
-    constexpr int LOADERS = S::LOADERS, BROUGHT = S::BROUGHT;
+    constexpr int TOGETHER = S::TOGETHER, LOADERS = S::LOADERS, BROUGHT = S::BROUGHT;
     S& s = *reinterpret_cast<S*>(raw);
     const QsaTcgen05Args& a = args.a;
     const int group = blockIdx.x, kv = blockIdx.y, tid = threadIdx.x, warp = tid >> 5;
@@ -530,8 +544,8 @@ __global__ void __launch_bounds__(Shared<CODES>::THREADS, 1) tiles(const Args ar
 
     if (warp == 0) tmem_alloc(&s.tmem);
     if (tid == 0) {
-        UNROLL for (int i = 0; i < BROUGHT; ++i) bar_init(&s.brought[i], CODES ? WEIGHERS : LOADERS);
-        UNROLL for (int i = 0; i < 2; ++i) bar_init(&s.used[i], 1), bar_init(&s.scored[i], 1);
+        UNROLL for (int i = 0; i < BROUGHT; ++i) bar_init(&s.brought[i], CODES ? WEIGHERS : LOADERS / 2);
+        UNROLL for (int i = 0; i < 2; ++i) bar_init(&s.values_here[i], CODES ? 1 : LOADERS / 2), bar_init(&s.keys_used[i], 1), bar_init(&s.values_used[i], 1), bar_init(&s.scored[i], 1);
         bar_init(&s.weighed, WEIGHERS), bar_init(&s.summed, 1);
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
@@ -578,23 +592,23 @@ __global__ void __launch_bounds__(Shared<CODES>::THREADS, 1) tiles(const Args ar
 
     if (warp >= WEIGHERS / 32 && warp < (WEIGHERS + LOADERS) / 32) {
         if constexpr (!CODES) {
-            // Pieces of 16 bytes: 4 blocks of 64 channels, 64 rows, 8 pieces
-            const int mine = tid - WEIGHERS;
-            constexpr int ROWS_OF = KEYS / (LOADERS / 8);  // of a loader, which has a piece of each block of each of them
-            for (int j = 0; j < steps; ++j) {
-                const int st = j & 1;
-                size_t from[ROWS_OF];
-                UNROLL for (int u = 0; u < ROWS_OF; ++u) from[u] = cache_row(j * KEYS + u * 8 + (mine >> 3));
-                if (j >= 2) bar_wait(&s.used[st], (j / 2 - 1) & 1);
-                UNROLL for (int block = 0; block < D / 64; ++block)
-                    UNROLL for (int u = 0; u < ROWS_OF; ++u) {
-                        const int r = u * 8 + (mine >> 3), piece = mine & 7, c = block * 64 + piece * 8;
-                        copy16(reinterpret_cast<char*>(s.keys[st]) + tile_place(block, r, piece), static_cast<const __half*>(a.keys.data) + from[u] * D + c);
-                        copy16(reinterpret_cast<char*>(s.values[st]) + tile_place(block, r, piece), static_cast<const __half*>(a.values.data) + from[u] * D + c);
-                    }
-                if (mine < KEYS / 8) copy16(&s.masks[st][mine * 8], masks + j * KEYS + mine * 8);
-                bar_arrive_after_copies(&s.brought[st]);
-            }
+            // Of a tile's pieces of 16 bytes (4 blocks of 64 channels, 64 rows, 8 pieces) a loader has one of each block of every fourth row.
+            const int mine = tid & 31;
+            const auto load = [&](const void* cache, __half (&tiles)[2][KEYS * D], uint64_t (&here)[2], uint64_t (&used)[2], bool keys) {
+                for (int j = 0; j < steps; ++j) {
+                    const int st = j & 1;
+                    size_t from[KEYS / 4];
+                    UNROLL for (int u = 0; u < KEYS / 4; ++u) from[u] = cache_row(j * KEYS + u * 4 + (mine >> 3));
+                    if (j >= 2) bar_wait(&used[st], (j / 2 - 1) & 1);
+                    UNROLL for (int block = 0; block < D / 64; ++block)
+                        UNROLL for (int u = 0; u < KEYS / 4; ++u)
+                            copy16(reinterpret_cast<char*>(tiles[st]) + tile_place(block, u * 4 + (mine >> 3), mine & 7), static_cast<const __half*>(cache) + from[u] * D + block * 64 + (mine & 7) * 8);
+                    if (keys && mine < KEYS / 8) copy16(&s.masks[j & 3][mine * 8], masks + j * KEYS + mine * 8);
+                    bar_arrive_after_copies(&here[st]);
+                }
+            };
+            if (warp == WEIGHERS / 32) load(a.keys.data, s.keys, s.brought, s.keys_used, true);
+            else load(a.values.data, s.values, s.values_here, s.values_used, false);
         }
     } else if (tid == WEIGHERS + LOADERS) {
         const uint32_t to_scores = product(KEYS, false), to_sums = product(D, true);
@@ -611,37 +625,39 @@ __global__ void __launch_bounds__(Shared<CODES>::THREADS, 1) tiles(const Args ar
                 UNROLL for (int c = 0; c < D / 16; ++c) multiply_from_tmem(to, tmem + QUERIES + 8 * c, kl + step(c), to_scores, 1);
             }
             UNROLL for (int c = 0; c < D / 16; ++c) multiply_from_tmem(to, tmem + QUERIES + 8 * c, k + step(c), to_scores, 1);
+            if constexpr (!CODES) commit(&s.keys_used[j & 1]);
             commit(&s.scored[j & 1]);
         };
         if (steps) score(0);
         for (int j = 0; j < steps; ++j) {
             if (j + 1 < steps) score(j + 1);
+            if constexpr (!CODES) bar_wait(&s.values_here[j & 1], j >> 1 & 1);
             bar_wait(&s.weighed, j & 1);
             tmem_after_sync();
             const uint64_t v = matrix(s.values[j % BROUGHT], KEYS * 128, 1024, SWIZZLE_128), vl = matrix(s.values[1], KEYS * 128, 1024, SWIZZLE_128);
             const uint32_t to = tmem + SUMS;
-            UNROLL for (int i = 0; i < KEYS / 16; ++i) multiply(to, wl + 16 * i, v + 128 * i, to_sums, i);
+            UNROLL for (int i = 0; i < KEYS / 16; ++i) multiply(to, wl + 16 * i, v + 128 * i, to_sums, j % TOGETHER + i);
             if constexpr (CODES) {
                 UNROLL for (int i = 0; i < KEYS / 16; ++i) multiply(to, w + 16 * i, vl + 128 * i, to_sums, 1);
             }
             UNROLL for (int i = 0; i < KEYS / 16; ++i) multiply(to, w + 16 * i, v + 128 * i, to_sums, 1);
             if constexpr (!CODES) {
-                commit(&s.used[j & 1]);
+                commit(&s.values_used[j & 1]);
             }
             commit(&s.summed);
         }
     } else if (warp < WEIGHERS / 32) {
         const uint32_t bit = live ? 1u << token : 0u;
-        float top = -INFINITY, total = 0.f, sum[64];
+        // Weights are relative to 2^`top`, which is the largest score so far or up to ROOM below it. `sum` is relative to an older one
+        // and to be multiplied by `shrink`.
+        float top = -INFINITY, shrink = 1.f, total = 0.f, sum[64];
         UNROLL for (int c = 0; c < 64; ++c) sum[c] = 0.f;
-        // Adds the last tile's sums.
-        const auto add = [&](int j) {
-            bar_wait(&s.summed, j & 1);
-            tmem_after_sync();
+        const uint32_t sums = lanes + SUMS + part * 64;
+        const auto add = [&] {  // the sums in tensor memory
             UNROLL for (int c = 0; c < 64; c += 8) {
                 float o[8];
-                tmem_load(lanes + SUMS + part * 64 + c, o);
-                UNROLL for (int e = 0; e < 8; ++e) sum[c + e] += o[e];
+                tmem_load(sums + c, o);
+                UNROLL for (int e = 0; e < 8; ++e) sum[c + e] = fmaf(sum[c + e], shrink, o[e]);
             }
         };
         // Q8_0: a weigher decodes one piece of each block of one row of a tile.
@@ -667,7 +683,7 @@ __global__ void __launch_bounds__(Shared<CODES>::THREADS, 1) tiles(const Args ar
         const auto decode_keys = [&](const Codes& x, int j) {
             if (!CODES || j >= steps) return;
             decode(x, s.keys);
-            if (tid < KEYS / 8) *reinterpret_cast<uint4*>(&s.masks[j & 1][tid * 8]) = *reinterpret_cast<const uint4*>(masks + j * KEYS + tid * 8);
+            if (tid < KEYS / 8) *reinterpret_cast<uint4*>(&s.masks[j & 3][tid * 8]) = *reinterpret_cast<const uint4*>(masks + j * KEYS + tid * 8);
             shared_to_products();
             bar_arrive(&s.brought[0]);
         };
@@ -683,7 +699,7 @@ __global__ void __launch_bounds__(Shared<CODES>::THREADS, 1) tiles(const Args ar
             ask(a.keys, j + 2, next_keys);
             float x[16], best = -INFINITY;
             tmem_load(lanes + SCORES + (j & 1) * KEYS + part * 16, x);
-            const uint32_t* mask = reinterpret_cast<const uint32_t*>(s.masks[j & 1] + part * 16);
+            const uint32_t* mask = reinterpret_cast<const uint32_t*>(s.masks[j & 3] + part * 16);
             UNROLL for (int e = 0; e < 16; e += 2) {
                 const uint32_t two = mask[e / 2];
                 x[e] = two & bit ? x[e] * back : -INFINITY;
@@ -694,22 +710,37 @@ __global__ void __launch_bounds__(Shared<CODES>::THREADS, 1) tiles(const Args ar
             sync_lanes();
             best = fmaxf(fmaxf(s.quarter[0][row], s.quarter[1][row]), fmaxf(s.quarter[2][row], s.quarter[3][row]));
             sync_lanes();
-            float shrink = 1.f;
-            if (best > top) shrink = exp2f(top - best), top = best;
-            total *= shrink;
+            const bool fresh = j % TOGETHER == 0;  // sums in tensor memory begin anew
+            float less = 1.f;
+            if (fresh ? best > top : best > top + ROOM) less = two_to(top - best), top = best;
+            const float from = top > -INFINITY ? top : 0.f;  // nothing seen yet: the weights become zero
             uint32_t hi[8], lo[8];
+            float here = 0.f;
             UNROLL for (int e = 0; e < 8; ++e) {
-                const bool any = top > -INFINITY;
-                const float u = any ? exp2f(x[2 * e] - top) * WEIGHT_ONE : 0.f, v = any ? exp2f(x[2 * e + 1] - top) * WEIGHT_ONE : 0.f;
-                total += u + v;
+                const float u = two_to(x[2 * e] - from) * UNIT, v = two_to(x[2 * e + 1] - from) * UNIT;
+                here += u + v;
                 split(u, v, hi[e], lo[e]);
             }
-            if (j) add(j - 1);
+            total = fmaf(total, less, here);
+            if (j) bar_wait(&s.summed, (j - 1) & 1);
+            tmem_after_sync();
+            if (fresh) {
+                if (j) add();
+                shrink = less;
+            } else if (shrink *= less; __any_sync(ALL, less != 1.f)) {
+                UNROLL for (int c = 0; c < 64; c += 8) {
+                    float o[8];
+                    uint32_t u[8];
+                    tmem_load(sums + c, o);
+                    UNROLL for (int e = 0; e < 8; ++e) u[e] = __float_as_uint(o[e] * less);
+                    tmem_store(sums + c, u);
+                }
+                asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+            }
             if constexpr (CODES) {
                 decode(next_values, s.values);
                 ask(a.values, j + 1, next_values);
             }
-            UNROLL for (int c = 0; c < 64; ++c) sum[c] *= shrink;
             UNROLL for (int e = 0; e < 8; e += 4) {
                 const int to = place(row, part * 16 + 2 * e, KEYS);
                 *reinterpret_cast<uint4*>(reinterpret_cast<char*>(s.weights) + to) = make_uint4(hi[e], hi[e + 1], hi[e + 2], hi[e + 3]);
@@ -722,7 +753,11 @@ __global__ void __launch_bounds__(Shared<CODES>::THREADS, 1) tiles(const Args ar
         s.quarter[part][row] = total;
         sync_lanes();
         total = s.quarter[0][row] + s.quarter[1][row] + s.quarter[2][row] + s.quarter[3][row];
-        if (steps) add(steps - 1);
+        if (steps) {
+            bar_wait(&s.summed, (steps - 1) & 1);
+            tmem_after_sync();
+            add();
+        }
         const float inv = total > 0.f ? 1.f / total : 0.f;  // 0: an empty list
         if (live)
             UNROLL for (int c = 0; c < 64; c += 4)

@@ -14,7 +14,7 @@ shared expert, to 5e-14, for all four of its types. The reference's `experts` gi
 [transformers](https://github.com/huggingface/transformers) 5.27.1 in float64, to 1e-14, for all types, with
 the weights decoded by ggml's Python package, by compressed-tensors 0.21.0 (NVFP4, MXFP4, its integers), by PyTorch's own FP8 type, by
 AutoAWQ, by MLX, or for GPTQ from its rows read as one long integer (`type` 101 and above with transformers 5.17.0). So does
-`experts_f16`, with that class's activations and weights converted by PyTorch. That class has no `act` 1; it was compared with a
+`experts_f16`, with that class's activations and weights converted by PyTorch, and `experts_mxfp8` (transformers 5.16.1, activations rounded with PyTorch's `float8_e4m3fn`). That class has no `act` 1; it was compared with a
 separate program in PyTorch, float64 as well. For `experts_quant` the same class with
 compressed-tensors' `fake_quantize` and PyTorch's bfloat16 conversion gives the same result, but for
 some tokens whose sums lie next to the middle of two bfloat16; those are within what `errors()` accepts.
@@ -55,6 +55,7 @@ All three tensors have the same `type`. There is no padding between rows, matric
 |---|---|---|---|
 | 2, 3, 6, 7, 8 | GGUF `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0` | 32 | `columns / 32` times 18, 20, 22, 24, 34 |
 | 10, 11, 12, 13, 14 | GGUF `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` | 256 | `columns / 256` times 84, 110, 144, 176, 210 |
+| 20 | GGUF `IQ4_NL` | 32 | `columns / 32` times 18 |
 | 30 | bfloat16 | 1 | `columns * 2` |
 | 100 | NVFP4 | 16 | `columns / 2`, and `columns / 16` of scales |
 | 101, 102, 103 | FP8 with a scale for an expert's matrix, for a row, for 128 x 128 weights | 32 | `columns` |
@@ -196,6 +197,25 @@ additions lose digits; adding the products of every 32 columns to the sum in ord
 As in `experts_quant`, a value of `f` next to the middle between two float16 may be rounded either way, and `errors()` accepts what
 that can lead to.
 
+### `experts_mxfp8`: `idx, weight, x, gate, up, down` -> `y`
+
+`experts` with MXFP4 weights (`type` 104) and the activations of all three products rounded to MXFP8, which the tensor cores of NVIDIA's
+Blackwell GPUs multiply MXFP4 with as they are. Nothing is calibrated. It is **another operation**: the test data's median token changes by 5%.
+
+```
+X    = mxfp8(x[t])                                  [h]
+f    = silu(gate[e] X) * (up[e] X)                  [ffn]
+y[t] = sum over j of weight[t][j] * (down[e] mxfp8(f))  with e = idx[t][j]
+```
+
+- `mxfp8(v)` is what [`mul_mxfp8`](../float-quant-matmul/SPEC.md#mul_mxfp8) does to its activations: for every 32 columns the smallest integer
+  `e` with `max|v| <= 448 * 2^e`, and each value becomes `2^e E4M3(v / 2^e)`, halves to the even mantissa; zeros where `e` is below -126.
+- Parameters: those of `experts` without `act`, with `type` 104.
+- The sums inside the products, the silu and the sum over the experts are in about float32 precision, in any order.
+- Everything about `idx` and `weight` is as in `experts`.
+- A value of `f` next to the middle between two codes may be rounded either way, and a block's `e` may be either of two where its largest value is next
+  to `448 * 2^e`. `errors()` accepts what that can lead to, as in `experts_quant` (below).
+
 ### `experts_quant`: `idx, weight, x, gate, up, down`, their scales, `x_scale, f_scale` -> `y`
 
 NVFP4 experts (`type` 100) with the activations rounded to NVFP4 too, and what lies between the products
@@ -320,7 +340,7 @@ see the same `x` and are added to `y`. `step` has both, but for the shared exper
 ## Accuracy
 
 `weight` and `y` are compared with the float64 reference by relative L2 error, one token at a time; for
-`experts_quant`, `experts_f16` and `experts_fp4x2` only what lies outside the range of right results counts. The
+`experts_quant`, `experts_f16`, `experts_fp4x2` and `experts_mxfp8` only what lies outside the range of right results counts. The
 weights are judged for the experts that were chosen. `idx` is judged by `errors()` in
 [`cases.py`](cases.py): it must hold `k` different experts and keep the rule for ties, and no expert may
 come before another, or be chosen over it, whose `s + bias` is larger by more than the bound, in units of

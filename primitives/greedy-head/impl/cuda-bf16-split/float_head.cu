@@ -7,9 +7,15 @@
 // rounding of all sums. Five kernels for up to 16 tokens: `norm` takes |x|; `estimate` reads the high bytes, half of the matrix, for
 // v * x; `bar` takes the exact product of the row with the largest estimate; `filter` lists the other rows whose bound is not below
 // it; `refine` takes their products and the first of the largest.
+//
+// For all rows within a gap of the largest, `keep` lists the rows whose bound reaches bar - gap for any of the tokens, and `replace` reads
+// each of them once and puts its exact products with all tokens in the place of the estimates. A row that is not listed has bounds, so
+// estimates too, below bar - gap, and the largest product is not below bar. So the rows asked for are those whose entry is now at least
+// the largest minus the gap: `tally` counts them in every 256 rows, `gather` writes them in order.
 #include "float_head.h"
 
 #include <algorithm>
+#include <climits>
 #include <cuda_bf16.h>
 #include <stdexcept>
 #include <string>
@@ -34,7 +40,7 @@
 namespace {
 
 constexpr int TILE = 64, THREADS = 256, WARPS = THREADS / 32, TOKENS = 16;
-constexpr int ESTIMATE_BLOCKS = 1024, REFINE_BLOCKS = 256;
+constexpr int ESTIMATE_BLOCKS = 1024, REFINE_BLOCKS = 256, REPLACE_BLOCKS = 1024;
 
 struct State {  // of a token
     float norm;
@@ -42,6 +48,7 @@ struct State {  // of a token
     int first;  // the row whose product is the bar
     int count;  // of the rows to refine
     unsigned done;
+    int top;  // key_of the largest exact product
 };
 
 struct Row {
@@ -85,6 +92,10 @@ __device__ __forceinline__ uint32_t exact(uint32_t h, uint32_t l, uint32_t expon
 __device__ __forceinline__ float dot2(uint32_t w, float x0, float x1, float sum) {
     return fmaf(__uint_as_float(w & 0xffff0000u), x1, fmaf(__uint_as_float(w << 16), x0, sum));
 }
+
+// Integers in the order of the numbers, for atomicMax; and back.
+__device__ __forceinline__ int key_of(float v) { return __float_as_int(v) ^ (__float_as_int(v) >> 31 & 0x7fffffff); }
+__device__ __forceinline__ float of_key(int v) { return __int_as_float(v ^ (v >> 31 & 0x7fffffff)); }
 
 // The exact product of a row, by the 32 threads of a warp; the result is thread 0's.
 __device__ __forceinline__ float product(const uint8_t* W, const uint8_t* base, int r, int n, int k, const float* x) {
@@ -332,7 +343,7 @@ __global__ void bar_kernel(const uint8_t* __restrict__ W, const uint8_t* __restr
     if (threadIdx.x < 32) {
         const int first = row[0];
         const float bar = product(W, base, first, n, k, x + size_t(t) * k);
-        if (threadIdx.x == 0) st[t].bar = bar, st[t].first = first, st[t].count = 0, st[t].done = 0;
+        if (threadIdx.x == 0) st[t].bar = bar, st[t].first = first, st[t].count = 0, st[t].done = 0, st[t].top = INT_MIN;
     }
 }
 
@@ -394,6 +405,106 @@ __global__ void refine_kernel(const uint8_t* __restrict__ W, const uint8_t* __re
     }
 }
 
+// Lists the rows that any of the `tokens` tokens keeps. The bound's margins are those of filter_kernel, so the bar's own row is among them.
+__global__ void keep_kernel(int n, int tokens, const float* __restrict__ y, const float* __restrict__ rest, const float* __restrict__ gap, State* __restrict__ st,
+                            int* __restrict__ list) {
+    PDL_WAIT();
+    const int r = blockIdx.x * THREADS + threadIdx.x, lane = threadIdx.x & 31;
+    bool keep = false;
+    if (r < n) {
+        const float off = rest[r];
+        for (int t = 0; t < tokens; ++t) keep |= !(fmaf(st[t].norm, off, y[size_t(t) * n + r]) + 1e-5f < st[t].bar - gap[t]);
+    }
+    const unsigned mask = __ballot_sync(~0u, keep);
+    if (!mask) return;
+    int at = lane ? 0 : atomicAdd(&st->count, __popc(mask));
+    at = __shfl_sync(~0u, at, 0);
+    if (keep) list[at + __popc(mask & ((1u << lane) - 1))] = r;
+}
+
+// The listed rows' products with all M tokens, for a read of the row: ROWS rows a warp, which share the reads of x.
+template <int M>
+__global__ void replace_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__ base, int n, int k, const float* __restrict__ x, State* __restrict__ st,
+                               const int* __restrict__ list, float* __restrict__ y) {
+    PDL_WAIT();
+    constexpr int ROWS = 4;
+    const int count = st->count, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int top[M];
+    UNROLL for (int t = 0; t < M; ++t) top[t] = INT_MIN;
+    for (int i = (blockIdx.x * WARPS + warp) * ROWS; i < count; i += gridDim.x * WARPS * ROWS) {
+        const int have = min(ROWS, count - i);
+        int r[ROWS];
+        Row w[ROWS];
+        uint32_t exponent[ROWS];
+        UNROLL for (int s = 0; s < ROWS; ++s) {
+            r[s] = list[i + min(s, have - 1)];
+            w[s] = row_at(W, r[s], n, k);
+            exponent[s] = twice(uint32_t(base[r[s] / TILE]) << 7);
+        }
+        float sum[ROWS][M] = {};
+        for (int c = lane; c < k / 16; c += 32) {
+            uint4 h4[ROWS] = {}, l4[ROWS] = {};
+            UNROLL for (int s = 0; s < ROWS; ++s)
+                if (s < have) h4[s] = stream_in(w[s].high + c), l4[s] = stream_in(w[s].low + c);
+            UNROLL for (int j = 0; j < 4; ++j) {
+                uint32_t a[ROWS], b[ROWS];
+                UNROLL for (int s = 0; s < ROWS; ++s) {
+                    const uint32_t h = j == 0 ? h4[s].x : j == 1 ? h4[s].y : j == 2 ? h4[s].z : h4[s].w;
+                    const uint32_t l = j == 0 ? l4[s].x : j == 1 ? l4[s].y : j == 2 ? l4[s].z : l4[s].w;
+                    a[s] = exact(lower2(h), lower2(l), exponent[s]), b[s] = exact(upper2(h), upper2(l), exponent[s]);
+                }
+                UNROLL for (int t = 0; t < M; ++t) {
+                    const float4 v = __ldg(reinterpret_cast<const float4*>(x + size_t(t) * k) + c * 4 + j);
+                    UNROLL for (int s = 0; s < ROWS; ++s) sum[s][t] = dot2(b[s], v.z, v.w, dot2(a[s], v.x, v.y, sum[s][t]));
+                }
+            }
+        }
+        UNROLL for (int t = 0; t < M; ++t) {
+            UNROLL for (int s = 0; s < ROWS; ++s) {
+                for (int off = 16; off; off >>= 1) sum[s][t] += __shfl_down_sync(~0u, sum[s][t], off);
+                if (lane == 0 && s < have) y[size_t(t) * n + r[s]] = sum[s][t], top[t] = max(top[t], key_of(sum[s][t]));
+            }
+        }
+    }
+    UNROLL for (int t = 0; t < M; ++t)
+        if (top[t] != INT_MIN) atomicMax(&st[t].top, top[t]);
+}
+
+__global__ void tally_kernel(int n, const float* __restrict__ y, const float* __restrict__ gap, const State* __restrict__ st, int* __restrict__ tallies) {
+    PDL_WAIT();
+    const size_t t = blockIdx.y;
+    const int r = blockIdx.x * THREADS + threadIdx.x;
+    const int own = __syncthreads_count(r < n && y[t * n + r] >= of_key(st[t].top) - gap[t]);
+    if (threadIdx.x == 0) tallies[t * gridDim.x + blockIdx.x] = own;
+}
+
+__global__ void gather_kernel(int n, const float* __restrict__ y, const float* __restrict__ gap, const State* __restrict__ st, const int* __restrict__ tallies, int most,
+                              int32_t* __restrict__ count, int32_t* __restrict__ row, float* __restrict__ logit) {
+    PDL_WAIT();
+    __shared__ int before[THREADS];
+    const size_t t = blockIdx.y;
+    const int r = blockIdx.x * THREADS + threadIdx.x, lane = threadIdx.x & 31, blocks = gridDim.x, own = tallies[t * blocks + blockIdx.x];
+    const bool last = int(blockIdx.x) == blocks - 1;
+    if (!own && !last) return;
+    int at = 0;
+    for (int i = threadIdx.x; i < int(blockIdx.x); i += THREADS) at += tallies[t * blocks + i];
+    for (int off = 16; off; off >>= 1) at += __shfl_down_sync(~0u, at, off);
+    if (lane == 0) before[threadIdx.x >> 5] = at;
+    __syncthreads();
+    at = 0;
+    for (int i = 0; i < WARPS; ++i) at += before[i];
+    if (last && threadIdx.x == 0) count[t] = at + own;
+    __syncthreads();
+    const float v = r < n ? y[t * n + r] : 0;
+    const bool in = r < n && v >= of_key(st[t].top) - gap[t];
+    const unsigned mask = __ballot_sync(~0u, in);
+    if (lane == 0) before[threadIdx.x >> 5] = __popc(mask);
+    __syncthreads();
+    for (int i = 0; i < threadIdx.x >> 5; ++i) at += before[i];
+    at += __popc(mask & ((1u << lane) - 1));
+    if (in && at < most) row[t * most + at] = r, logit[t * most + at] = v;
+}
+
 thread_local std::string g_err;
 
 void check(cudaError_t e, const char* what) {
@@ -422,6 +533,12 @@ void launch(void (*kernel)(P...), dim3 blocks, cudaStream_t stream, bool depende
 }
 
 template <int... I>
+decltype(&replace_kernel<1>) replace_for(int tokens, std::integer_sequence<int, I...>) {
+    static constexpr decltype(&replace_kernel<1>) all[] = {replace_kernel<I + 1>...};
+    return all[tokens - 1];
+}
+
+template <int... I>
 decltype(&estimates_kernel<2>) estimates_for(int tokens, std::integer_sequence<int, I...>) {
     static constexpr decltype(&estimates_kernel<2>) all[] = {estimates_kernel<I + 2>...};
     return all[tokens - 2];
@@ -433,6 +550,48 @@ void shape(const void* W, int n, int k) {
 }
 
 size_t round16(size_t n) { return (n + 15) & ~size_t(15); }
+
+// What both searches begin with.
+struct Call {
+    const uint8_t *W, *base;
+    const float* x;
+    int n, k, m;
+    cudaStream_t stream;
+    bool early;  // dependent launch
+    State* st;
+    float *y, *values;
+    int *list, *rows;
+
+    Call(const void* W, const uint8_t* base, int n, int k, const float* x, int m, void* scratch, cudaStream_t stream)
+        : W(static_cast<const uint8_t*>(W)), base(base), x(x), n(n), k(k), m(m), stream(stream) {
+        shape(W, n, k);
+        if (reinterpret_cast<uintptr_t>(x) % 16) throw std::runtime_error("the activations must be 16-byte aligned");
+        int device = 0, major = 0;
+        check(cudaGetDevice(&device), "cudaGetDevice");
+        check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device), "cudaDeviceGetAttribute");
+        early = major >= 9;
+        const size_t most = std::min(m, TOKENS);
+        char* at = static_cast<char*>(scratch);
+        st = reinterpret_cast<State*>(at);
+        y = reinterpret_cast<float*>(at += round16(TOKENS * sizeof(State)));
+        list = reinterpret_cast<int*>(at += round16(most * n * 4));
+        values = reinterpret_cast<float*>(at += round16(most * n * 4));
+        rows = reinterpret_cast<int*>(at += most * ESTIMATE_BLOCKS * 4);
+    }
+    // Estimates and a bar for the tokens from t on; how many tokens that are.
+    int bars(int t) const {
+        const int now = std::min(TOKENS, m - t), together = WARPS * (now == 1 ? 4 : 16), blocks = std::min(ESTIMATE_BLOCKS, (n + together - 1) / together);
+        const float* xt = x + size_t(t) * k;
+        // The first kernel of a call waits for whatever ran before it: that may not let others in early.
+        launch(norm_kernel, dim3(now), stream, early && t, xt, k, st);
+        if (now == 1)
+            launch(estimate_kernel, dim3(blocks), stream, early, W, base, n, k, xt, y, values, rows);
+        else
+            launch(estimates_for(now, std::make_integer_sequence<int, TOKENS - 1>()), dim3(blocks), stream, early, W, base, n, k, xt, y, values, rows);
+        launch(bar_kernel, dim3(now), stream, early, W, base, n, k, xt, values, rows, blocks, st);
+        return now;
+    }
+};
 
 }  // namespace
 
@@ -477,32 +636,34 @@ size_t float_head_scratch_bytes(int n, int m) {
 
 int float_head_argmax(const void* W, const float* rest, const uint8_t* base, int n, int k, const float* x, int m, int32_t* row, void* scratch, cudaStream_t stream) {
     return guard([&] {
-        shape(W, n, k);
-        if (reinterpret_cast<uintptr_t>(x) % 16) throw std::runtime_error("the activations must be 16-byte aligned");
-        int device = 0, major = 0;
-        check(cudaGetDevice(&device), "cudaGetDevice");
-        check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device), "cudaDeviceGetAttribute");
-        const bool early = major >= 9;
-        const uint8_t* w = static_cast<const uint8_t*>(W);
-        const size_t most = std::min(m, TOKENS);
-        char* at = static_cast<char*>(scratch);
-        State* st = reinterpret_cast<State*>(at);
-        float* y = reinterpret_cast<float*>(at += round16(TOKENS * sizeof(State)));
-        int* list = reinterpret_cast<int*>(at += round16(most * n * 4));
-        float* values = reinterpret_cast<float*>(at += round16(most * n * 4));
-        int* rows = reinterpret_cast<int*>(at += most * ESTIMATE_BLOCKS * 4);
+        const Call c(W, base, n, k, x, m, scratch, stream);
         for (int t = 0; t < m; t += TOKENS) {
-            const int now = std::min(TOKENS, m - t), together = WARPS * (now == 1 ? 4 : 16), blocks = std::min(ESTIMATE_BLOCKS, (n + together - 1) / together);
-            const float* xt = x + size_t(t) * k;
-            // The first kernel of a call waits for whatever ran before it: that may not let others in early.
-            launch(norm_kernel, dim3(now), stream, early && t, xt, k, st);
-            if (now == 1)
-                launch(estimate_kernel, dim3(blocks), stream, early, w, base, n, k, xt, y, values, rows);
-            else
-                launch(estimates_for(now, std::make_integer_sequence<int, TOKENS - 1>()), dim3(blocks), stream, early, w, base, n, k, xt, y, values, rows);
-            launch(bar_kernel, dim3(now), stream, early, w, base, n, k, xt, values, rows, blocks, st);
-            launch(filter_kernel, dim3((n + THREADS - 1) / THREADS, now), stream, early, n, y, rest, st, list);
-            launch(refine_kernel, dim3(std::min(REFINE_BLOCKS, (n + WARPS - 1) / WARPS), now), stream, early, w, base, n, k, xt, st, list, values, rows, row + t);
+            const int now = c.bars(t);
+            launch(filter_kernel, dim3((n + THREADS - 1) / THREADS, now), stream, c.early, n, c.y, rest, c.st, c.list);
+            launch(refine_kernel, dim3(std::min(REFINE_BLOCKS, (n + WARPS - 1) / WARPS), now), stream, c.early, c.W, base, n, k, x + size_t(t) * k, c.st, c.list,
+                   c.values, c.rows, row + t);
+        }
+    });
+}
+
+size_t float_head_within_scratch_bytes(int n, int m) {
+    return float_head_scratch_bytes(n, m) + size_t(std::min(m, TOKENS)) * ((n + THREADS - 1) / THREADS) * 4;
+}
+
+int float_head_within(const void* W, const float* rest, const uint8_t* base, int n, int k, const float* x, int m, const float* gap, int most, int32_t* count,
+                      int32_t* row, float* logit, void* scratch, cudaStream_t stream) {
+    return guard([&] {
+        if (most < 1) throw std::runtime_error("room for no row");
+        const Call c(W, base, n, k, x, m, scratch, stream);
+        int* tallies = reinterpret_cast<int*>(static_cast<char*>(scratch) + float_head_scratch_bytes(n, m));
+        for (int t = 0; t < m; t += TOKENS) {
+            const int now = c.bars(t);
+            const dim3 grid((n + THREADS - 1) / THREADS, now);
+            launch(keep_kernel, dim3(grid.x), stream, c.early, n, now, c.y, rest, gap + t, c.st, c.list);
+            launch(replace_for(now, std::make_integer_sequence<int, TOKENS>()), dim3(std::min(REPLACE_BLOCKS, (n + 31) / 32)), stream, c.early, c.W, base, n, k,
+                   x + size_t(t) * k, c.st, c.list, c.y);
+            launch(tally_kernel, grid, stream, c.early, n, c.y, gap + t, c.st, tallies);
+            launch(gather_kernel, grid, stream, c.early, n, c.y, gap + t, c.st, tallies, most, count + t, row + size_t(t) * most, logit + size_t(t) * most);
         }
     });
 }

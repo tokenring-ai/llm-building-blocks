@@ -15,6 +15,7 @@
 #include "exl3_matmul_cuda.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cuda_fp16.h>
 #include <stdexcept>
 #include <string>
@@ -42,7 +43,7 @@ namespace {
 constexpr int BLOCK = 128;                     // of the Hadamard transform
 constexpr float HADAMARD_SCALE = 0.088388346f;  // 1 / sqrt(128)
 constexpr int ROUND = 256;  // tokens in one round of kernels
-constexpr int WARPS = 8, MMA_WARPS = 4;
+constexpr int WARPS = 8;
 
 thread_local std::string g_err;
 
@@ -215,8 +216,8 @@ __device__ __forceinline__ unsigned two_weights(const unsigned* w, int lane, int
     return lo | hi << 16;
 }
 
-// sums [parts][m][n]. blockIdx: outputs, TOKENS tokens, part.
-template <int RATE2, int TOKENS>
+// sums [parts][m][n]. blockIdx: outputs, TOKENS tokens, part. A block has 16 outputs a warp, which share the reads of the inputs.
+template <int RATE2, int TOKENS, int MMA_WARPS>
 __global__ void __launch_bounds__(MMA_WARPS * 32)
     product_mma(const uint16_t* tiles, const __half* z, float* sums, int n, int k, int m, int chunk) {
     PDL_WAIT();
@@ -360,15 +361,41 @@ int parts_f32(int n, int k, int m) {
     return parts;
 }
 
-int tokens_f16(int m) { return m <= 16 ? 16 : m <= 32 ? 32 : m <= 64 ? 64 : 128; }
+// How mul_f16 is cut into blocks: 16 outputs a warp, `tokens`, and the inputs in `parts`.
+struct Cut {
+    int warps, tokens, parts;
+};
 
-int parts_f16(int n, int k, int m) {
-    const int tokens = tokens_f16(m), blocks = (n / 16 + MMA_WARPS - 1) / MMA_WARPS * ((m + tokens - 1) / tokens);
-    int parts = 1;
-    const bool few = tokens <= 32;  // more tokens make the last kernel's sums dearer
-    while (parts < (few ? 32 : 16) && k / 16 / (2 * parts) >= (few ? 4 : 8) && int64_t(blocks) * parts < (few ? 768 : 512))
-        parts *= 2;
-    return parts;
+// Whether the current device has about as many multiprocessors as the one that the larger blocks were measured on.
+bool is_large() {
+    static std::atomic<int> known[64];  // 1 + multiprocessors
+    int device = 0, count = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    if (device < 64 && (count = known[device].load(std::memory_order_relaxed)) != 0) return count > 128;
+    if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) return false;
+    if (device < 64) known[device].store(count + 1, std::memory_order_relaxed);
+    return count >= 128;
+}
+
+// Which sizes and how many blocks are best is measured, on an RTX PRO 6000 with 188 multiprocessors. NVIDIA Thor, with 20, gets
+// blocks of 64 outputs always: those of 128 took 4 to 8% longer there for 2, 3 and 6 bits. 384 and 768 blocks are 2 and 4 for each and
+// a few more, for which the others wait.
+Cut cut_f16(int n, int k, int m) {
+    const int tokens = m <= 16 ? 16 : m <= 32 ? 32 : m <= 64 ? 64 : 128, groups = (m + tokens - 1) / tokens;
+    const auto parts = [&](int blocks, int enough, int most, int least) {  // at least `least` tiles of 16 inputs a part
+        int p = 1;
+        while (p < most && k / 16 / (2 * p) >= least && int64_t(blocks) * p < enough) p *= 2;
+        return p;
+    };
+    const bool large = is_large();
+    // Reading the inputs is a large part of the work of 128 tokens, so it can pay that 128 outputs share it instead of 64.
+    if (large && k >= 2560 && (m > 128 ? n >= 1280 && n <= 14336 : m > 64 && ((n >= 5120 && n <= 10240) || (n <= 4096 && k >= 10240)))) {
+        const int blocks = n / 128 * groups, p = parts(blocks, m > 128 ? 320 : 256, 16, 8);
+        if (blocks * p != 384) return {8, tokens, p};
+    }
+    const int blocks = n / 64 * groups;
+    // more tokens make the last kernel's sums dearer
+    return {4, tokens, tokens <= 32 ? parts(blocks, large && k >= 4096 ? 800 : 768, 32, 4) : parts(blocks, 512, 16, 8)};
 }
 
 template <class F>
@@ -390,22 +417,24 @@ int multiply(bool f16, const uint16_t* tiles, const uint16_t* suh, const uint16_
         const __half *in = reinterpret_cast<const __half*>(suh), *out = reinterpret_cast<const __half*>(svh);
         for (int t = 0; t < m; t += ROUND) {
             const int now = std::min(ROUND, m - t);
-            const int parts = f16 ? parts_f16(n, k, now) : parts_f32(n, k, now), chunk = (k / 16 + parts - 1) / parts;
+            const Cut cut = cut_f16(n, k, now);
+            const int parts = f16 ? cut.parts : parts_f32(n, k, now), chunk = (k / 16 + parts - 1) / parts;
             const size_t rotated = size_t(now) * k * (f16 ? 2 : 4);
             float* sums = reinterpret_cast<float*>(static_cast<char*>(scratch) + rotated);
             const dim3 blocks_in(k / BLOCK, now);
             if (f16) {
                 __half* z = static_cast<__half*>(scratch);
                 launch(YES, rotate_input<__half>, blocks_in, BLOCK, s, x + size_t(t) * k, in, z, k);
-                const int tokens = tokens_f16(now);
-                const dim3 grid((n / 16 + MMA_WARPS - 1) / MMA_WARPS, (now + tokens - 1) / tokens, parts);
+                const int tokens = cut.tokens, warps = cut.warps;
+                const dim3 grid(n / 16 / warps, (now + tokens - 1) / tokens, parts);
                 with_rate(rate2, [&](auto r) {
                     constexpr int R = decltype(r)::value;
-                    const auto kernel = tokens == 16   ? product_mma<R, 16>
-                                        : tokens == 32 ? product_mma<R, 32>
-                                        : tokens == 64 ? product_mma<R, 64>
-                                                       : product_mma<R, 128>;
-                    launch(NO, kernel, grid, MMA_WARPS * 32, s, tiles, z, sums, n, k, now, chunk);
+                    const auto kernel = tokens == 16   ? product_mma<R, 16, 4>
+                                        : tokens == 32 ? product_mma<R, 32, 4>
+                                        : tokens == 64 ? product_mma<R, 64, 4>
+                                        : warps == 4   ? product_mma<R, 128, 4>
+                                                       : product_mma<R, 128, 8>;
+                    launch(NO, kernel, grid, warps * 32, s, tiles, z, sums, n, k, now, chunk);
                 });
             } else {
                 float* z = static_cast<float*>(scratch);
@@ -453,7 +482,7 @@ int exl3_matmul_cuda_decode(const uint16_t* trellis, int n, int k, int rate2, ui
 size_t exl3_matmul_cuda_scratch_bytes(int n, int k, int m, bool f16) {
     size_t most = 0;
     const auto one = [&](int now) {
-        const size_t parts = size_t(f16 ? parts_f16(n, k, now) : parts_f32(n, k, now));
+        const size_t parts = size_t(f16 ? cut_f16(n, k, now).parts : parts_f32(n, k, now));
         most = std::max(most, size_t(now) * (size_t(k) * (f16 ? 2 : 4) + parts * n * 4));
     };
     if (m >= ROUND) one(ROUND);

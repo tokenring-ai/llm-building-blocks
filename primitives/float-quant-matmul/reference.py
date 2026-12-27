@@ -90,14 +90,23 @@ def mul_quant(p, t):
     return mul(p, {**t, "x": x})
 
 
-def mul_mxfp8(p, t):
-    """The activations rounded to MXFP8, by 32 columns. Exact arithmetic, but for the rounding to E4M3."""
-    x = t["x"].reshape(-1, 32).astype(np.float64)
+def mxfp8(v):
+    """v rounded to MXFP8, by 32 values. Exact arithmetic, but for the rounding to E4M3."""
+    x = v.reshape(-1, 32).astype(np.float64)
     peak = abs(x).max(axis=1, keepdims=True)
     f, e = np.frexp(peak / 448)  # peak / 448 = f * 2**e, f at least 0.5
     e = np.where(f == 0.5, e - 1, e)  # the smallest e with peak <= 448 * 2**e
     p8 = np.where((peak > 0) & (e >= -126), nearest(np.ldexp(x, -e), 3, -6, 448), 0)
-    return mul(p, {**t, "x": np.ldexp(p8, e)})
+    return np.ldexp(p8, e).reshape(v.shape)
+
+
+def mul_mxfp8(p, t):
+    return mul(p, {**t, "x": mxfp8(t["x"])})
+
+
+def mul_mxfp8x2(p, t):
+    first = mxfp8(t["x"])
+    return mul(p, {**t, "x": first + mxfp8(t["x"] - first)})  # both the difference and the sum are exact
 
 
 def digits(p, t):
@@ -128,4 +137,4 @@ def mul_q8x2_own(p, t):
     return mul(p, {**t, "x": sum(digits(p, t))})
 
 
-OPS = {"mul": mul, "mul_quant": mul_quant, "mul_mxfp8": mul_mxfp8, "mul_q8x1": mul_q8x1, "mul_q8x2_own": mul_q8x2_own}
+OPS = {"mul": mul, "mul_quant": mul_quant, "mul_mxfp8": mul_mxfp8, "mul_mxfp8x2": mul_mxfp8x2, "mul_q8x1": mul_q8x1, "mul_q8x2_own": mul_q8x2_own}

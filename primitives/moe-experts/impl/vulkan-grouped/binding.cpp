@@ -22,17 +22,26 @@ const uint32_t row8_code[] =
 const uint32_t row12_code[] =
 #include "row12.spv.inc"
     ;
+const uint32_t row20_code[] =
+#include "row20.spv.inc"
+    ;
 const uint32_t few8_code[] =
 #include "few8.spv.inc"
     ;
 const uint32_t few12_code[] =
 #include "few12.spv.inc"
     ;
+const uint32_t few20_code[] =
+#include "few20.spv.inc"
+    ;
 const uint32_t tile8_code[] =
 #include "tile8.spv.inc"
     ;
 const uint32_t tile12_code[] =
 #include "tile12.spv.inc"
+    ;
+const uint32_t tile20_code[] =
+#include "tile20.spv.inc"
     ;
 const uint32_t combine_code[] =
 #include "combine.spv.inc"
@@ -67,7 +76,9 @@ uint32_t matrix_depth(const lbb::vk::Device& d) {
 }
 
 // The bytes of shared memory that expert_tile.comp declares. A driver may accept more than the device has, and hang.
-uint32_t shared_bytes(uint32_t rows, uint32_t step) { return 2 * rows * (step * 8 + 4) * 4 + 2 * step * rows * 8 + 256 * 4; }
+uint32_t shared_bytes(uint32_t rows, uint32_t step, uint32_t groups, bool staged, bool table) {
+    return rows * (step * 8 + 4) * 4 + step * rows * 8 + 256 * 4 * (table ? 2 : 1) + (staged ? step * groups * 48 * 12 * 4 : 4);
+}
 
 constexpr uint32_t TILE_MIN = 2;         // tokens of a batch from which sorting pays
 constexpr uint32_t TILE = 32, FEW = 2;   // tokens of a tile, and of an expert that is faster without the matrix instructions
@@ -110,13 +121,13 @@ struct State {
             return;
         }
         h = get(c, "h"), ffn = get(c, "ffn"), type = get(c, "type");
-        if (type != 8 && type != 12) throw lbb::Unsupported("type 8 (Q8_0) or 12 (Q4_K)");
-        const uint32_t block = type == 8 ? 32 : 256;
+        if (type != 8 && type != 12 && type != 20) throw lbb::Unsupported("type 8 (Q8_0), 12 (Q4_K) or 20 (IQ4_NL)");
+        const uint32_t block = type == 12 ? 256 : 32, block_bytes = type == 8 ? 34 : type == 12 ? 144 : 18;
         if (h < 1 || ffn < 1 || h % block || ffn % block) throw lbb::Unsupported("h or ffn is not a whole number of blocks");
         const char* const names[3] = {"gate", "up", "down"};
         for (int i = 0; i < 3; ++i) {
             const uint32_t rows = i < 2 ? ffn : h, cols = i < 2 ? h : ffn;
-            const size_t bytes = size_t(n) * rows * (type == 8 ? cols / 32 * 34 : cols / 256 * 144);
+            const size_t bytes = size_t(n) * rows * (cols / block * block_bytes);
             if (bytes > 0xffffffe0u) throw lbb::Unsupported("a matrix of 4 GiB or more");
             std::vector<uint8_t> padded((bytes + 15) / 16 * 16);
             std::memcpy(padded.data(), lbb::input<uint8_t>(c, names[i], int64_t(bytes)), bytes);
@@ -129,7 +140,9 @@ struct State {
 
         const bool nvidia = device.properties.vendorID == 0x10de;
         high = nvidia && type == 8 ? 1 : 2, step = nvidia && type == 8 ? 4 : 2;  // measured
-        if (shared_bytes(64 * high, step) > device.properties.limits.maxComputeSharedMemorySize) throw lbb::Unavailable("not enough shared memory");
+        const bool staged = nvidia;  // measured, as high and step
+        if (shared_bytes(64 * high, step, TILE / 16, staged, type == 20) > device.properties.limits.maxComputeSharedMemorySize)
+            throw lbb::Unavailable("not enough shared memory");
         const uint32_t depth = m >= TILE_MIN ? matrix_depth(device) : 0;
         tiled = depth > 0;
         size_t places = picks;
@@ -148,7 +161,8 @@ struct State {
         Buffer* const out[3] = {&both, &both, &part};
         if (!tiled) {
             for (uint32_t i = 0; i < 3; ++i)
-                make(multiply[i], type == 8 ? CODE(row8) : CODE(row12), {&W[i], i < 2 ? &x : &both, &idx, out[i]}, 24, {i == 2});
+                make(multiply[i], type == 8 ? CODE(row8) : type == 12 ? CODE(row12) : CODE(row20), {&W[i], i < 2 ? &x : &both, &idx, out[i]}, 24,
+                     {i == 2});
             return;
         }
         token_of.alloc(device, places * 4);
@@ -162,10 +176,11 @@ struct State {
         counts.alloc(device, 6 * 12);
         make(group, CODE(group), {&idx, &slot_of, &token_of, &tile_list, &counts}, 28, {TILE, FEW});
         for (uint32_t i = 0; i < 3; ++i)
-            make(single[i], type == 8 ? CODE(few8) : CODE(few12), {&W[i], i < 2 ? &x : &both, &tile_list, out[i], &token_of}, 24, {i == 2, FEW});
+            make(single[i], type == 8 ? CODE(few8) : type == 12 ? CODE(few12) : CODE(few20),
+                 {&W[i], i < 2 ? &x : &both, &tile_list, out[i], &token_of}, 24, {i == 2, FEW});
         for (uint32_t i = 0; i < 3; ++i)
-            make(multiply[i], type == 8 ? CODE(tile8) : CODE(tile12),
-                 {&W[i], i < 2 ? &digits : &digits_f, i < 2 ? &scales : &scales_f, &tile_list, out[i]}, 16, {depth, TILE / 16, high, step});
+            make(multiply[i], type == 8 ? CODE(tile8) : type == 12 ? CODE(tile12) : CODE(tile20),
+                 {&W[i], i < 2 ? &digits : &digits_f, i < 2 ? &scales : &scales_f, &tile_list, out[i]}, 16, {depth, TILE / 16, high, step, staged});
     }
 
     void make(std::unique_ptr<Pipeline>& p, Code code, const std::vector<const Buffer*>& buffers, uint32_t push,

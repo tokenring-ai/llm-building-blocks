@@ -139,6 +139,18 @@ def experts_f16(p, t):
     return {"y": y}
 
 
+def experts_mxfp8(p, t):
+    mxfp8, idx, weight = FLOAT_QUANT["mxfp8"], t["idx"], t["weight"]
+    x, y = mxfp8(t["x"]), np.zeros((p["m"], p["h"]))
+    for e in range(p["n"]):
+        token, pick = np.nonzero(idx == e)
+        if len(token):
+            f = activation(p, lambda name: x[token] @ matrix(p, t, name, e).T)
+            down = mxfp8(f) @ matrix(p, t, "down", e).T
+            np.add.at(y, token, weight[token, pick][:, None] * down)
+    return {"y": y}
+
+
 NO_SHARED, SHARED, GATED_SHARED = range(3)  # the parameter `shared` of step
 
 
@@ -193,4 +205,7 @@ def experts_fp4x2(p, t):
     return {"y": y}
 
 
-OPS = {"route": route, "experts": experts, "experts_quant": experts_quant, "experts_f16": experts_f16, "experts_fp4x2": experts_fp4x2, "step": step}
+OPS = {
+    "route": route, "experts": experts, "experts_quant": experts_quant, "experts_f16": experts_f16, "experts_fp4x2": experts_fp4x2,
+    "experts_mxfp8": experts_mxfp8, "step": step,
+}  # fmt: skip

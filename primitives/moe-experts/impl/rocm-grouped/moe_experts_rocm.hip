@@ -19,7 +19,7 @@
 
 namespace {
 
-enum { Q8_0 = 8, Q4_K = 12 };
+enum { Q8_0 = 8, Q4_K = 12, IQ4_NL = 20 };
 
 thread_local std::string g_err;
 
@@ -88,9 +88,17 @@ __device__ __forceinline__ void q4k_scale(const uint32_t (&head)[4], int i, floa
     minus = half_at(head[0] >> 16) * float(m);
 }
 
+// Four IQ4_NL codes, one a byte of w, as the values they stand for plus 128.
+__device__ __forceinline__ uint32_t nl_values(uint32_t w) {
+    // -127 -104 -83 -65 | -49 -35 -22 -10 | 1 13 25 38 | 53 69 89 113, from the lowest byte on
+    const uint32_t at = w & 0x07070707u, upper = (w >> 3 & 0x01010101u) * 255u;
+    const uint32_t a = __builtin_amdgcn_perm(0x766a5d4fu, 0x3f2d1801u, at), b = __builtin_amdgcn_perm(0xf1d9c5b5u, 0xa6998d81u, at);
+    return (a & ~upper) | (b & upper);
+}
+
 template <int F>
 __host__ __device__ constexpr size_t row_bytes(int k) {
-    return F == Q8_0 ? size_t(k) / 32 * 34 : size_t(k) / 256 * 144;
+    return F == Q4_K ? size_t(k) / 256 * 144 : size_t(k) / 32 * (F == Q8_0 ? 34 : 18);
 }
 
 // ---- Routing ----
@@ -180,7 +188,7 @@ struct Matrices {
 };
 
 // Grid (rows / 64, picks). DOWN: the activations are silu(g) * u of what the first call wrote. A lane multiplies 32 columns of
-// a row: a Q8_0 block, or 16 bytes of a Q4_K block, which are 16 columns of each of two sub-blocks.
+// a row: a block of Q8_0 or IQ4_NL, or 16 bytes of a Q4_K block, which are 16 columns of each of two sub-blocks.
 template <int F, bool DOWN>
 __global__ void __launch_bounds__(F_THREADS) rows_f32(Matrices W, int n, int cols, const int* __restrict__ idx, int k,
                                                       const float* __restrict__ x0, float* __restrict__ y) {
@@ -206,7 +214,7 @@ __global__ void __launch_bounds__(F_THREADS) rows_f32(Matrices W, int n, int col
         __syncthreads();
         for (int j0 = 0; j0 < columns; j0 += 1024) {
             // Which columns these are: 32 from `at` on, or in Q4_K 16 from `at` and 16 from at + 32.
-            const int at = F == Q8_0 ? j0 + 32 * lane : j0 + lane / 8 * 256 + piece / 2 * 64 + piece % 2 * 16;
+            const int at = F != Q4_K ? j0 + 32 * lane : j0 + lane / 8 * 256 + piece / 2 * 64 + piece % 2 * 16;
             const bool there = at < columns;
             uint32_t q[F_ROWS][8], head[F_ROWS][4];
             float d[F_ROWS];
@@ -219,6 +227,10 @@ __global__ void __launch_bounds__(F_THREADS) rows_f32(Matrices W, int n, int col
                     d[r] = __uint_as_float(*reinterpret_cast<const uint16_t*>(block));
                     load16(block + 2, q[r]);
                     load16(block + 18, q[r] + 4);
+                } else if (F == IQ4_NL) {
+                    const uint8_t* block = row + size_t(c / 32) * 18;
+                    d[r] = __uint_as_float(*reinterpret_cast<const uint16_t*>(block));
+                    load16(block + 2, q[r]);
                 } else {
                     const uint8_t* block = row + size_t(c / 256) * 144;
                     load16(block, head[r]);
@@ -227,7 +239,7 @@ __global__ void __launch_bounds__(F_THREADS) rows_f32(Matrices W, int n, int col
             }
             float4 v[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) v[i] = xs[(there ? at : 0) / 4 + (F == Q8_0 ? i : i % 4 + i / 4 * 8)];
+            for (int i = 0; i < 8; ++i) v[i] = xs[(there ? at : 0) / 4 + (F != Q4_K ? i : i % 4 + i / 4 * 8)];
 #pragma unroll
             for (int r = 0; r < F_ROWS; ++r) {
 #pragma unroll
@@ -238,6 +250,17 @@ __global__ void __launch_bounds__(F_THREADS) rows_f32(Matrices W, int n, int col
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const uint32_t w = q[r][i];
+                        s = fmaf(float(int8_t(w)), v[i].x, s);
+                        s = fmaf(float(int8_t(w >> 8)), v[i].y, s);
+                        s = fmaf(float(int8_t(w >> 16)), v[i].z, s);
+                        s = fmaf(float(int8_t(w >> 24)), v[i].w, s);
+                    }
+                    s *= half_at(__float_as_uint(d[r]));
+                } else if (F == IQ4_NL) {
+                    loaded(d[r]);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const uint32_t w = nl_values(q[r][i % 4] >> (i / 4 * 4)) ^ 0x80808080u;
                         s = fmaf(float(int8_t(w)), v[i].x, s);
                         s = fmaf(float(int8_t(w >> 8)), v[i].y, s);
                         s = fmaf(float(int8_t(w >> 16)), v[i].z, s);
@@ -378,7 +401,7 @@ __device__ __forceinline__ T eight(const U& from, int flip = 0) {
 
 constexpr int T_WAVES = 16, T_ROWS = T_WAVES * 16, T_THREADS = T_WAVES * 32;
 
-// 64 columns of a row as they come: two Q8_0 blocks, or two sub-blocks and their head.
+// 64 columns of a row as they come: two blocks of Q8_0 or IQ4_NL, or two sub-blocks and their head.
 struct Raw {
     uint32_t q[16];
     float d[2];
@@ -392,6 +415,12 @@ __device__ __forceinline__ void load(const uint8_t* row, int b, int nb, Raw& raw
         raw.d[1] = __uint_as_float(*reinterpret_cast<const uint16_t*>(p1));
         load16(p + 2, raw.q), load16(p + 18, raw.q + 4);
         load16(p1 + 2, raw.q + 8), load16(p1 + 18, raw.q + 12);
+    } else if (F == IQ4_NL) {
+        const uint8_t* p = row + size_t(b) * 18;
+        const uint8_t* p1 = b + 1 < nb ? p + 18 : p;
+        raw.d[0] = __uint_as_float(*reinterpret_cast<const uint16_t*>(p));
+        raw.d[1] = __uint_as_float(*reinterpret_cast<const uint16_t*>(p1));
+        load16(p + 2, raw.q), load16(p1 + 2, raw.q + 4);
     } else {
         const uint8_t* p = row + size_t(b / 8) * 144;
         load16(p, raw.q + 8);
@@ -402,14 +431,14 @@ __device__ __forceinline__ void load(const uint8_t* row, int b, int nb, Raw& raw
 __device__ __forceinline__ Half2 halves(uint32_t w, float bias) {
     return __builtin_bit_cast(Half2, (w & 0x00ff00ffu) | 0x64006400u) - Half2(_Float16(1024.f + bias));
 }
-// 16 columns of a row, an operand of the matrix instruction
-__device__ __forceinline__ Half16 codes(const uint32_t (&w)[4], bool sign) {
+// 16 columns of a row, an operand of the matrix instruction. `sign`: signed codes; `raised`: codes with 128 added already
+__device__ __forceinline__ Half16 codes(const uint32_t (&w)[4], bool sign, bool raised) {
     Half2 part[8];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const uint32_t v = sign ? w[i] ^ 0x80808080u : w[i];
-        part[2 * i] = halves(v, sign ? 128.f : 0.f);
-        part[2 * i + 1] = halves(v >> 8, sign ? 128.f : 0.f);
+        part[2 * i] = halves(v, sign || raised ? 128.f : 0.f);
+        part[2 * i + 1] = halves(v >> 8, sign || raised ? 128.f : 0.f);
     }
     return __builtin_bit_cast(Half16, part);
 }
@@ -417,18 +446,19 @@ __device__ __forceinline__ Half16 codes(const uint32_t (&w)[4], bool sign) {
 template <int F>
 __device__ __forceinline__ void decode(Raw& raw, int b, Half16 (&w)[2][2], float (&scale)[2], float (&minus)[2]) {
 #pragma unroll
-    for (int i = 0; i < (F == Q8_0 ? 16 : 12); ++i) loaded(raw.q[i]);
-    if (F == Q8_0) loaded(raw.d[0]), loaded(raw.d[1]);
+    for (int i = 0; i < (F == Q8_0 ? 16 : F == Q4_K ? 12 : 8); ++i) loaded(raw.q[i]);
+    if (F != Q4_K) loaded(raw.d[0]), loaded(raw.d[1]);
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             uint32_t v[4];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] = F == Q8_0 ? raw.q[8 * s + 4 * h + i] : raw.q[4 * h + i] >> (4 * s) & 0x0f0f0f0fu;
-            w[s][h] = codes(v, F == Q8_0);
+            for (int i = 0; i < 4; ++i)
+                v[i] = F == Q8_0 ? raw.q[8 * s + 4 * h + i] : F == Q4_K ? raw.q[4 * h + i] >> (4 * s) & 0x0f0f0f0fu : nl_values(raw.q[4 * s + i] >> (4 * h));
+            w[s][h] = codes(v, F == Q8_0, F == IQ4_NL);
         }
-        if (F == Q8_0) {
+        if (F != Q4_K) {
             scale[s] = half_at(__float_as_uint(raw.d[s]));
             minus[s] = 0.f;
         } else {
@@ -626,11 +656,11 @@ size_t moe_experts_rocm_scratch_bytes(int, int n, int k, int h, int ffn, int m) 
 int moe_experts_rocm_experts(int type, const uint8_t* gate, const uint8_t* up, const uint8_t* down, int n, int h, int ffn, const int* idx,
                              const float* weight, int k, const float* x, int m, float* y, void* scratch, hipStream_t stream) {
     return guarded([&] {
-        if (type != Q8_0 && type != Q4_K) throw std::runtime_error("type 8 (Q8_0) or 12 (Q4_K)");
-        const int block = type == Q8_0 ? 32 : 256;
+        if (type != Q8_0 && type != Q4_K && type != IQ4_NL) throw std::runtime_error("type 8 (Q8_0), 12 (Q4_K) or 20 (IQ4_NL)");
+        const int block = type == Q4_K ? 256 : 32;
         if (m < 1 || k < 1 || n < 1 || n > N_MAX) throw std::runtime_error("n has to be 1 .. 1024");
         if (h < 1 || ffn < 1 || h % block || ffn % block) throw std::runtime_error("h or ffn is not a whole number of blocks");
         if (reinterpret_cast<uintptr_t>(scratch) & 15) throw std::runtime_error("scratch must be aligned to 16 bytes");
-        (type == Q8_0 ? run<Q8_0> : run<Q4_K>)(gate, up, down, n, h, ffn, idx, weight, k, x, m, y, scratch, stream);
+        (type == Q8_0 ? run<Q8_0> : type == Q4_K ? run<Q4_K> : run<IQ4_NL>)(gate, up, down, n, h, ffn, idx, weight, k, x, m, y, scratch, stream);
     });
 }

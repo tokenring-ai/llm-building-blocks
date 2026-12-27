@@ -41,15 +41,17 @@ struct Row {
     const uint16_t* scales;
 };
 
+// Q8_0: the scale of channel c's block, and codes c .. c + 15 as float32.
+INLINE __m512 scale_of(const Row& r, int c) { return _mm512_cvtph_ps(_mm256_set1_epi16(short(r.scales[c / 32]))); }
+INLINE __m512 codes_of(const Row& r, int c) {
+    return _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(static_cast<const int8_t*>(r.p) + c))));
+}
+
 // Channels c .. c + 15 of a row; those outside `mask` are not read.
 template <int T>
 INLINE __m512 load(const Row& r, int c, __mmask16 mask) {
     if (T == F32) return _mm512_maskz_loadu_ps(mask, static_cast<const float*>(r.p) + c);
-    if (T == Q8_0) {
-        const __m512 d = _mm512_cvtph_ps(_mm256_set1_epi16(short(r.scales[c / 32])));
-        const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(static_cast<const int8_t*>(r.p) + c));
-        return _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q)), d);
-    }
+    if (T == Q8_0) return _mm512_mul_ps(codes_of(r, c), scale_of(r, c));
     const uint16_t* p = static_cast<const uint16_t*>(r.p) + c;
     __m256i h;
     if (mask == 0xffff) {
@@ -196,16 +198,34 @@ AVX512 void logits_dot(const float* const* q, const Head& k, int j0, int count, 
             row[i] = k.row(j0 + g + std::min(i, have - 1));
             k.prefetch(j0 + g + i + AHEAD, n);
         }
-        for (int c = 0; c < dim; c += 16) {
-            const __mmask16 mask = first(dim - c);
-            __m512 x[R];
+        if constexpr (T == Q8_0) {  // the scale of 32 channels is read once
+            for (int c = 0; c < dim; c += 32) {
+                __m512 x[R][2];
 #pragma GCC unroll 4
-            for (int r = 0; r < R; ++r) x[r] = _mm512_load_ps(q[r] + c);
+                for (int r = 0; r < R; ++r) x[r][0] = _mm512_load_ps(q[r] + c), x[r][1] = _mm512_load_ps(q[r] + c + 16);
 #pragma GCC unroll 16
-            for (int i = 0; i < K; ++i) {
-                const __m512 key = load<T>(row[i], c, mask);
+                for (int i = 0; i < K; ++i) {
+                    const __m512 d = scale_of(row[i], c);
+#pragma GCC unroll 2
+                    for (int h = 0; h < 2; ++h) {
+                        const __m512 key = _mm512_mul_ps(codes_of(row[i], c + 16 * h), d);
 #pragma GCC unroll 4
-                for (int r = 0; r < R; ++r) a[r * K + i] = _mm512_fmadd_ps(key, x[r], a[r * K + i]);
+                        for (int r = 0; r < R; ++r) a[r * K + i] = _mm512_fmadd_ps(key, x[r][h], a[r * K + i]);
+                    }
+                }
+            }
+        } else {
+            for (int c = 0; c < dim; c += 16) {
+                const __mmask16 mask = first(dim - c);
+                __m512 x[R];
+#pragma GCC unroll 4
+                for (int r = 0; r < R; ++r) x[r] = _mm512_load_ps(q[r] + c);
+#pragma GCC unroll 16
+                for (int i = 0; i < K; ++i) {
+                    const __m512 key = load<T>(row[i], c, mask);
+#pragma GCC unroll 4
+                    for (int r = 0; r < R; ++r) a[r * K + i] = _mm512_fmadd_ps(key, x[r], a[r * K + i]);
+                }
             }
         }
         alignas(64) float t[16];
@@ -284,9 +304,50 @@ AVX512 void values_tile(const float* w, const Row* values, int c, int count, int
 #pragma GCC unroll 4
         for (int i = 0; i < V; ++i) _mm512_store_ps(y[r] + c + 16 * i, _mm512_add_ps(_mm512_load_ps(y[r] + c + 16 * i), a[r][i]));
 }
+
+// The same for Q8_0, where the scale of 32 channels is read once: it goes into the weight of one query or
+// two, and into the values for more.
+template <int R, int V>
+AVX512 void values_codes(const float* w, const Row* values, int c, int count, float* const* y) {
+    __m512 a[R][V];
+#pragma GCC unroll 6
+    for (int r = 0; r < R; ++r)
+#pragma GCC unroll 4
+        for (int i = 0; i < V; ++i) a[r][i] = _mm512_setzero_ps();
+    for (int j = 0; j < count; ++j)
+#pragma GCC unroll 2
+        for (int b = 0; b < V; b += 2) {
+            const __m512 d = scale_of(values[j], c + 16 * b);
+            __m512 x[R], v[2];
+#pragma GCC unroll 6
+            for (int r = 0; r < R; ++r) {
+                x[r] = _mm512_set1_ps(w[r * STEP + j]);
+                if (R <= 2) x[r] = _mm512_mul_ps(x[r], d);
+            }
+#pragma GCC unroll 2
+            for (int i = 0; i < 2; ++i) {
+                v[i] = codes_of(values[j], c + 16 * (b + i));
+                if (R > 2) v[i] = _mm512_mul_ps(v[i], d);
+            }
+#pragma GCC unroll 6
+            for (int r = 0; r < R; ++r)
+#pragma GCC unroll 2
+                for (int i = 0; i < 2; ++i) a[r][b + i] = _mm512_fmadd_ps(x[r], v[i], a[r][b + i]);
+        }
+#pragma GCC unroll 6
+    for (int r = 0; r < R; ++r)
+#pragma GCC unroll 4
+        for (int i = 0; i < V; ++i) _mm512_store_ps(y[r] + c + 16 * i, _mm512_add_ps(_mm512_load_ps(y[r] + c + 16 * i), a[r][i]));
+}
+
 template <int T, int R>
 AVX512 void values_rows(const float* w, const Row* values, int count, int dim, float* const* y) {
     int c = 0;
+    if constexpr (T == Q8_0) {
+        for (; c + 64 <= dim; c += 64) values_codes<R, 4>(w, values, c, count, y);
+        if (c < dim) values_codes<R, 2>(w, values, c, count, y);
+        return;
+    }
     for (; c + 48 < dim; c += 64) values_tile<T, R, 4>(w, values, c, count, dim, y);
     if (dim - c > 32) values_tile<T, R, 3>(w, values, c, count, dim, y);
     else if (dim - c > 16) values_tile<T, R, 2>(w, values, c, count, dim, y);

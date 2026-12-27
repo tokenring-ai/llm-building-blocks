@@ -8,7 +8,7 @@
   ],
   "license": "MIT",
   "license_file": "LICENSE",
-  "origin": "route is based on tr-infer's Vulkan kernel route.comp (crates/tr-model/src/vulkan/route.comp at f79563350, MIT): the picks one after another by a maximum over the subgroup, the lower expert on a tie, their scores added up with the rounding errors kept. Changed: a subgroup holds a whole token in registers, as in moe-experts/rocm-grouped, softmax is there too, and exp is computed here, because Vulkan's may be off by more the larger its argument is. The experts are written for this repository: the products are from quantized-matmul/vulkan-cooperative, the sorting into tiles follows moe-experts/cuda-grouped and moe-experts/rocm-grouped (MIT). tr-infer's own Vulkan experts (ggml_experts.comp) round the activations to 8 bits, which is another operation; no code is from there. The block layouts and the unpacking of Q4_K's scales follow ggml (llama.cpp: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "origin": "route is based on tr-infer's Vulkan kernel route.comp (crates/tr-model/src/vulkan/route.comp at f79563350, MIT): the picks one after another by a maximum over the subgroup, the lower expert on a tie, their scores added up with the rounding errors kept. Changed: a subgroup holds a whole token in registers, as in moe-experts/rocm-grouped, softmax is there too, and exp is computed here, because Vulkan's may be off by more the larger its argument is. The experts are written for this repository: the products are from quantized-matmul/vulkan-cooperative, the sorting into tiles follows moe-experts/cuda-grouped and moe-experts/rocm-grouped (MIT). tr-infer's own Vulkan experts (ggml_experts.comp) round the activations to 8 bits, which is another operation; no code is from there. IQ4_NL was added after tr-infer's joined gate, up and SwiGLU (mm_cm.comp in the same directory at 4fe528627), and its way of reading was tried for all types: from it is that the next step's weights wait in registers while a step is multiplied and pass through one stage of shared memory instead of two, on NVIDIA together with the activations. Not taken: gate and up in one dispatch, which gained nothing here, and activations rounded to float16, which are off by 3e-4 to 8e-3. The block layouts and the unpacking of Q4_K's scales follow ggml, and so do IQ4_NL's 16 values (llama.cpp: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
   "ops": {
     "route": {
       "score": {
@@ -25,7 +25,8 @@
       "type": {
         "values": [
           8,
-          12
+          12,
+          20
         ]
       },
       "h": {

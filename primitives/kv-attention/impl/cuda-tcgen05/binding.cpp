@@ -33,15 +33,21 @@ struct Buffer {
 struct Stored {
     Buffer<uint8_t> codes;
     Buffer<uint16_t> halves, scales;
+    Buffer<float> head_scales;
     KvTcgen05Cache cache = {};
 
-    void load(const lbb_case& c, const std::string& name, int type, int64_t count) {
+    void load(const lbb_case& c, const std::string& name, int type, int64_t count, int dim) {
         cache.type = type;
         if (type == KV_TCGEN05_Q8_0) {
             codes.load(lbb::input<uint8_t>(c, (name + "_codes").c_str(), count), size_t(count));
             scales.load(lbb::input<uint16_t>(c, (name + "_scales").c_str(), count / 32), size_t(count / 32));
             cache.data = codes.p;
             cache.scales = scales.p;
+        } else if (type == KV_TCGEN05_FP8) {
+            codes.load(lbb::input<uint8_t>(c, (name + "_codes").c_str(), count), size_t(count));
+            head_scales.load(lbb::input(c, (name + "_scales").c_str(), count / dim), size_t(count / dim));
+            cache.data = codes.p;
+            cache.scales = head_scales.p;
         } else {
             halves.load(lbb::input<uint16_t>(c, name.c_str(), count), size_t(count));
             cache.data = halves.p;
@@ -64,11 +70,13 @@ struct State {
             throw lbb::Unavailable("no CUDA device " + std::to_string(device));
         check(cudaSetDevice(device), "cudaSetDevice");
         if (!kv_attention_tcgen05_available()) throw lbb::Unavailable("needs NVIDIA Thor (compute capability 11.0)");
-        if (std::strcmp(c.op, "attend")) throw lbb::Unsupported(std::string("no operation ") + c.op);
+        const bool fp8 = !std::strcmp(c.op, "attend_fp8");
+        if (!fp8 && std::strcmp(c.op, "attend")) throw lbb::Unsupported(std::string("no operation ") + c.op);
         const auto p = [&](const char* name) { return int(lbb::param(c, name)); };
         s = {p("m"), p("n"), p("heads"), p("kv_heads"), p("dim"), p("window"), float(lbb::param(c, "scale"))};
         if (s.dim != 64 && s.dim != 128 && s.dim != 256) throw lbb::Unsupported("heads of 64, 128 or 256 channels");
         for (const char* name : {"k_type", "v_type"}) {
+            if (fp8) break;
             const int t = p(name);
             if (t != KV_TCGEN05_F16 && t != KV_TCGEN05_BF16 && t != KV_TCGEN05_Q8_0)
                 throw lbb::Unsupported("a cache of float16, bfloat16 or Q8_0");
@@ -76,8 +84,8 @@ struct State {
         const size_t values = size_t(s.m) * s.heads * s.dim;
         const int64_t count = int64_t(p("cap")) * s.kv_heads * s.dim;
         q.load(lbb::input(c, "q", int64_t(values)), values);
-        k.load(c, "k", p("k_type"), count);
-        v.load(c, "v", p("v_type"), count);
+        k.load(c, "k", fp8 ? int(KV_TCGEN05_FP8) : p("k_type"), count, s.dim);
+        v.load(c, "v", fp8 ? int(KV_TCGEN05_FP8) : p("v_type"), count, s.dim);
         y.alloc(values + PAD);
         check(cudaStreamCreate(&stream), "cudaStreamCreate");
     }

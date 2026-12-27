@@ -1,10 +1,11 @@
 #version 460
-// One of an expert's three matrices times the activations of a few tokens, in float32; -DFORMAT=8 (Q8_0) or 12 (Q4_K).
+// One of an expert's three matrices times the activations of a few tokens, in float32; -DFORMAT=8 (Q8_0), 12 (Q4_K) or
+// 20 (IQ4_NL).
 // -DTILED: the tokens of one of group.comp's small tiles, at most FEW. Without it: those of one pick.
 //
 // A workgroup takes 8 rows, a subgroup one of them, so that it reads whole cache lines. In a step of 1,024 columns an
-// invocation multiplies 32: a Q8_0 block, or 16 bytes of a Q4_K block, which are 16 columns of each of two sub-blocks. The
-// activations pass through shared memory, because all 8 rows use them. Tokens share the decoded row.
+// invocation multiplies 32: a block of Q8_0 or IQ4_NL, or 16 bytes of a Q4_K block, which are 16 columns of each of two
+// sub-blocks. The activations pass through shared memory, because all 8 rows use them. Tokens share the decoded row.
 //
 // Needs subgroups of exactly 32. Dispatch (ceil(rows / 8), picks or tiles).
 #extension GL_KHR_shader_subgroup_basic : require
@@ -28,6 +29,9 @@ layout(set = 0, binding = 2) readonly buffer Index { int idx[]; };  // [picks]
 
 shared vec4 xs[FEW][256];  // [4 columns of an invocation's 32][invocation]: a load then uses every bank of the memory
 shared float part[FEW][8][32];
+#if FORMAT == 20
+shared vec2 both_values[256];  // of a byte of W: what its lower and its upper code stand for
+#endif
 
 void main() {
     const uint lane = gl_SubgroupInvocationID, s = gl_SubgroupID, id = s * 32 + lane;
@@ -49,9 +53,13 @@ void main() {
         from[t] = (DOWN ? own * 2 : own / p.k_picks) * p.k;
 #endif
     }
-    // Q8_0: columns 32 lane + 4 i. Q4_K: the 16 bytes are the first or second half of sub-blocks piece & 6, piece | 1.
-    const uint slot = FORMAT == Q8_0 ? id % 8 * 32 + id / 8
+    // Q8_0 and IQ4_NL: columns 32 lane + 4 i. Q4_K: the 16 bytes are the first or second half of sub-blocks piece & 6, piece | 1.
+    const uint slot = FORMAT != Q4_K ? id % 8 * 32 + id / 8
                                      : ((id >> 3 & 1) * 4 + (id & 3)) * 32 + (id >> 6) * 8 + (id >> 3 & 6) + (id >> 2 & 1);
+#if FORMAT == 20
+    both_values[id] = vec2(iq4_value[id % 16], iq4_value[id / 16]);
+    barrier();
+#endif
     float sum[FEW];
     [[unroll]] for (uint t = 0; t < FEW; ++t) sum[t] = 0.0;
     for (uint j0 = 0; j0 < p.k; j0 += 1024) {
@@ -74,6 +82,22 @@ void main() {
             [[unroll]] for (uint i = 0; i < 8; ++i) q[i] = odd ? v[i + 1] : v[i] >> 16 | v[i + 1] << 16;
             const float d = there ? from_half(odd ? v[0] >> 16 : v[0] & 0xffffu) : 0.0;
             [[unroll]] for (uint i = 0; i < 32; ++i) w[i] = d * float(bitfieldExtract(int(q[i / 4]), int(i % 4 * 8), 8));
+#if FORMAT == 20
+        } else if (FORMAT == IQ4_NL) {
+            const uint at = row + c / 32 * 18;
+            uint v[5];
+            [[unroll]] for (uint i = 0; i < 5; ++i) v[i] = words[at / 4 + i];
+            const bool odd = (at & 2) != 0;
+            const float d = there ? from_half(odd ? v[0] >> 16 : v[0] & 0xffffu) : 0.0;
+            [[unroll]] for (uint i = 0; i < 4; ++i) {
+                const uint q = odd ? v[i + 1] : v[i] >> 16 | v[i + 1] << 16;
+                [[unroll]] for (uint b = 0; b < 4; ++b) {
+                    const vec2 u = d * both_values[q >> (8 * b) & 255];
+                    w[4 * i + b] = u.x;
+                    w[16 + 4 * i + b] = u.y;
+                }
+            }
+#endif
         } else {
             const uint at = (row + c / 256 * 144) / 16;
             const uvec4 head = W[at], q = W[at + 1 + piece];

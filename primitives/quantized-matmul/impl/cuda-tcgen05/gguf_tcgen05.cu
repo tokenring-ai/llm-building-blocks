@@ -7,11 +7,14 @@
 //                 one of their threads has the copy engine bring the activations. In between they take the sums out of TMEM
 //                 and add them up in registers
 //     the ninth   starts a stage's products
-// Fetching and decoding weights takes most of the time, so tiles are as high as there is room for their sums: 256 tokens.
+// Fetching and decoding weights takes most of the time, so tiles are as high as there is room for their sums: 256 tokens. For
+// Q6_K, which takes the longest to decode, they are of 64 outputs for 512 tokens, as many sums: the warps then decode every other
+// stage, four at a time.
 //
 // The tensor cores cut off what does not fit where they align the products, always towards zero, so what a sum loses grows with
 // its columns, most of all where all products have one sign: 1.9e-5 of a result was measured for 9216 columns in one sum, 8e-6
-// for 512. Hence a new sum starts every 256 columns, with which it was at most 3.6e-6. There are two sets of sums, so that one is
+// for 512. Hence a new sum starts every 256 columns, with which it was at most 3.9e-6; every 128 where
+// there are few columns, whose sums may cancel more: 5.5e-6 was seen for 256. There are two sets of sums, so that one is
 // read while the other is added to.
 //
 // The instructions' semantics are those of NVIDIA's PTX manual, chapter "Tensorcore 5th generation".
@@ -44,8 +47,7 @@ __host__ __device__ constexpr int block_bytes(int type) {
 }
 __host__ __device__ constexpr int block_columns(int type) { return type == Q4_0 || type == IQ4_NL || type == Q8_0 ? 32 : 256; }
 
-constexpr int BN = 128, BK = 64;          // outputs and columns of a tile
-constexpr int SUM_STEPS = 4;              // times BK columns: those a sum in tensor memory takes
+constexpr int BK = 64;                    // columns of a tile
 constexpr int THREADS = 288;              // of a block that computes one
 constexpr int TILE_BYTES = 128 * BK * 2;  // of 128 rows of weights or of activations
 
@@ -316,16 +318,19 @@ __device__ __forceinline__ void tmem_load(uint32_t address, float (&r)[32]) {
 // pattern repeats every 8 rows, 1024 bytes. Weights: 8 columns of all rows, 16 bytes a row, then the next 8 columns.
 constexpr uint64_t ONE = 1;
 __device__ __forceinline__ uint64_t activations_at(uint32_t shared) { return shared >> 4 | ONE << 16 | uint64_t(1024 >> 4) << 32 | ONE << 46 | ONE * 2 << 61; }
+template <int BN>
 __device__ __forceinline__ uint64_t weights_at(uint32_t shared) { return shared >> 4 | uint64_t(BN * 16 >> 4) << 16 | uint64_t(8 * 16 >> 4) << 32 | ONE << 46; }
+template <int BN>
 constexpr uint32_t PRODUCT = 1u << 4 | uint32_t(BN >> 3) << 17 | uint32_t(128 >> 4) << 24;  // float16 x float16 to float32, 16 columns
 
-// 128 tokens by 128 rows by 16 columns; `more`: add to what is there.
+// 128 tokens by BN rows by 16 columns; `more`: add to what is there.
+template <int BN>
 __device__ __forceinline__ void multiply(uint32_t sums, uint64_t x, uint64_t w, uint32_t more) {
     asm volatile("{\n"
                  ".reg .pred p;\n"
                  "setp.ne.b32 p, %4, 0;\n"
                  "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n"
-                 "}" ::"r"(sums), "l"(x), "l"(w), "r"(PRODUCT), "r"(more) : "memory");
+                 "}" ::"r"(sums), "l"(x), "l"(w), "r"(PRODUCT<BN>), "r"(more) : "memory");
 }
 // `bar` gets an arrival when all products this thread has started are done.
 __device__ __forceinline__ void commit(uint64_t* bar) {
@@ -342,6 +347,7 @@ struct Job {
     float* part;      // where the columns are split: [splits][m][n rounded up to 4]
     int m, n, k;
     int split_steps;  // steps of 64 columns in each split but the last
+    int sum_steps;    // steps to a sum in tensor memory
 };
 
 // H: how many times 128 tokens. The registers of a processor suffice for one block.
@@ -349,12 +355,14 @@ template <int H>
 struct Shape {
     static constexpr int STAGES = 3;
     static constexpr int SUMS = 2;  // sets of sums in tensor memory
+    static constexpr int BN = H == 4 ? 64 : 128;  // outputs
+    static constexpr int TURNS = H == 4 ? 2 : 1;  // the warps that decode take turns at the stages
     static constexpr uint32_t WORDS = SUMS * H * BN;
 };
 template <int F, int H>
 struct Shared {
     alignas(1024) uint8_t x[Shape<H>::STAGES][H][TILE_BYTES];
-    uint4 w[Shape<H>::STAGES][BK / 8][BN];  // 8 columns a uint4
+    uint4 w[Shape<H>::STAGES][BK / 8][Shape<H>::BN];  // 8 columns a uint4
     uint2 grid[GRID<F> + 1];
     uint64_t x_there[Shape<H>::STAGES], w_there[Shape<H>::STAGES], used[Shape<H>::STAGES];  // a stage's
     uint64_t summed[Shape<H>::SUMS], read[Shape<H>::SUMS];                                  // a set of sums'
@@ -364,14 +372,17 @@ struct Shared {
 template <int F, int H>
 __global__ void __launch_bounds__(THREADS) tiles(const __grid_constant__ CUtensorMap x_map, const __grid_constant__ Job job) {
     PDL_WAIT();
-    constexpr int STAGES = Shape<H>::STAGES, SUMS = Shape<H>::SUMS, COLUMNS = block_columns(F), SUPER = COLUMNS / 32;
+    // Where a header is of whole 16-byte words, the next is asked for before this one's columns are decoded. Shifting those of
+    // other types into place costs more than the waiting, and higher tiles have no registers left for it.
+    constexpr bool AHEAD = H == 1 && (F == Q4_K || F == Q5_K);
+    constexpr int STAGES = Shape<H>::STAGES, SUMS = Shape<H>::SUMS, BN = Shape<H>::BN, TURNS = Shape<H>::TURNS, COLUMNS = block_columns(F), SUPER = COLUMNS / 32;
     extern __shared__ __align__(1024) uint8_t raw[];
     Shared<F, H>& sm = *reinterpret_cast<Shared<F, H>*>(raw);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     fill_grid<F>(sm.grid);
     if (warp == 0) tmem_alloc(&sm.tmem, Shape<H>::WORDS);
     if (tid == 0) {
-        UNROLL for (int s = 0; s < STAGES; ++s) bar_init(sm.x_there + s, 1), bar_init(sm.w_there + s, 8), bar_init(sm.used + s, 1);
+        UNROLL for (int s = 0; s < STAGES; ++s) bar_init(sm.x_there + s, 1), bar_init(sm.w_there + s, 8 / TURNS), bar_init(sm.used + s, 1);
         UNROLL for (int s = 0; s < SUMS; ++s) bar_init(sm.summed + s, 1), bar_init(sm.read + s, 8);
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
@@ -387,13 +398,13 @@ __global__ void __launch_bounds__(THREADS) tiles(const __grid_constant__ CUtenso
         bm = in / wide, bn = group * 4 + in % wide;
     }
     const int r0 = bn * BN, t0 = bm * H * 128, high = min(H, up(job.m - t0, 128));  // tiles of 128 tokens that hold any
-    const int first = blockIdx.z * job.split_steps, steps = min(job.split_steps, up(job.k, BK) - first);
+    const int first = blockIdx.z * job.split_steps, steps = min(job.split_steps, up(job.k, BK) - first), sum_steps = job.sum_steps;
 
     if (warp < 8) {
-        const int row = tid % BN, half = tid / BN, units = job.k / 32;
+        const int row = tid % BN, half = tid / BN % 2, turn = warp / (8 / TURNS), units = job.k / 32;
         const bool valid = r0 + row < job.n;
         const uint8_t* W = job.W + size_t(r0 + row) * (job.k / COLUMNS) * block_bytes(F);
-        Header head{};  // in registers for the whole block; their number is what limits this kernel
+        Header head{}, ahead{};  // in registers for the whole block; their number is what limits this kernel
         Codes codes{}, next{};
         auto block = [&](int unit) { return W + size_t(unit / SUPER) * block_bytes(F); };
         // the 32 columns number `unit` of the row, and into the cache those 8 further on
@@ -401,24 +412,26 @@ __global__ void __launch_bounds__(THREADS) tiles(const __grid_constant__ CUtenso
             const uint8_t* b = block(unit);
             read_codes<F>(b, unit % SUPER, c);
             if (unit + 8 < units && (SUPER == 1 || unit % SUPER == 0)) {
-                const uint8_t* ahead = b + 8 / SUPER * block_bytes(F);
-                asm volatile("prefetch.global.L2 [%0];" ::"l"(ahead));
-                if ((reinterpret_cast<uintptr_t>(ahead) & 127) + block_bytes(F) > 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(ahead + block_bytes(F) - 1));
+                const uint8_t* later = b + 8 / SUPER * block_bytes(F);
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(later));
+                if ((reinterpret_cast<uintptr_t>(later) & 127) + block_bytes(F) > 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(later + block_bytes(F) - 1));
             }
         };
-        // A thread adds up the sums of half the outputs of H tokens in its registers.
-        float total[H][2][32];
-        UNROLL for (int h = 0; h < H; ++h)
+        // A thread adds up the sums of 64 outputs of HT tokens in its registers.
+        constexpr int HT = H / TURNS;
+        const int h0 = turn * HT, q0 = TURNS == 1 ? half : 0;
+        float total[HT][2][32];
+        UNROLL for (int h = 0; h < HT; ++h)
             UNROLL for (int e = 0; e < 64; ++e) total[h][e / 32][e % 32] = 0.f;
         int done = 0;  // sums read
         auto read_sums = [&] {
             const int u = done % SUMS;
             bar_wait(sm.summed + u, done / SUMS & 1);
             tmem_after_sync();
-            UNROLL for (int h = 0; h < H; ++h)
+            UNROLL for (int h = 0; h < HT; ++h)
                 UNROLL for (int q = 0; q < 2; ++q) {
                     float v[32];
-                    tmem_load(tmem + (u * H + h) * BN + half * 64 + q * 32, v);
+                    tmem_load(tmem + (u * H + h0 + h) * BN + q0 * 64 + q * 32, v);
                     UNROLL for (int e = 0; e < 32; ++e) total[h][q][e] += v[e];
                 }
             tmem_before_sync();
@@ -427,37 +440,43 @@ __global__ void __launch_bounds__(THREADS) tiles(const __grid_constant__ CUtenso
             ++done;
         };
 
-        if (valid && first * 2 + half < units) {
-            read_header<F>(block(first * 2 + half), head);
-            read(first * 2 + half, codes);
+        const int begin = (first + turn) * 2 + half;
+        if (valid && turn < steps && begin < units) {
+            read_header<F>(block(begin), head);
+            read(begin, codes);
         }
-        int s = 0, until = SUM_STEPS + STAGES - 1;  // steps to go until a sum is read: when the stages that follow it are full
+        int s = turn;
         uint32_t used_phase = 1;
-        for (int step = 0; step < steps; ++step) {
+        for (int step = turn; step < steps; step += TURNS) {
             const int unit = (first + step) * 2 + half;
             if (step >= STAGES) bar_wait(sm.used + s, used_phase);
-            if (tid == 0) {
+            if (tid == turn * 128) {
                 bar_expect(sm.x_there + s, high * min(job.m, 128) * (BK * 2));
                 UNROLL for (int h = 0; h < H; ++h)
                     if (h < high) copy_tile(shared_address(sm.x[s][h]), &x_map, (first + step) * (BK * 2), t0 + h * 128, sm.x_there + s);
             }
-            const bool more = valid && step + 1 < steps && unit + 2 < units;
-            if (more) read(unit + 2, next);
+            // what the next step needs is asked for before this one is decoded
+            const int then = unit + 2 * TURNS;
+            const bool more = valid && step + TURNS < steps && then < units, new_block = SUPER > 1 && unit % SUPER >= SUPER - 2 * TURNS;
+            if (more) read(then, next);
+            if (AHEAD && new_block && more) read_header<F>(block(then), ahead);
             uint32_t w[16] = {};
             if (valid && unit < units) decode<F>(head, codes, unit % SUPER, sm.grid, w);
             UNROLL for (int q = 0; q < 4; ++q) sm.w[s][half * 4 + q][row] = make_uint4(w[4 * q], w[4 * q + 1], w[4 * q + 2], w[4 * q + 3]);
             codes = next;
-            if (SUPER > 1 && unit % SUPER >= SUPER - 2 && more) read_header<F>(block(unit + 2), head);
+            if (AHEAD) { if (new_block) head = ahead; }
+            else if (new_block && more) read_header<F>(block(then), head);
             shared_to_async();
             __syncwarp();
             if (lane == 0) bar_arrive(sm.w_there + s);
-            if (++s == STAGES) s = 0, used_phase ^= 1;
-            if (--until == 0) read_sums(), until = SUM_STEPS;
+            if ((s += TURNS) >= STAGES) s -= STAGES, used_phase ^= 1;
+            // a sum is read when all stages this thread may fill before it is done are full
+            if (step + TURNS > (done + 1) * sum_steps + STAGES - 2) read_sums();
         }
-        while (done < up(steps, SUM_STEPS)) read_sums();
+        while (done < up(steps, sum_steps)) read_sums();
 
-        UNROLL for (int h = 0; h < H; ++h) {
-            const int t = t0 + h * 128 + tid % 128, r = r0 + half * 64;
+        UNROLL for (int h = 0; h < HT; ++h) {
+            const int t = t0 + (h0 + h) * 128 + tid % 128, r = r0 + q0 * 64;
             if (t >= job.m) continue;
             const float by = job.scale[t];
             float* to = (gridDim.z == 1 ? job.y + t * job.ldy : job.part + (size_t(blockIdx.z) * job.m + t) * (up(job.n, 4) * 4)) + r;
@@ -478,12 +497,12 @@ __global__ void __launch_bounds__(THREADS) tiles(const __grid_constant__ CUtenso
         }
     } else if (lane == 0) {
         // this one thread sets the pace: no divisions, and the descriptors are made before the waiting
-        const uint64_t x0 = activations_at(shared_address(sm.x)), w0 = weights_at(shared_address(sm.w));
-        int s = 0, u = 0, left = SUM_STEPS;
+        const uint64_t x0 = activations_at(shared_address(sm.x)), w0 = weights_at<BN>(shared_address(sm.w));
+        int s = 0, u = 0, left = sum_steps;
         uint32_t phase = 0, read_phase = 1, more = 0;  // of the barriers' next turn; whether to add to a sum
         bool again = false;                            // whether all sets of sums were in use before
         for (int step = 0; step < steps; ++step) {
-            const uint64_t x = x0 + s * (H * TILE_BYTES >> 4), w = w0 + s * (TILE_BYTES >> 4);
+            const uint64_t x = x0 + s * (H * TILE_BYTES >> 4), w = w0 + s * (BN * BK * 2 >> 4);
             const uint32_t sums = tmem + u * (H * BN);
             if (!more && again) {
                 bar_wait(sm.read + u, read_phase);
@@ -493,14 +512,14 @@ __global__ void __launch_bounds__(THREADS) tiles(const __grid_constant__ CUtenso
             bar_wait(sm.w_there + s, phase);
             UNROLL for (int q = 0; q < BK / 16; ++q) {
                 UNROLL for (int h = 0; h < H; ++h)
-                    if (h < high) multiply(sums + h * BN, x + (h * (TILE_BYTES >> 4) + q * 2), w + q * (2 * BN), more);
+                    if (h < high) multiply<BN>(sums + h * BN, x + (h * (TILE_BYTES >> 4) + q * 2), w + q * (2 * BN), more);
                 more = 1;
             }
             commit(sm.used + s);
             if (++s == STAGES) s = 0, phase ^= 1;
             if (--left == 0 || step + 1 == steps) {
                 commit(sm.summed + u);
-                more = 0, left = SUM_STEPS;
+                more = 0, left = sum_steps;
                 if (++u == SUMS) u = 0, read_phase ^= 1, again = true;
             }
         }
@@ -589,16 +608,23 @@ CUtensorMap describe(const void* p, size_t row_bytes, size_t m, int high) {
 struct Shares {
     int high, splits, steps;
 };
+int outputs(int high) { return high == 4 ? Shape<4>::BN : Shape<1>::BN; }
 Shares share(int type, int n, int k, int m) {
-    const int sms = attribute(cudaDevAttrMultiProcessorCount), wide = up(n, BN), all = up(k, BK);
+    const int sms = attribute(cudaDevAttrMultiProcessorCount), all = up(k, BK);
+    auto count = [&](int high) { return up(n, outputs(high)) * up(m, high * 128); };
     Shares best = {m > 128 ? 2 : 1, 1, all};
+    // Tiles of 512 tokens read the activations twice as often as those of 256 and the weights half as often. That pays for the
+    // type with the most to read and decode, whose tiles take 0.9 of the time, if there are enough of them for the card.
+    if (type == Q6_K && m > 256 && count(4) >= sms && 0.9 * up(count(4), sms) < up(count(2), sms)) best.high = 4;
+    const int wide = up(n, outputs(best.high));
     // Split the columns, at whole blocks, as long as that shares the work out more evenly. Each split costs the writing of all its
-    // results and adding them up: with more tokens, more than uneven shares do, unless there are too few tiles for the card.
+    // results and adding them up, which is the more of a tile's time the more tokens and the fewer columns there are.
     const int tiles = wide * up(m, best.high * 128), whole = up(block_columns(type), BK);
+    const double each = std::max(0.04, m / 1600. * std::max(1., 64. / all));  // of a tile's time; measured
     double least = up(tiles, sms);
     for (int sp = 2; (best.high == 1 || tiles < sms) && sp <= 16 && all / sp >= 4; ++sp) {
         const int steps = up(up(all, sp), whole) * whole, splits = up(all, steps);
-        const double cost = double(up(tiles * splits, sms)) / splits * (1 + 0.04 * splits);
+        const double cost = double(up(tiles * splits, sms)) / splits * (1 + each * splits);
         if (cost < least) least = cost, best.splits = splits, best.steps = steps;
     }
     return best;
@@ -625,6 +651,9 @@ size_t scale_bytes(int m) { return size_t(up(m, 4)) * 16; }
 
 template <int F>
 void launch_tiles(int high, dim3 grid, cudaStream_t stream, const CUtensorMap& x_map, const Job& job) {
+    if constexpr (F == Q6_K) {
+        if (high == 4) return launch(tiles<F, 4>, grid, THREADS, sizeof(Shared<F, 4>), stream, x_map, job);
+    }
     if (high == 2) launch(tiles<F, 2>, grid, THREADS, sizeof(Shared<F, 2>), stream, x_map, job);
     else launch(tiles<F, 1>, grid, THREADS, sizeof(Shared<F, 1>), stream, x_map, job);
 }
@@ -666,8 +695,8 @@ int gguf_tcgen05_mul_f16(int type, const uint8_t* W, int n, int k, const float* 
 
         const Shares by = share(type, n, k, m);
         const CUtensorMap x_map = describe(scratch, size_t(k) * 2, m, std::min(m, 128));
-        const Job job = {W, scale, y, ldy, part, m, n, k, by.steps};
-        const dim3 grid(up(n, BN), up(m, by.high * 128), by.splits);
+        const Job job = {W, scale, y, ldy, part, m, n, k, by.steps, k > 512 ? 4 : 2};
+        const dim3 grid(up(n, outputs(by.high)), up(m, by.high * 128), by.splits);
         switch (type) {
             case Q4_0: launch_tiles<Q4_0>(by.high, grid, stream, x_map, job); break;
             case Q8_0: launch_tiles<Q8_0>(by.high, grid, stream, x_map, job); break;

@@ -35,8 +35,8 @@ struct State {
             return;
         }
         h = p("h"), ffn = p("ffn"), type = p("type");
-        if (type != 8 && type != 12) throw lbb::Unsupported("type 8 (Q8_0) or 12 (Q4_K)");
-        const int block = type == 8 ? 32 : 256, size = type == 8 ? 34 : 144;
+        if (type != 8 && type != 12 && type != 20) throw lbb::Unsupported("type 8 (Q8_0), 12 (Q4_K) or 20 (IQ4_NL)");
+        const int block = type == 12 ? 256 : 32, size = type == 8 ? 34 : type == 12 ? 144 : 18;
         if (h < 1 || ffn < 1 || h % block || ffn % block) throw lbb::Unsupported("h or ffn is not a whole number of blocks");
         const size_t bytes = size_t(n) * h * ffn / block * size;
         gate.load(c, "gate", bytes);

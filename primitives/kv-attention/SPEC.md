@@ -20,6 +20,8 @@ Row-major and contiguous; numbers are little-endian.
 | `k`, `v` | float32 or uint16 `[cap][kv_heads][dim]` | cached keys and values, not in `Q8_0` |
 | `k_codes`, `v_codes` | uint8 `[cap][kv_heads][dim]` | the same in `Q8_0`: codes |
 | `k_scales`, `v_scales` | uint16 `[cap][kv_heads][dim / 32]` | the same in `Q8_0`: scales |
+| `k_codes`, `v_codes` | uint8 `[cap][kv_heads][dim]` | `attend_fp8`: E4M3 codes |
+| `k_scales`, `v_scales` | float32 `[cap][kv_heads]` | `attend_fp8`: a scale for each head of each position |
 | `y` | float32 `[m][heads][dim]` | output |
 
 | Parameter | |
@@ -31,9 +33,9 @@ Row-major and contiguous; numbers are little-endian.
 | `dim` | channels of a head |
 | `window` | positions a token sees, its own included; 0 means no limit |
 | `scale` | the factor of the dot products, usually `1 / sqrt(dim)` |
-| `k_type`, `v_type` | how keys and values are stored; the two may differ |
+| `k_type`, `v_type` | how keys and values are stored; the two may differ. `attend_fp8` does not have them |
 
-The parameters `spread` and `trend` only shape the test data.
+The parameters `spread`, `trend`, `uneven` and `level` only shape the test data.
 
 ## Types of a cache
 
@@ -75,6 +77,36 @@ y[i][h][c] = sum over j = first .. p of w[j] * v[j][g][c]
 **Before this operation:** the projections, the norms of queries and keys, the rotary embedding, and writing
 the new keys and values into the cache. **After it:** gates and the output projection.
 
+### `attend_fp8`: `q, k, v` -> `y`
+
+`attend`, with keys and values that are both stored as FP8: E4M3 codes with one float32 scale for the `dim` channels of a head.
+
+```
+k[j][g][c] = E4M3(k_codes[j][g][c]) * k_scales[j][g]
+v[j][g][c] = E4M3(v_codes[j][g][c]) * v_scales[j][g]
+```
+
+Only the format is new. Nothing else is rounded, neither queries nor weights, and the accuracy is that of `attend`. (`attend_fp8` of
+[`pooled-latent-attention`](../pooled-latent-attention/SPEC.md) is another operation: it rounds those to E4M3 as well.)
+
+**E4M3** has a sign bit, 4 bits of exponent (bias 7) and 3 of fraction, with subnormals and without infinity. Code `c`, without its sign
+bit, stands for `(c & 7) * 2^-9` below 8, and for `(8 + (c & 7)) * 2^((c >> 3) - 10)` from there on. The largest number is 448, code 126.
+127 and 255 are NaN and do not occur in what a token sees.
+
+**How a writer picks the scale.** So that a head's largest channel becomes 448:
+
+```
+scale = float32(max over c of |x[c]| / 448)
+code[c] = the E4M3 code nearest to x[c] / scale, halves to the even code, at most 448 in size;  0 if scale is 0
+```
+
+A scale from anywhere else is as good for `attend_fp8`, if it is finite and not negative. **It may be any float32 number,** far outside of float16's range:
+values of about 0.01 have scales near 2^-15, which float16 holds with 9 bits only. An implementation that computes in float16 has to keep the scale out of it.
+
+A head takes `dim + 4` bytes: 52% of float16 with 128 channels, where `Q8_0` takes 53%. The writer above loses 2.6% of a normally distributed head of 128
+(relative L2 error; the worst of 12,000 heads 3.2%), `Q8_0` 0.5%. In return a code becomes a float16 number exactly and without a product, a head
+needs one scale instead of `dim / 32`, and small channels beside a very large one keep their 3 bits of fraction down to 1/28,672 of it.
+
 ## Rotated caches
 
 They need no parameter. If the cache holds keys that `kv-cache-quant` rotated, rotate the queries in the same
@@ -104,6 +136,14 @@ averaged over the positions with their weights. A logit of 100 cannot be compute
 about 1e-5, which is then the relative error of its weight. The bounds and where they come from are in
 [`cases.py`](cases.py).
 
+With `attend_fp8` the value that has nearly all the weight may be zeros, and the result is then what tiny weights bring. So `a` is there the larger of
+two averages: by the weights, and by the weights times the sizes of the values. And weights below 2^-126
+of the largest one, for which float32 has no normal numbers, may count as zeros: `|got - want|` is reduced by 2^-126 times the sum of the sizes of the values the token sees.
+
 The hard cases are weights that are nearly equal over a long cache, where thousands of terms cancel and adding them
 one after another is not accurate enough; logits that range over hundreds, so that the largest one found so far
-keeps changing; and pairs of nearly equal keys at the top.
+keeps changing; and pairs of nearly equal keys at the top. `attend_fp8` adds scales that differ by factors of thousands, so that a position with
+a tiny weight may bring the largest values, heads that are all zeros, and scales far beyond float16's range.
+
+The reference of `attend_fp8` was compared with PyTorch, its type `float8_e4m3fn` and its `scaled_dot_product_attention` in float64: all codes are equal,
+and the results of the test cases with up to 20,000 positions to 1.5e-15. The same in float32 is off by at most 5.2e-7.

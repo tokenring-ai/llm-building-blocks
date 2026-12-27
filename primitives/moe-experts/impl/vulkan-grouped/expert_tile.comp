@@ -1,12 +1,16 @@
 #version 460
-// A tile of tokens of one expert times one of its GGUF matrices, on 8-bit cooperative matrices; -DFORMAT=8 (Q8_0) or 12
-// (Q4_K). group.comp makes the tiles, expert_digits.comp the activations' digits.
+// A tile of tokens of one expert times one of its GGUF matrices, on 8-bit cooperative matrices; -DFORMAT=8 (Q8_0), 12
+// (Q4_K) or 20 (IQ4_NL). group.comp makes the tiles, expert_digits.comp the activations' digits.
 //
-// The codes of W are 8-bit integers already. The products of 32 columns add up exactly in int32; then the digits' sums are put
-// together and scaled in float32.
+// The codes of W are 8-bit integers already, or stand for some (IQ4_NL). The products of 32 columns add up exactly in int32;
+// then the digits' sums are put together and scaled in float32.
+// An activation is off by at most 2^-23 of the largest of its 32. So where outliers thousands of times larger than their neighbours
+// meet small weights, a token's y can be off by more than 3e-6: 3.8e-6 was the most seen.
 //
 // A workgroup takes ROWS rows. Its four subgroups share the decoded rows; each multiplies 16 * HIGH rows by all the tokens.
-// While a step is multiplied, the bytes of the next are on their way.
+// While a step is multiplied, the bytes of the next are on their way; they wait in registers, not in a second half of the
+// shared memory, which would be slower. STAGED: the digits pass through shared memory too, and their scales are fetched ahead
+// (not for Q4_K, which gets slower by it).
 //
 // Needs subgroups of exactly 32 and signed 8-bit cooperative matrices of 16 x DEPTH by DEPTH x 16.
 // Dispatch (ceil(rows / ROWS), tiles).
@@ -23,6 +27,7 @@ layout(constant_id = 1) const uint GROUPS = 1;   // of 16 tokens: 1 or 2
 layout(constant_id = 2) const uint HIGH = 2;     // times 16 rows a subgroup: 1, 2 or 4
 layout(push_constant) uniform Push { uint n, k, stride, offset; } p;  // rows and columns of the matrix
 layout(set = 0, binding = 1) readonly buffer Digits { uint digits[]; };
+layout(set = 0, binding = 1) readonly buffer Digits4 { uvec4 digits4[]; };  // the same
 layout(set = 0, binding = 2) readonly buffer Scales { float scales[]; };
 layout(set = 0, binding = 3) readonly buffer Tiles { uvec4 tiles[]; };  // expert, first slot, tokens
 layout(set = 0, binding = 4) writeonly buffer Y { float y[]; };          // [slots][stride], this matrix from `offset` on
@@ -31,10 +36,17 @@ const uint ROWS = 64 * HIGH;
 layout(constant_id = 3) const uint STEP = 2;     // blocks of 32 columns decoded at a time: 2, 4 or 8; ROWS * STEP at least 256
 const uint UNITS = ROWS * STEP / 256;    // an invocation decodes this many times two blocks
 const uint PITCH = STEP * 8 + 4;    // words of a decoded row
+layout(constant_id = 4) const bool STAGED = false;
+const uint XPITCH = 12;             // words of a token's staged digits of 32 columns
+const uint PIECES = (STEP * GROUPS * 96 + 127) / 128;  // of 16 bytes of digits that an invocation stages
 
-shared uint code[2 * ROWS * PITCH];
-shared vec2 weight[2 * STEP * ROWS];  // scale and minimum
+shared uint code[ROWS * PITCH];
+shared uint staged[STAGED ? STEP * GROUPS * 48 * XPITCH : 1];
+shared vec2 weight[STEP * ROWS];  // scale and minimum
 shared int number[256];
+#if FORMAT == 20
+shared uint both_values[256];  // of a byte of W, two codes: the lower one's value in bits 0-7, the upper one's in 16-23
+#endif
 
 #define MATRIX(T, R, C, USE) coopmat<T, gl_ScopeSubgroup, R, C, gl_MatrixUse##USE>
 const uint OWN = 8;  // elements of a 16 x 16 matrix an invocation of 32 holds
@@ -49,6 +61,11 @@ Raw load(uint row, uint b) {
             const uint at = (row + min(b + h, nb - 1) * 34) / 16;
             [[unroll]] for (uint i = 0; i < 3; ++i) raw.c[3 * h + i] = W[at + i];
         }
+    } else if (FORMAT == IQ4_NL) {
+        [[unroll]] for (uint h = 0; h < 2; ++h) {
+            const uint at = (row + min(b + h, nb - 1) * 18) / 16;
+            [[unroll]] for (uint i = 0; i < 2; ++i) raw.c[2 * h + i] = W[at + i];
+        }
     } else {
         const uint at = (row + min(b, nb - 1) / 8 * 144) / 16;
         raw.c[0] = W[at];
@@ -57,8 +74,8 @@ Raw load(uint row, uint b) {
     }
     return raw;
 }
-void decode(const Raw raw, uint row, uint b, uint r, uint stage) {
-    const uint nb = p.k / 32, i = b % STEP, to = (stage * ROWS + r) * PITCH + i * 8, w = stage * STEP * ROWS + r;
+void decode(const Raw raw, uint row, uint b, uint r) {
+    const uint nb = p.k / 32, i = b % STEP, to = r * PITCH + i * 8, w = r;
     if (FORMAT == Q8_0) {
         [[unroll]] for (uint h = 0; h < 2; ++h) {
             uint q[8];
@@ -66,6 +83,20 @@ void decode(const Raw raw, uint row, uint b, uint r, uint stage) {
             [[unroll]] for (uint c = 0; c < 8; ++c) code[to + 8 * h + c] = q[c];
             weight[w + (i + h) * ROWS] = vec2(b + h < nb ? d : 0.0, 0.0);
         }
+#if FORMAT == 20
+    } else if (FORMAT == IQ4_NL) {
+        [[unroll]] for (uint h = 0; h < 2; ++h) {
+            uint q[4];
+            const float d = unpack_iq4(raw.c[2 * h], raw.c[2 * h + 1], row + min(b + h, nb - 1) * 18, q);
+            [[unroll]] for (uint c = 0; c < 4; ++c) {  // columns 4 c .. 4 c + 3 in the lower halves, 16 more in the upper ones
+                const uint v = both_values[q[c] & 255] | both_values[q[c] >> 8 & 255] << 8;
+                const uint u = both_values[q[c] >> 16 & 255] | both_values[q[c] >> 24] << 8;
+                code[to + 8 * h + c] = v & 0xffffu | u << 16;
+                code[to + 8 * h + 4 + c] = v >> 16 | u & 0xffff0000u;
+            }
+            weight[w + (i + h) * ROWS] = vec2(b + h < nb ? d : 0.0, 0.0);
+        }
+#endif
     } else {
         [[unroll]] for (uint c = 0; c < 8; ++c) {
             const uint v = raw.c[1 + c / 4][c % 4];
@@ -76,16 +107,38 @@ void decode(const Raw raw, uint row, uint b, uint r, uint stage) {
     }
 }
 
+// Where the 16 bytes of digits number n of the step from block b0 on lie: 96 for each 32 columns of 16 tokens.
+uint piece(uint n, uint b0, uint g0, uint groups) {
+    n = min(n, STEP * GROUPS * 96 - 1);
+    const uint i = n / 96 / GROUPS, g = n / 96 % GROUPS, nb = p.k / 32;
+    return ((g0 + min(g, groups - 1)) * nb + min(b0 + i, nb - 1)) * 96 + n % 96;
+}
+
+uint ec[OWN];  // the column of each element of a 16 x 16 matrix that this invocation holds
+// The scales of the next step's activations and of this one's
+const bool FETCHED = STAGED && FORMAT != Q4_K;
+float next[STEP * GROUPS * OWN], now[STEP * GROUPS * OWN];
+void fetch_scales(uint b0, uint g0, uint groups) {
+    const uint nb = p.k / 32;
+    [[unroll]] for (uint n = 0; n < STEP * GROUPS * OWN; ++n) {
+        const uint i = n / OWN / GROUPS, g = n / OWN % GROUPS;
+        next[n] = scales[((g0 + min(g, groups - 1)) * nb + min(b0 + i, nb - 1)) * 32 + ec[n % OWN]];
+    }
+}
+
 void main() {
     const uint id = gl_LocalInvocationIndex, sg = gl_SubgroupID, nb = p.k / 32;
     const uvec4 tile = tiles[gl_WorkGroupID.y];
     // Which elements of a matrix an invocation holds is not specified: ask, with a matrix of the elements' numbers.
     number[id] = int(id);
     number[128 + id] = int(128 + id);
+#if FORMAT == 20
+    [[unroll]] for (uint i = id; i < 256; i += 128) both_values[i] = uint(iq4_value[i % 16]) & 255u | (uint(iq4_value[i / 16]) & 255u) << 16;
+#endif
     barrier();
     MATRIX(int, 16, 16, Accumulator) numbers;
     coopMatLoad(numbers, number, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
-    uint er[OWN], ec[OWN];
+    uint er[OWN];
     [[unroll]] for (uint e = 0; e < OWN; ++e) {
         er[e] = uint(numbers[e]) / 16;
         ec[e] = uint(numbers[e]) % 16;
@@ -105,30 +158,44 @@ void main() {
             [[unroll]] for (uint e = 0; e < OWN; ++e) sum[h][g][e] = 0.0;
 
     Raw raw[UNITS];
+    uvec4 ahead[PIECES];
     [[unroll]] for (uint u = 0; u < UNITS; ++u) raw[u] = load(row[u], half_);
-    [[unroll]] for (uint u = 0; u < UNITS; ++u) decode(raw[u], row[u], half_, mine[u], 0);
-    uint now = 0;
+    if (STAGED) [[unroll]] for (uint j = 0; j < PIECES; ++j) ahead[j] = digits4[piece(id + 128 * j, 0, g0, groups)];
+    if (FETCHED) fetch_scales(0, g0, groups);
     for (uint b0 = 0; b0 < nb; b0 += STEP) {
-        [[unroll]] for (uint u = 0; u < UNITS; ++u) raw[u] = load(row[u], b0 + STEP + half_);
+        [[unroll]] for (uint u = 0; u < UNITS; ++u) decode(raw[u], row[u], b0 + half_, mine[u]);
+        if (STAGED)
+            [[unroll]] for (uint j = 0; j < PIECES; ++j) {
+                const uint n = id + 128 * j;
+                if (n < STEP * GROUPS * 96)
+                    [[unroll]] for (uint c = 0; c < 4; ++c) staged[n / 2 * XPITCH + n % 2 * 4 + c] = ahead[j][c];
+            }
         barrier();
+        if (FETCHED) [[unroll]] for (uint n = 0; n < STEP * GROUPS * OWN; ++n) now[n] = next[n];
+        [[unroll]] for (uint u = 0; u < UNITS; ++u) raw[u] = load(row[u], b0 + STEP + half_);
+        if (STAGED) [[unroll]] for (uint j = 0; j < PIECES; ++j) ahead[j] = digits4[piece(id + 128 * j, b0 + STEP, g0, groups)];
+        if (FETCHED) fetch_scales(b0 + STEP, g0, groups);
         [[unroll]] for (uint i = 0; i < STEP; ++i) {
             const uint b = min(b0 + i, nb - 1);
             MATRIX(int8_t, 16, DEPTH, A) w[HIGH][32 / DEPTH];
             [[unroll]] for (uint h = 0; h < HIGH; ++h)
                 [[unroll]] for (uint q = 0; q < 32 / DEPTH; ++q)
-                    coopMatLoad(w[h][q], code, (now * ROWS + rows + 16 * h) * PITCH + i * 8 + q * DEPTH / 4, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(w[h][q], code, (rows + 16 * h) * PITCH + i * 8 + q * DEPTH / 4, PITCH, gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint g = 0; g < GROUPS; ++g) {
                 if (g >= groups) break;
+                const uint at = (g0 + g) * nb + b;
                 MATRIX(int8_t, DEPTH, 16, B) x[3][32 / DEPTH];
                 [[unroll]] for (uint d = 0; d < 3; ++d)
                     [[unroll]] for (uint q = 0; q < 32 / DEPTH; ++q)
-                        coopMatLoad(x[d][q], digits, (((g0 + g) * nb + b) * 3 + d) * 128 + q * DEPTH / 4, 8,
-                                    gl_CooperativeMatrixLayoutColumnMajor);
-                const uint at = ((g0 + g) * nb + b) * 32;
+                        if (STAGED)
+                            coopMatLoad(x[d][q], staged, ((i * GROUPS + g) * 3 + d) * 16 * XPITCH + q * DEPTH / 4, XPITCH,
+                                        gl_CooperativeMatrixLayoutColumnMajor);
+                        else
+                            coopMatLoad(x[d][q], digits, (at * 3 + d) * 128 + q * DEPTH / 4, 8, gl_CooperativeMatrixLayoutColumnMajor);
                 float scale[OWN], total[OWN];
                 [[unroll]] for (uint e = 0; e < OWN; ++e) {
-                    scale[e] = scales[at + ec[e]];
-                    if (FORMAT == Q4_K) total[e] = scales[at + 16 + ec[e]];
+                    scale[e] = FETCHED ? now[(i * GROUPS + g) * OWN + e] : scales[at * 32 + ec[e]];
+                    if (FORMAT == Q4_K) total[e] = scales[at * 32 + 16 + ec[e]];
                 }
                 [[unroll]] for (uint h = 0; h < HIGH; ++h) {
                     MATRIX(int, 16, 16, Accumulator) c[3];
@@ -137,7 +204,7 @@ void main() {
                         [[unroll]] for (uint q = 0; q < 32 / DEPTH; ++q) c[d] = coopMatMulAdd(w[h][q], x[d][q], c[d]);
                     }
                     [[unroll]] for (uint e = 0; e < OWN; ++e) {
-                        const vec2 f = weight[(now * STEP + i) * ROWS + rows + 16 * h + er[e]];
+                        const vec2 f = weight[i * ROWS + rows + 16 * h + er[e]];
                         const float v = fma(float(c[0][e]), 65536.0, float(c[1][e] * 256 + c[2][e]));
                         sum[h][g][e] = fma(v * scale[e], f.x, sum[h][g][e]);
                         if (FORMAT == Q4_K) sum[h][g][e] = fma(total[e], -f.y, sum[h][g][e]);
@@ -145,8 +212,7 @@ void main() {
                 }
             }
         }
-        now ^= 1;
-        [[unroll]] for (uint u = 0; u < UNITS; ++u) decode(raw[u], row[u], b0 + STEP + half_, mine[u], now);
+        barrier();
     }
     [[unroll]] for (uint h = 0; h < HIGH; ++h)
         [[unroll]] for (uint g = 0; g < GROUPS; ++g)

@@ -8,7 +8,7 @@ FORMATS = (NVFP4, FP8_TENSOR, FP8_ROW, FP8_BLOCK)
 # measure up to 2.4e-6 on such cases, for one huge column costs digits in a long sum. Implementations
 # that start a new sum every 128 or 256 columns measure 7e-7 or less, so the bound asks for that. The products
 # with rounded activations are exact once those are rounded, and have the same bound: they measure up to 1.1e-6.
-BOUNDS = {"mul": {"y": 1.5e-6}, "mul_quant": {"y": 1.5e-6}, "mul_mxfp8": {"y": 1.5e-6}, "mul_q8x1": {"y": 1.5e-6}, "mul_q8x2_own": {"y": 1.5e-6}}
+BOUNDS = {"mul": {"y": 1.5e-6}, "mul_quant": {"y": 1.5e-6}, "mul_mxfp8": {"y": 1.5e-6}, "mul_mxfp8x2": {"y": 1.5e-6}, "mul_q8x1": {"y": 1.5e-6}, "mul_q8x2_own": {"y": 1.5e-6}}
 BENCH_PARAMS = ("m", "format", "n", "k")  # what tells the benchmark's rows apart
 
 
@@ -74,10 +74,17 @@ def mx_tensors(op, p, rng):
             codes[n // 2, k - 1], codes[n - 1, k // 2] = 127, 255
     t = {"W": codes if format == MXFP8 else codes[:, ::2] | codes[:, 1::2] << 4, "scale": scale}
 
+    if p["ties"] == 2:  # the same for the second number of mul_mxfp8x2: a number of the format, and less than half a step more or less
+        step = rng.integers(-3, 5, (m, k))
+        second = (rng.integers(0, 16, (m, k)) * 2 + 17) * 2.0 ** (step + rng.integers(-4, 9, (m, k)) - 16)
+        x = rng.integers(8, 16, (m, k)) * 2.0**step + second * rng.choice([-1, 1], (m, k))
+        x[:, ::32] = 448 + 448 / 64
+        t["x"] = x * rng.choice([-1, 1], (m, k)) * 2.0 ** rng.integers(-3, 4, (m, k // 32)).repeat(32, axis=1)
+        return finish(t)
     if p["ties"]:  # every quotient is exact, and most lie halfway between two codes
-        group = 32 if op == "mul_mxfp8" else 256
+        group = 32 if op.startswith("mul_mxfp8") else 256
         unit = 2.0 ** rng.integers(-3, 4, (m, -(-k // group))).repeat(group, axis=1)[:, :k]
-        if op == "mul_mxfp8":
+        if group == 32:
             top, x = 448, np.minimum((rng.integers(0, 16, (m, k)) * 2 + 17) * 2.0 ** (rng.integers(-2, 14, (m, k)) - 10), 448)
         else:
             top, x = 127, rng.integers(0, 127, (m, k)) + 0.5
@@ -238,6 +245,22 @@ TESTS += (
     + [mx("mul_mxfp8", f, 1024, 8192, 1536, 0.5, real=1) for f in (MXFP4, MXFP8)]
 )
 TESTS += [(op, {**p, "far": 1}) for op, p in (mx(op, f, 100, 1280, m, gain=1e-30, peak=1.0) for op, f in MX[:2] for m in (1, 2, 5, 20, 70))]
+TWO = [("mul_mxfp8x2", MXFP4), ("mul_mxfp8x2", MXFP8)]
+TESTS += (
+    [mx(*o, *s) for o in TWO for s in zip((1, 3, 17, 33, 65, 130), (32, 96, 128, 1088, 320, 4000), (1, 2, 3, 5, 40, 9))]
+    + [mx(*o, 100, 1280, m) for o in TWO for m in (1, 2, 4, 7, 8, 9, 16, 17, 31, 33, 64, 65, 127, 128, 129, 257)]
+    + [mx(*o, 129, 32 * g, m) for o in TWO for g in range(1, 18) for m in (1, 33)]
+    + [mx(*o, 200, 2048, m, s) for o in TWO for m in (1, 18, 70) for s in (0.0, 3.0)]
+    + [mx(*o, 200, k, m, 0.5, 1e5) for o in TWO for k in (256, 4096) for m in (1, 70)]
+    + [mx(*o, 100, 1280, m, gain=g) for o in TWO for m in (1, 70) for g in (1e-25, 1e25)]
+    # where the second number's scale falls below the least one, and where the first one's does
+    + [mx(*o, 100, 1280, m, gain=g) for o in TWO for m in (1, 70) for g in (1e-33, 1e-35)]
+    + [mx(*o, 100, 1280, m, ties=t) for o in TWO for t in (1, 2) for m in (1, 20, 70)]
+    + [mx(*o, 100, 1280, m, nan=1) for o in TWO for m in (1, 3, 70)]
+    + [mx(*o, n, 224, m) for o in TWO for n in (7, 15, 17, 31, 33, 63, 90) for m in (6, 70)]
+    + [mx(*o, n, k, m) for o in TWO for n, k, m in ((1024, 4096, 1), (512, 12288, 2), (512, 2880, 16), (512, 4096, 256), (300, 2880, 300))]
+    + [mx(*o, n, k, m, 0.5, real=1) for o in TWO for n, k, m in ((1024, 8192, 1536), (2560, 4992, 64))]
+)
 TESTS += [case("mul", f, 100, 1277, m, nan=1) for f in FORMATS[1:] for m in (1, 3, 20)]  # NaN in what is left after whole vectors
 BENCH = (  # FP8 per tensor or per row takes about as long as by blocks; mul_quant per row reads x twice
     [case(op, f, 4096, 4096, m) for op in OPS for f in (NVFP4, FP8_BLOCK) for m in (1, 16, 256)]
@@ -246,3 +269,4 @@ BENCH = (  # FP8 per tensor or per row takes about as long as by blocks; mul_qua
     + [case("mul", NVFP4, 2048, 7168, m) for m in (1, 16)]
 )
 BENCH += [mx(*o, 4096, 4096, m, real=1) for o in MX[:4] for m in (1, 16, 256)] + [mx(*o, 4096, 4096, m, real=1) for o in MX[4:] for m in (16, 256)]
+BENCH += [mx(*o, 4096, 4096, m, real=1) for o in TWO for m in (1, 16, 256)]

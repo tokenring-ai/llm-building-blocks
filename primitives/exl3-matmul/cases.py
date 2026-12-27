@@ -218,6 +218,9 @@ TESTS = (
     + [case(op, b, *s) for op in PRODUCTS for b, *s in (
         (2, 2560, 640, 1), (2, 2560, 640, 16), (5, 4096, 8192, 1), (4, 12288, 2560, 2), (6, 66048, 128, 3), (3, 1024, 4096, 256),
         (4, 128, 12288, 5), (4, 4096, 4096, 16), (8, 1024, 1024, 200))]
+    # batches with many outputs, or many inputs, which a kernel may cut into blocks of another shape
+    + [case(op, b, *s) for op in PRODUCTS for b in RATES for s in ((1408, 2560, 130), (5248, 2560, 70), (128, 10240, 100))]
+    + [case(op, 4, 5120, 2560, m) for op in PRODUCTS for m in (65, 129, 256)]
     + [whole(op, b, *s) for op in ("decode", "rows_first") for b in RATES for s in ((128, 128), (384, 256), (640, 2560))]
     + [experts(op, *s) for op in EXPERTS for s in (
         [(b, m, 5, 2, 256, 384, ROUTED, shared) for b in RATES for m, shared in ((1, 0), (3, 1), (40, 0))]

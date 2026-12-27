@@ -331,6 +331,9 @@ TESTS = (
     + [read(m, 900, 200, h, kv, 256, t) for h, kv in ((8, 2), (24, 2)) for t in (F16, Q8_0) for m in (39, 40, 41, 64, 65, 131)]
     + [read(70, 900, 200, 8, 2, 256, t, short=s, run=r) for t in (F16, Q8_0) for s, r in ((1, 4), (2, 4), (0, 1), (0, 16))]
     + [read(50, 5000, 2051, 4, 2, 256, t, spread=s, trend=r) for t in (F16, Q8_0) for s, r in ((0.01, 0), (40, 0), (1, 200), (1, -200))]
+    # logits that rise so steeply that the largest one so far, and the sums scaled by it, change again and again
+    + [read(m, n, k, h, 2, 256, t, spread=s, trend=r) for t in (F16, Q8_0) for m, h in ((50, 4), (64, 24)) for n, k in ((900, 500), (5000, 2051))
+       for s, r in ((1, 300), (1, 1000), (3, -500), (0.3, 700))]
 
     + [read_f16(m, n, k, dim=128) for m, n, k in SMALL] + [read_f16(3, 1200, k, 6, 2, 64) for k in LENGTHS]
     + [read_f16(m, 700, 300, dim=d) for d in (64, 128, 192, 256) for m in (1, 12)]

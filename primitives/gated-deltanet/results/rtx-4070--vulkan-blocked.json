@@ -1,15 +1,15 @@
 {
  "implementation": "vulkan-blocked",
- "source_sha256": "145c5f0da16eb4ea863fd6c1a857aa85e11b70bb0d124e5571c6c1c1421cf5f9",
- "date": "2026-12-22",
+ "source_sha256": "15bd603ae2742dc80b4dc8e94ca4651caaae437558843236d4529231e36bb75b",
+ "date": "2026-12-27",
  "hardware": {
   "gpu": "NVIDIA GeForce RTX 4070",
   "driver": "NVIDIA 615.71.10"
  },
  "largest_error": {
   "delta": {
-   "y": 6.254773452122275e-07,
-   "state": 5.998823023056058e-07
+   "y": 1.0571538469465325e-06,
+   "state": 9.78047326988016e-07
   }
  },
  "timings": [
@@ -21,9 +21,9 @@
     "nv": 32
    },
    "calls_per_batch": 4096,
-   "median_us": 9.713,
-   "min_us": 9.698,
-   "max_us": 9.778
+   "median_us": 9.547,
+   "min_us": 9.517,
+   "max_us": 9.585
   },
   {
    "op": "delta",
@@ -33,9 +33,9 @@
     "nv": 32
    },
    "calls_per_batch": 2048,
-   "median_us": 17.303,
-   "min_us": 17.265,
-   "max_us": 17.362
+   "median_us": 16.451,
+   "min_us": 16.23,
+   "max_us": 17.49
   },
   {
    "op": "delta",
@@ -44,10 +44,10 @@
     "nk": 16,
     "nv": 32
    },
-   "calls_per_batch": 512,
-   "median_us": 41.533,
-   "min_us": 41.372,
-   "max_us": 41.677
+   "calls_per_batch": 1024,
+   "median_us": 38.653,
+   "min_us": 38.367,
+   "max_us": 39.177
   },
   {
    "op": "delta",
@@ -57,9 +57,9 @@
     "nv": 32
    },
    "calls_per_batch": 128,
-   "median_us": 275.246,
-   "min_us": 273.314,
-   "max_us": 275.958
+   "median_us": 248.6,
+   "min_us": 246.545,
+   "max_us": 250.032
   }
  ]
 }

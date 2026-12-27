@@ -22,7 +22,7 @@ SOFTWARE.
 
 ----------------------------------------------------------------------
 
-The block layouts and the unpacking of Q4_K's scales follow
+The block layouts, the unpacking of Q4_K's scales and IQ4_NL's values follow
 ggml (https://github.com/ggml-org/llama.cpp), under this licence:
 
 MIT License

@@ -8,7 +8,7 @@
   ],
   "license": "MIT",
   "license_file": "LICENSE",
-  "origin": "written for this repository. The recurrence over a block of tokens is the one this repository's cuda-chunked documents, without its matrix hardware; no code was taken from it.",
+  "origin": "written for this repository. The recurrence over a block of tokens is the one this repository's cuda-chunked documents, without its matrix hardware; no code was taken from it. That a block's values, decays and gates are asked for at its start, long before they are needed, follows tr-infer's gdn_wy_cm.comp (crates/tr-model/src/vulkan at 4fe528627, MIT), which has its next tokens on the way in the same manner; its matrix hardware rounds q, k and the state to float16, which is off by 3e-4, and is not used here. tr-infer is not public; its copyright holder contributed this.",
   "ops": {
     "delta": {
       "dk": {

@@ -9,7 +9,7 @@ import numpy as np
 
 REF = runpy.run_path(str(pathlib.Path(__file__).with_name("reference.py")))
 SOFTMAX, SIGMOID = REF["SOFTMAX"], REF["SIGMOID"]
-Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K = 2, 3, 6, 7, 8, 10, 11, 12, 13, 14
+Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL = 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20
 BF16, NVFP4, FP8_EXPERT, FP8_ROW, FP8_BLOCK, MXFP4 = (REF[name] for name in ("BF16", "NVFP4", "FP8_EXPERT", "FP8_ROW", "FP8_BLOCK", "MXFP4"))
 FP8 = (FP8_EXPERT, FP8_ROW, FP8_BLOCK)
 AWQ, GPTQ, CT_PACKED, CT_INT8, MLX = (REF[name] for name in ("AWQ", "GPTQ", "CT_PACKED", "CT_INT8", "MLX"))
@@ -21,6 +21,7 @@ BLOCK = {Q8_0: (32, 34), Q4_K: (256, 144)}  # columns and bytes of a block
 BLOCKS = {
     Q4_0: (32, 18, 0, None, 0, 4.6), Q4_1: (32, 20, 0, 2, -7.5, 4.6), Q5_0: (32, 22, 0, None, 0, 9.2), Q5_1: (32, 24, 0, 2, -15.5, 9.2),
     Q2_K: (256, 84, 80, 82, 1.5, 10), Q3_K: (256, 110, 108, None, 0, 42), Q5_K: (256, 176, 0, 2, 15.5, 340), Q6_K: (256, 210, 208, None, 0, 1370),
+    IQ4_NL: (32, 18, 0, None, 0, 66),
 }  # fmt: skip
 
 # The largest errors allowed: of the picks as errors() measures them, and of the weights and of y the
@@ -33,6 +34,8 @@ BLOCKS = {
 # among them, and errors of the first are multiplied by the slope of the silu and by `up x`.
 # experts_quant is judged by what its roundings leave open (quant_error below).
 # experts_fp4x2 likewise (fp4x2_error): the formulas in float32 reach 1.1e-6, and activations before `down` that are off by 1e-5 of themselves 7e-6.
+# experts_mxfp8 likewise (mxfp8_error): the formulas in float32 reach 2.0e-7; its first implementation, on tensor cores that cut digits off,
+# 3e-7 here and 8e-7 on random cases with small h. The bound is that of the product mul_mxfp8 it ends with.
 # experts_f16 likewise (f16_error). Its first implementation reaches 6e-7: the float16 tensor cores' additions cut digits off.
 # step: idx and weight in the units of step_errors, where the rounding of the logits counts (below); y as in experts.
 BOUNDS = {
@@ -41,6 +44,7 @@ BOUNDS = {
     "experts_quant": {"y": 3e-7},
     "experts_f16": {"y": 2e-6},
     "experts_fp4x2": {"y": 3e-6},
+    "experts_mxfp8": {"y": 1.5e-6},
     "step": {"idx": 1e-7, "weight": 3e-7, "y": 3e-6},
 }
 BENCH_PARAMS = ("m", "n", "k", "h", "ffn", "type", "bits", "group", "act", "score", "shared")  # what tells the benchmark's rows apart
@@ -204,6 +208,14 @@ def tie(shape, rng):
     return (v * rng.choice([-1, 1], v.shape) * np.exp2(rng.integers(-6, 0, (len(v), 1)))).reshape(shape)
 
 
+def tie_mx(shape, rng):
+    """The same for MXFP8: a number of the format or one halfway between two, the subnormal ones included."""
+    v = np.minimum((rng.integers(0, 16, shape) * 2 + rng.integers(16, 18, shape)) * 2.0 ** (rng.integers(-3, 14, shape) - 10), 448)
+    v = np.where(v < 2.0**-6, np.rint(v * 2**10) * 2.0**-10, v).reshape(-1, 32)
+    v[np.arange(len(v)), rng.integers(0, 32, len(v))] = 448
+    return (v * rng.choice([-1, 1], v.shape) * np.exp2(rng.integers(-12, -6, (len(v), 1)))).reshape(shape)
+
+
 def picks(p, rng):
     m, n, k = p["m"], p["n"], p["k"]
     if p["data"] == SAME:  # every token takes the last k experts
@@ -296,7 +308,7 @@ def tensors(op, p, rng):
         weight = rng.exponential(1, (m, k))
         weight /= weight.sum(axis=1, keepdims=True)
         if p.get("ties"):
-            x = tie(x.shape, rng)
+            x = (tie_mx if op == "experts_mxfp8" else tie)(x.shape, rng)
         t = {"idx": picks(p, rng).astype(np.int32), "weight": weight.astype(np.float32), "x": x.astype(np.float32)}
     for name, rows, cols in (("gate", ffn, h), ("up", ffn, h), ("down", h, ffn))[1 if p.get("act") else 0 :]:
         t.update(integer_weights(p, name, n, rows, cols, rng) if type >= AWQ else weights(type, name, n, rows, cols, spread, rng))
@@ -324,6 +336,8 @@ def errors(op, p, inputs, got, want):
         return step_errors(p, inputs, got)
     if op == "experts_fp4x2":
         return {"y": fp4x2_error(p, inputs, got["y"])}
+    if op == "experts_mxfp8":
+        return {"y": mxfp8_error(p, inputs, got["y"])}
     logits, bias, idx = inputs["logits"].astype(np.float64), inputs["bias"].astype(np.float64), got["idx"]
     score = REF["scores"](p, logits)
     if not all(choice_ok(p["n"], *row) for row in zip(idx, logits)):
@@ -505,6 +519,48 @@ def fp4x2_error(p, t, got):
     return relative(outside + y, y)
 
 
+def mxfp8_range(least, most):
+    """The least and the largest that values between these may be rounded to, whose block may have either of two scales."""
+    size, rounded = np.maximum(abs(least), abs(most)), []
+    small = np.where(np.sign(least) == np.sign(most), np.minimum(abs(least), abs(most)), 0)
+    for v in (size, small):
+        peak = v.reshape(-1, 32).max(axis=1).repeat(32).reshape(v.shape)
+        f, e = np.frexp(peak / 448)
+        e = np.where(f == 0.5, e - 1, e)
+        for end in (least, most):
+            to = np.ldexp(REF["FLOAT_QUANT"]["nearest"](np.ldexp(end, -e), 3, -6, 448), e)
+            rounded.append(np.where((peak > 0) & (e >= -126), to, 0))
+    return np.min(rounded, axis=0), np.max(rounded, axis=0)
+
+
+def mxfp8_error(p, t, got):
+    """The same for experts_mxfp8, as f16_error does it. A block's scale is open too, where its largest value is next to 448 times a power of two."""
+    got = np.asarray(got, np.float64)
+    if not np.isfinite(got).all():
+        return float("inf")
+    t = {name: v.astype(np.float64) if v.dtype.kind == "f" else v for name, v in t.items()}
+    mxfp8, silu = REF["FLOAT_QUANT"]["mxfp8"], lambda v: v * REF["sigmoid"](v)
+    x = mxfp8(t["x"])
+    off, y = np.zeros((p["m"], p["h"])), np.zeros((p["m"], p["h"]))
+    for e in range(p["n"]):
+        token, pick = np.nonzero(t["idx"] == e)
+        if not len(token):
+            continue
+        three = []  # of gate and of up: the least, the right and the largest sum
+        for name in ("gate", "up"):
+            w = REF["matrix"](p, t, name, e)
+            v, wide = x[token] @ w.T, SUM * (abs(x[token]) @ abs(w).T)
+            three.append([v - wide, v, v + wide])
+        f = np.stack([silu(g) * u for g in three[0] for u in three[1]])
+        right = mxfp8(f[4])
+        least, most = mxfp8_range(f.min(axis=0) - GLU * abs(f[4]) - TINY_F, f.max(axis=0) + GLU * abs(f[4]) + TINY_F)
+        w = REF["matrix"](p, t, "down", e)
+        by = t["weight"][token, pick][:, None]
+        np.add.at(off, token, abs(by) * (np.maximum(right - least, most - right) @ abs(w).T))
+        np.add.at(y, token, by * (right @ w.T))
+    return relative(np.maximum(abs(got - y) - off, 0) + y, y)
+
+
 def choice_ok(n, idx, logits):
     inside = (idx >= 0).all() and (idx < n).all()
     return bool(inside and len(set(idx.tolist())) == len(idx) and (logits[idx] > -np.inf).all())
@@ -658,6 +714,10 @@ def experts_fp4x2(m, n, k, h, ffn, data=ROUTED, spread=1.0, peak=100.0, ties=0):
     return "experts_fp4x2", {**experts(NVFP4, m, n, k, h, ffn, data, spread, peak)[1], "ties": ties}
 
 
+def experts_mxfp8(m, n, k, h, ffn, data=ROUTED, spread=1.0, peak=100.0, ties=0):
+    return "experts_mxfp8", {**experts(MXFP4, m, n, k, h, ffn, data, spread, peak)[1], "ties": ties}
+
+
 def experts_f16(*args, **p):
     return "experts_f16", experts(*args, **p)[1]
 
@@ -666,6 +726,7 @@ NARROW = {Q8_0: (96, 64), Q4_K: (256, 256)}
 LATER = (NVFP4, BF16)
 GGUF_F16 = (Q8_0, Q4_K, Q5_K, Q6_K)  # of experts_f16
 QWEN3_30B = dict(n=128, k=8, h=2048, ffn=768)  # Qwen3-30B-A3B: a whole layer
+GPT_OSS_20B = dict(n=32, k=4, h=2880, ffn=2880)  # a whole layer
 DEEPSEEK_V3 = dict(n=32, k=8, h=7168, ffn=2048)  # DeepSeek-V3: an eighth of its 256 experts
 
 
@@ -786,6 +847,9 @@ TESTS = (
     + [experts(t, m, 9, 4, 256, 256, d) for t in BLOCKS for d in (ABSENT, REPEATED) for m in (2, 9, 90)]
     + [experts(t, m, 2, 1, 256, 512, SAME) for t in BLOCKS for m in (7, 8, 9, 63, 65, 130)]
     + [experts(t, m, 9, 2, 1024, 768, ROUTED, 0.5, 1e4) for t in BLOCKS for m in (1, 40)]
+    + [experts(IQ4_NL, 630, 36, 1, 96, 64, LADDER), experts(IQ4_NL, 11, 384, 16, 96, 64)]
+    + [experts(IQ4_NL, m, 24, 4, 512, 256) for m in (1, 2, 3, 5, 8, 17, 32, 100, 300)]
+    + [experts(IQ4_NL, m, 16, 8, 2048, 768) for m in (1, 16, 256)]
     # activations rounded to NVFP4
     + [experts_quant(m, n, k, h, f) for h, f in ((16, 16), (48, 80), (160, 96), (128, 256), (1152, 128)) for m, n, k in ((1, 1, 1), (3, 6, 2), (40, 7, 3))]
     # every size of group from 0 to n - 1; the mean size of a group goes from 9 to 74
@@ -814,6 +878,19 @@ TESTS = (
     + [experts_fp4x2(m, 16, 8, 2048, 512) for m in (1, 60)]
     # FP8 and MXFP4 weights
     + of_a_type(MXFP4)
+    + [experts_mxfp8(m, n, k, h, f) for h, f in ((32, 32), (96, 160), (288, 544), (1056, 32), (448, 2880)) for m, n, k in ((1, 1, 1), (3, 6, 2), (40, 7, 3))]
+    + [experts_mxfp8(n * (n - 1) // 2, n, 1, 128, 128, LADDER) for n in (20, 36, 80, 150)]
+    + [experts_mxfp8(m, 2, 1, 256, 128, SAME) for m in (1, 2, 8, 9, 15, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 260)]
+    + [experts_mxfp8(m, 24, 4, 512, 256) for m in (1, 2, 5, 8, 9, 16, 48, 100, 300, 600)]
+    + [experts_mxfp8(m, 9, 4, 128, 256, d) for d in (ABSENT, REPEATED) for m in (1, 2, 5, 8, 9, 90, 300)]
+    + [experts_mxfp8(m, 2, 2, 128, 128, REPEATED) for m in (9, 17, 33, 65, 130)]
+    + [experts_mxfp8(m, 9, 2, 512, 512, ROUTED, s, v) for m in (2, 40) for s, v in ((0.0, 1.0), (0.5, 1e4), (2.0, 100.0))]
+    + [experts_mxfp8(196, 9, 4, 256, 384, ROUTED, 3.0, 100.0)]  # some tokens are thousands of times smaller than others
+    + [experts_mxfp8(m, 9, 2, 256, 256, ties=1) for m in (1, 7, 100)]
+    + [experts_mxfp8(m, 512, 16, 128, 256) for m in (3, 12)]
+    + [experts_mxfp8(m, 16, 8, 2048, 768) for m in (1, 100)]
+    + [experts_mxfp8(3, 5, 2, 7168, 2048), experts_mxfp8(9, 5, 2, 2880, 2880)]
+    + [experts_mxfp8(272, 18, 8, 1504, 32, SAME, 2.0, 1e4)]  # the sum of gate and up must not lose more than float32 does
     + [case for t in FP8 for case in of_a_type(t, t == FP8_BLOCK)]
     + [experts(FP8_BLOCK, 3, 5, 2, 7168, 512)]
     # GGUF blocks with everything in float16
@@ -837,7 +914,7 @@ BENCH = (
     + [route(m, 256, 8, SIGMOID) for m in (1, 16, 256)]
     + [experts(t, m, **QWEN3_30B) for t in (Q4_K, Q8_0) for m in (1, 16, 256)]
     + [experts(Q4_K, m, **DEEPSEEK_V3) for m in (1, 2, 32)]
-    + [experts(t, m, **QWEN3_30B) for t in (*LATER, Q6_K, Q4_0) for m in (1, 16, 256)]
+    + [experts(t, m, **QWEN3_30B) for t in (*LATER, Q6_K, Q4_0, IQ4_NL) for m in (1, 16, 256)]
     + [experts_quant(m, **QWEN3_30B) for m in (1, 4, 16, 256, 2048)]
     + [experts_quant(m, **DEEPSEEK_V3) for m in (1, 32)]
     + [experts_fp4x2(m, **QWEN3_30B) for m in (16, 256)]
@@ -848,6 +925,8 @@ BENCH = (
     + [experts_f16(t, m, **QWEN3_30B) for t, m in ((Q4_K, 256), (Q4_K, 1024), (Q8_0, 1024), (Q6_K, 1024))]
     + [experts(MXFP4, m, **QWEN3_30B) for m in (1, 16, 256)]
     + [experts_f16(MXFP4, m, **QWEN3_30B) for m in (16, 256)]
+    + [experts_mxfp8(m, **QWEN3_30B) for m in (1, 4, 16, 256, 2048)]
+    + [experts_mxfp8(m, **size) for size, tokens in ((DEEPSEEK_V3, (1, 32)), (GPT_OSS_20B, (1, 16, 256))) for m in tokens]
     + [experts(t, m, **QWEN3_30B) for t in (INTEGERS[0], INTEGERS[3], INTEGERS[4]) for m in (1, 16, 256)]
     + [experts_f16(t, m, **QWEN3_30B) for t in (INTEGERS[0], INTEGERS[3], INTEGERS[4]) for m in (16, 256)]
     + [relu2(experts(MXFP4, m, **QWEN3_30B)) for m in (1, 16, 256)]

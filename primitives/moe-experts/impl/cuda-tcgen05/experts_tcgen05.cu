@@ -303,7 +303,7 @@ __device__ __forceinline__ int rows_of(Row* rows, int* shared_count, const int* 
         const size_t p = size_t(token) * k + j;
         const int e = idx[p];
         rows[j].first = -1;
-        if (in_pool(e, n)) rows[j] = Row{size_t(offsets[e]) + ranks[p], offsets[e], ranks[p], c[e]};
+        if (in_pool(e, n)) rows[j] = Row{size_t(offsets[e]) + ranks[p], offsets[e], ranks[p], c ? c[e] : 0.f};
     }
     __syncthreads();
     if (j == 0) {
@@ -357,7 +357,8 @@ __global__ void __launch_bounds__(128) quantize_middle(const BF16* gate, const B
 }
 
 // y[t], the picks in their order, four columns a thread. grid (tokens, h / 1024), 256 threads.
-__global__ void reduce(const BF16* down, const int* idx, const float* weight, const int* ranks, const int* offsets, int n, int k, float* y,
+template <class T>
+__global__ void reduce(const T* down, const int* idx, const float* weight, const int* ranks, const int* offsets, int n, int k, float* y,
                        int h) {
     PDL_WAIT();
     const int token = blockIdx.x, col = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
@@ -368,7 +369,7 @@ __global__ void reduce(const BF16* down, const int* idx, const float* weight, co
         const int e = idx[p];
         if (!in_pool(e, n)) continue;
         const float w = weight[p];
-        const BF16* d = down + (size_t(offsets[e]) + ranks[p]) * h + col;
+        const T* d = down + (size_t(offsets[e]) + ranks[p]) * h + col;
         sum.x = fmaf(w, float(d[0]), sum.x);
         sum.y = fmaf(w, float(d[1]), sum.y);
         sum.z = fmaf(w, float(d[2]), sum.z);
@@ -437,7 +438,10 @@ __device__ __forceinline__ void tmem_loaded() { asm volatile("tcgen05.wait::ld.s
 constexpr uint64_t ONE = 1;
 __device__ __forceinline__ uint64_t codes_at(uint32_t shared) { return shared >> 4 | ONE << 16 | uint64_t(1024 >> 4) << 32 | ONE << 46 | ONE * 2 << 61; }
 __device__ __forceinline__ uint64_t atom_at(uint32_t shared) { return shared >> 4 | ONE << 16 | uint64_t(128 >> 4) << 32 | ONE << 46; }
-constexpr uint32_t PRODUCT = 1u << 7 | 1u << 10 | uint32_t(BN >> 3) << 17 | uint32_t(BM >> 7) << 27;  // E2M1 x E2M1, scales E4M3, 64 columns
+constexpr uint32_t SIZE = uint32_t(BN >> 3) << 17 | uint32_t(BM >> 7) << 27;
+constexpr uint32_t PRODUCT = SIZE | 1u << 7 | 1u << 10;  // E2M1 x E2M1, scales E4M3, 64 columns
+// Table 52. E4M3 x E2M1, scales E8M0, 32 columns; the q-th scale of each word is taken.
+__device__ __forceinline__ uint32_t product_mx(uint32_t q) { return SIZE | 5u << 10 | 1u << 23 | q << 4 | q << 29; }
 
 // An atom of scales from shared memory to 4 words of tensor memory in all 128 lanes.
 __device__ __forceinline__ void copy_atom(uint32_t tmem, uint64_t atom) {
@@ -450,6 +454,13 @@ __device__ __forceinline__ void multiply(uint32_t sums, uint64_t x, uint64_t w, 
                  "setp.ne.b32 p, %6, 0;\n"
                  "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.scale_vec::4X [%0], %1, %2, %3, [%4], [%5], p;\n"
                  "}" ::"r"(sums), "l"(x), "l"(w), "r"(PRODUCT), "r"(x_scale), "r"(w_scale), "r"(more) : "memory");
+}
+__device__ __forceinline__ void multiply_mx(uint32_t sums, uint64_t x, uint64_t w, uint32_t product, uint32_t x_scale, uint32_t w_scale, uint32_t more) {
+    asm volatile("{\n"
+                 ".reg .pred p;\n"
+                 "setp.ne.b32 p, %6, 0;\n"
+                 "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [%0], %1, %2, %3, [%4], [%5], p;\n"
+                 "}" ::"r"(sums), "l"(x), "l"(w), "r"(product), "r"(x_scale), "r"(w_scale), "r"(more) : "memory");
 }
 // `bar` gets an arrival when all products and copies this thread has started are done.
 __device__ __forceinline__ void commit(uint64_t* bar) {
@@ -595,6 +606,234 @@ __global__ void __launch_bounds__(192, 1) tiles(const __grid_constant__ Job job)
     }
 }
 
+// ---- MXFP4 experts with MXFP8 activations ----
+//
+// As above, with two differences. Gate and up are one product: a tile of 128 rows has 64 of each, so that a thread, which
+// holds a pick's results of both, makes the codes of `down`'s activations from them at once. And a step is 128 columns.
+
+constexpr int MX_ROWS = 64;  // of gate and of up in a tile
+
+// 32 values to MXFP8: codes, and the scale's byte.
+__device__ __forceinline__ uint8_t round_mxfp8(const float* v, uint4 (&word)[2]) {
+    float most = 0.f;
+    UNROLL for (int j = 0; j < 32; ++j) most = fmaxf(most, fabsf(v[j]));
+    int e;
+    const float f = frexpf(most, &e);
+    e -= f <= 0.875f ? 9 : 8;  // the least e with most <= 448 * 2^e = 0.875 * 2^(e + 9)
+    if (most == 0.f || e < -126) {
+        word[0] = word[1] = make_uint4(0, 0, 0, 0);
+        return 0;
+    }
+    const float up = __uint_as_float(uint32_t(127 - e) << 23);
+    __nv_fp8x2_storage_t two[16];
+    UNROLL for (int j = 0; j < 16; ++j) two[j] = __nv_cvt_float2_to_fp8x2(make_float2(v[2 * j] * up, v[2 * j + 1] * up), __NV_SATFINITE, __NV_E4M3);
+    const auto four = [&](int j) { return uint32_t(two[2 * j]) | uint32_t(two[2 * j + 1]) << 16; };
+    word[0] = make_uint4(four(0), four(1), four(2), four(3)), word[1] = make_uint4(four(4), four(5), four(6), four(7));
+    return uint8_t(e + 127);
+}
+
+// Scales [n][rows][groups] to atoms of tiles of 128 rows. With `second`, 64 rows of each of the two. A thread a word.
+__global__ void __launch_bounds__(256) pack_scales_mx(const uint8_t* __restrict__ first, const uint8_t* __restrict__ second, int n, int rows, int groups, int tiles,
+                                                      uint8_t* __restrict__ out) {
+    PDL_WAIT();
+    const int words = up(groups, 4);
+    const size_t i = size_t(blockIdx.x) * 256 + threadIdx.x, each = size_t(tiles) * BN * words;
+    if (i >= n * each) return;
+    const size_t e = i / each, in = i % each;
+    const int r = int(in / words), g = int(in % words) * 4, of = r % BN, own = second ? r / BN * MX_ROWS + of % MX_ROWS : r;
+    const uint8_t* scale = second && of >= MX_ROWS ? second : first;
+    uint32_t v = 0;
+    UNROLL for (int b = 0; b < 4; ++b)
+        if (own < rows && g + b < groups) v |= uint32_t(scale[(e * rows + own) * groups + g + b]) << (8 * b);
+    *reinterpret_cast<uint32_t*>(out + e * each * 4 + scale_at(r, g, words * 64)) = v;
+}
+
+// Codes in rows of so many 8-byte words to rows of `wide` words, the rest zeros.
+__global__ void __launch_bounds__(256) pack_codes(const uint64_t* __restrict__ W, size_t rows, int words, int wide, uint64_t* __restrict__ out) {
+    PDL_WAIT();
+    const size_t i = size_t(blockIdx.x) * 256 + threadIdx.x, r = i / wide, c = i % wide;
+    if (r < rows) out[i] = c < size_t(words) ? W[r * words + c] : 0;
+}
+
+// Rounds a token's x and writes it once for each of its picks. grid (tokens, blocks of 4096 columns), 128 threads.
+__global__ void __launch_bounds__(128) quantize_input_mx(const float* x, const int* idx, const int* ranks, const int* offsets, int n, int k, uint8_t* codes,
+                                                         uint8_t* scales, int columns) {
+    PDL_WAIT();
+    __shared__ Row rows[MAX_PICKS];
+    __shared__ int shared_count;
+    const int groups = whole(columns, 128) / 32, token = blockIdx.x, g = blockIdx.y * blockDim.x + threadIdx.x;
+    const int live = rows_of(rows, &shared_count, idx, ranks, offsets, nullptr, n, token, k);
+    if (g >= groups) return;
+    uint4 word[2] = {};
+    uint8_t scale = 0;
+    if (g * 32 < columns) {
+        float v[32];
+        UNROLL for (int j = 0; j < 32; j += 4) {
+            const float4 a = *reinterpret_cast<const float4*>(x + size_t(token) * columns + g * 32 + j);
+            v[j] = a.x, v[j + 1] = a.y, v[j + 2] = a.z, v[j + 3] = a.w;
+        }
+        scale = round_mxfp8(v, word);
+    }
+    for (int j = 0; j < live; ++j) {
+        const Row r = rows[j];
+        uint4* to = reinterpret_cast<uint4*>(codes + (r.row * groups + g) * 32);
+        to[0] = word[0], to[1] = word[1];
+        scales[size_t(r.first) * groups + scale_at(r.rank, g, groups * 16)] = scale;
+    }
+}
+
+constexpr int MX_STAGES = 5, MX_SCALES = 2 * CODE_BYTES, MX_STAGE_BYTES = (MX_SCALES + 2 * ATOM + 1023) / 1024 * 1024;
+constexpr uint32_t MX_SHARED = MX_STAGES * (MX_STAGE_BYTES + 16) + SUMS * 16 + 16;
+
+struct JobMx {
+    CUtensorMap x[HEIGHTS];  // the rounded activations in tiles of 8, 32 and 128 rows
+    CUtensorMap w[2];        // gate and up, or down alone
+    const uint8_t *x_scale, *w_scale;
+    uint8_t *codes, *scales;  // of silu(gate) * up
+    float* out;               // of down
+    const int *counts, *offsets, *total;
+    const Tile* tiles;
+    int rows, steps, pieces;  // a weight matrix' rows; steps of 128 columns; tiles of rows
+    int sum_steps;            // steps to a sum in tensor memory
+};
+
+template <bool Middle>
+__global__ void __launch_bounds__(192, 1) tiles_mx(const __grid_constant__ JobMx job) {
+    PDL_WAIT();
+    extern __shared__ __align__(1024) uint8_t shared[];
+    uint64_t *full = reinterpret_cast<uint64_t*>(shared + MX_STAGES * MX_STAGE_BYTES), *empty = full + MX_STAGES;
+    uint64_t *summed = empty + MX_STAGES, *read = summed + SUMS;
+    uint32_t* address = reinterpret_cast<uint32_t*>(read + SUMS);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (warp == 0) tmem_alloc(address, WORDS);
+    if (threadIdx.x == 0) {
+        UNROLL for (int s = 0; s < MX_STAGES; ++s) bar_init(full + s, 1), bar_init(empty + s, 1);
+        UNROLL for (int s = 0; s < SUMS; ++s) bar_init(summed + s, 1), bar_init(read + s, 4);
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    tmem_before_sync();
+    __syncthreads();
+    tmem_after_sync();
+    const uint32_t tmem = *address, memory = shared_address(shared);
+    const int pieces = job.pieces, all = *job.total * pieces, steps = job.steps;
+    const size_t scale_row = size_t(steps) * ATOM;  // of a tile's 128 rows
+
+    if (warp == 4) {
+        if (lane == 0) {
+            int s = 0;
+            uint32_t phase = 1;
+            bool used = false;
+            for (int i = blockIdx.x; i < all; i += gridDim.x) {
+                const Tile t = job.tiles[i / pieces];
+                const int piece = i % pieces, count = job.counts[t.expert] - t.first;
+                const int row = job.offsets[t.expert] + t.first, high = count > 32 ? 2 : count > 8 ? 1 : 0;
+                // of MXFP4's half bytes only what is copied counts, not the gaps between
+                const uint32_t bytes = height(high) * 128 + CODE_BYTES / 2 + 2 * ATOM;
+                const uint8_t* x_scale = job.x_scale + size_t(row / BM) * scale_row;
+                const uint8_t* w_scale = job.w_scale + (size_t(t.expert) * pieces + piece) * scale_row;
+                for (int step = 0; step < steps; ++step) {
+                    if (used) bar_wait(empty + s, phase);
+                    const uint32_t to = memory + s * MX_STAGE_BYTES;
+                    bar_expect(full + s, bytes);
+                    copy_tile(to, job.x + high, step * 128, row, full + s);
+                    // behind an expert's last row the next one's come along; their results are not kept
+                    if constexpr (Middle) {
+                        copy_tile(to + CODE_BYTES, job.w, step * 128, t.expert * job.rows + piece * MX_ROWS, full + s);
+                        copy_tile(to + CODE_BYTES + CODE_BYTES / 2, job.w + 1, step * 128, t.expert * job.rows + piece * MX_ROWS, full + s);
+                    } else {
+                        copy_tile(to + CODE_BYTES, job.w, step * 128, t.expert * job.rows + piece * BN, full + s);
+                    }
+                    copy_bytes(to + MX_SCALES, x_scale + step * ATOM, ATOM, full + s);
+                    copy_bytes(to + MX_SCALES + ATOM, w_scale + step * ATOM, ATOM, full + s);
+                    if (++s == MX_STAGES) s = 0, phase ^= 1, used = true;
+                }
+            }
+        }
+    } else if (warp == 5) {
+        if (lane == 0) {
+            int s = 0, u = 0, slot = 0;
+            uint32_t full_phase = 0, read_phase = 1;
+            bool used = false;
+            for (int i = blockIdx.x; i < all; i += gridDim.x)
+                for (int step = 0; step < steps;) {
+                    if (used) {
+                        bar_wait(read + u, read_phase);
+                        tmem_after_sync();
+                    }
+                    const int end = min(step + job.sum_steps, steps);
+                    const uint32_t sums = tmem + u * BN;
+                    for (uint32_t more = 0; step < end; ++step, more = 1) {
+                        bar_wait(full + s, full_phase);
+                        tmem_after_sync();
+                        const uint32_t from = memory + s * MX_STAGE_BYTES, scales = tmem + SUMS * BN + slot;
+                        const uint64_t x = codes_at(from), w = x + (CODE_BYTES >> 4), atoms = atom_at(from + MX_SCALES);
+                        copy_atom(scales, atoms), copy_atom(scales + 16, atoms + (ATOM >> 4));
+                        UNROLL for (int q = 0; q < 4; ++q) multiply_mx(sums, x + q * 2, w + q * 2, product_mx(q), scales, scales + 16, more + q);
+                        commit(empty + s);
+                        slot ^= 32;
+                        if (++s == MX_STAGES) s = 0, full_phase ^= 1;
+                    }
+                    commit(summed + u);
+                    if (++u == SUMS) u = 0, read_phase ^= 1, used = true;
+                }
+        }
+    } else {
+        int u = 0;
+        uint32_t phase = 0;
+        for (int i = blockIdx.x; i < all; i += gridDim.x) {
+            const Tile t = job.tiles[i / pieces];
+            const int piece = i % pieces, count = job.counts[t.expert] - t.first;
+            float sum[4][32];
+            UNROLL for (int q = 0; q < 4; ++q)
+                UNROLL for (int e = 0; e < 32; ++e) sum[q][e] = 0.f;
+            for (int step = 0; step < steps; step += job.sum_steps) {
+                bar_wait(summed + u, phase);
+                tmem_after_sync();
+                UNROLL for (int q = 0; q < 4; ++q) {
+                    float v[32];
+                    tmem_load(tmem + u * BN + q * 32, v);
+                    tmem_loaded();
+                    UNROLL for (int e = 0; e < 32; ++e) sum[q][e] += v[e];
+                }
+                tmem_before_sync();
+                __syncwarp();
+                if (lane == 0) bar_arrive(read + u);
+                if (++u == SUMS) u = 0, phase ^= 1;
+            }
+            if (int(threadIdx.x) >= count) continue;
+            const size_t row = size_t(job.offsets[t.expert]) + t.first + threadIdx.x;
+            if constexpr (Middle) {
+                const int groups = pieces * (MX_ROWS / 32);
+                UNROLL for (int q = 0; q < 2; ++q) {
+                    const int g = piece * (MX_ROWS / 32) + q;
+                    uint4 word[2] = {};
+                    uint8_t scale = 0;
+                    if (g * 32 < job.rows) {
+                        UNROLL for (int e = 0; e < 32; ++e) sum[q][e] = __fdiv_rn(sum[q][e], 1.f + expf(-sum[q][e])) * sum[q + 2][e];
+                        scale = round_mxfp8(sum[q], word);
+                    }
+                    uint4* to = reinterpret_cast<uint4*>(job.codes + (row * groups + g) * 32);
+                    to[0] = word[0], to[1] = word[1];
+                    job.scales[size_t(job.offsets[t.expert]) * groups + scale_at(t.first + threadIdx.x, g, groups * 16)] = scale;
+                }
+            } else {
+                float4* to = reinterpret_cast<float4*>(job.out + row * job.rows + piece * BN);
+                UNROLL for (int q = 0; q < 4; ++q) {
+                    if (piece * BN + q * 32 >= job.rows) continue;  // rows come in 32s
+                    UNROLL for (int e = 0; e < 32; e += 4) to[q * 8 + e / 4] = make_float4(sum[q][e], sum[q][e + 1], sum[q][e + 2], sum[q][e + 3]);
+                }
+            }
+        }
+    }
+
+    tmem_before_sync();
+    __syncthreads();
+    if (warp == 0) {
+        tmem_after_sync();
+        tmem_free(tmem, WORDS);
+    }
+}
+
 // ---- Launching ----
 
 thread_local std::string g_err;
@@ -628,7 +867,8 @@ void launch(void (*kernel)(KArgs...), dim3 grid, int threads, size_t shared, cud
 
 // The copy engine's description of a matrix of bytes, for tiles of `high` rows by 128 bytes. What lies outside comes as zeros,
 // but takes as long: with few tokens a tile has no more rows than there are.
-CUtensorMap describe(const void* p, size_t row_bytes, size_t n, int high) {
+// HALVES: of half bytes, 16 of which come as 8 bytes and 8 that mean nothing, as the products of MXFP4 want them.
+CUtensorMap describe(const void* p, size_t row_bytes, size_t n, int high, bool halves = false) {
     using Encode = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*, const cuuint32_t*,
                                 const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
     static const Encode encode = [] {  // from the driver, without linking to it
@@ -639,9 +879,9 @@ CUtensorMap describe(const void* p, size_t row_bytes, size_t n, int high) {
         return reinterpret_cast<Encode>(f);
     }();
     CUtensorMap map;
-    const cuuint64_t size[2] = {row_bytes, n}, stride[1] = {row_bytes};
+    const cuuint64_t size[2] = {halves ? row_bytes * 2 : row_bytes, n}, stride[1] = {row_bytes};
     const cuuint32_t box[2] = {BK / 2, cuuint32_t(high)}, step[2] = {1, 1};
-    if (encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(p), size, stride, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE,
+    if (encode(&map, halves ? CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B : CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(p), size, stride, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE,
                CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
         throw std::runtime_error("the copy engine cannot read this matrix");
     return map;
@@ -685,6 +925,42 @@ struct Scratch {
         take(counts, n), take(ranks, picks), take(offsets, n), take(total, 1), take(tiles, picks / BM + n);
         take(packed, rows * wide / 2), take(scales, rows * wide / 16);
         take(gate, rows * ffn), take(up, rows * ffn), take(down, rows * h);
+    }
+};
+
+// Steps of 128 columns to a sum in tensor memory; these sums are added in float32. The tensor cores cut their sums off instead of rounding
+// them, and that adds up. A token with few results may have small ones only, against which the same error weighs more.
+int sum_steps(int results) { return results < 1024 ? 2 : 12; }
+
+struct ScratchMx {
+    size_t rows;  // of all experts, each one's filled up to a multiple of 128
+    int *counts, *ranks, *offsets, *total;
+    Tile* tiles;
+    uint8_t *x, *x_scale, *f, *f_scale;
+    float* down;
+    size_t bytes = 0;
+    ScratchMx(void* base, int n, int k, int h, int ffn, int m) {
+        const auto take = [&](auto*& p, size_t count) {
+            p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(reinterpret_cast<uintptr_t>(base) + bytes);
+            bytes += (count * sizeof(*p) + 255) / 256 * 256;
+        };
+        const size_t picks = size_t(m) * k, hp = whole(h, 128), fp = whole(ffn, 128);
+        rows = (picks + (BM - 1) * std::min<size_t>(n, picks) + BM - 1) / BM * BM;
+        take(counts, n), take(ranks, picks), take(offsets, n), take(total, 1), take(tiles, picks / BM + n);
+        take(x, rows * hp), take(x_scale, rows * hp / 32), take(f, rows * fp), take(f_scale, rows * fp / 32), take(down, rows * h);
+    }
+};
+
+// What moe_tcgen05_pack_mxfp4 writes: the scales of gate and up in common tiles, those of down, and the codes with whole tiles of columns
+// where they have none.
+struct PackedMx {
+    int hp, fp;
+    size_t down_scale, gate, up, down, bytes;  // where they begin
+    PackedMx(int n, int h, int ffn) : hp(whole(h, 128)), fp(whole(ffn, 128)) {
+        const size_t codes = hp == h ? 0 : size_t(n) * ffn * hp / 2;
+        down_scale = size_t(n) * (fp * 2) * (hp / 32);
+        gate = down_scale + size_t(n) * hp * (fp / 32);
+        up = gate + codes, down = up + codes, bytes = down + (fp == ffn ? 0 : size_t(n) * h * fp / 2);
     }
 };
 
@@ -766,7 +1042,63 @@ int moe_tcgen05_experts_quant(const MoeStack* gate, const MoeStack* up_, const M
         else
             launch(quantize_middle, dim3(m), 128, 0, stream, s.gate, s.up, idx, s.ranks, s.offsets, f_scale, n, k, s.packed, s.scales, ffn);
         product(d, d, 1, s.down, nullptr, h, ffn);
-        launch(reduce, dim3(m, up(h, 1024)), 256, 0, stream, s.down, idx, weight, s.ranks, s.offsets, n, k, y, h);
+        launch(reduce<BF16>, dim3(m, up(h, 1024)), 256, 0, stream, s.down, idx, weight, s.ranks, s.offsets, n, k, y, h);
+    });
+}
+
+size_t moe_tcgen05_packed_bytes_mxfp4(int n, int h, int ffn) { return PackedMx(n, h, ffn).bytes; }
+
+int moe_tcgen05_pack_mxfp4(int n, int h, int ffn, const MoeMxfp4* w, uint8_t* packed, cudaStream_t stream) {
+    return guarded([&] {
+        check_sizes(n, h, ffn);
+        check_aligned(packed, 32, "packed");
+        const PackedMx at(n, h, ffn);
+        const auto scales = [&](const uint8_t* a, const uint8_t* b, int rows, int columns, int tiles, uint8_t* out) {
+            launch(pack_scales_mx, dim3((size_t(n) * tiles * BN * up(columns, 128) + 255) / 256), 256, 0, stream, a, b, n, rows, columns / 32, tiles, out);
+        };
+        scales(w->gate_scale, w->up_scale, ffn, h, at.fp / MX_ROWS, packed);
+        scales(w->down_scale, nullptr, h, ffn, at.hp / BN, packed + at.down_scale);
+        const auto codes = [&](const uint8_t* from, int rows, int columns, uint8_t* out) {
+            const int wide = whole(columns, 128) / 16;
+            check_aligned(from, 8, "codes");
+            launch(pack_codes, dim3((size_t(n) * rows * wide + 255) / 256), 256, 0, stream, reinterpret_cast<const uint64_t*>(from), size_t(n) * rows, columns / 16, wide,
+                   reinterpret_cast<uint64_t*>(out));
+        };
+        if (at.hp != h) codes(w->gate, ffn, h, packed + at.gate), codes(w->up, ffn, h, packed + at.up);
+        if (at.fp != ffn) codes(w->down, h, ffn, packed + at.down);
+    });
+}
+
+size_t moe_tcgen05_scratch_mxfp8(int n, int k, int h, int ffn, int m) { return ScratchMx(nullptr, n, k, h, ffn, m).bytes; }
+
+int moe_tcgen05_experts_mxfp8(const MoeMxfp4* w, const uint8_t* packed, int n, int h, int ffn, const int* idx, const float* weight, int k, const float* x, int m,
+                              float* y, void* scratch, cudaStream_t stream) {
+    return guarded([&] {
+        check_sizes(n, h, ffn);
+        if (k < 1 || k > MAX_PICKS || m < 1) throw std::runtime_error("k to 128");
+        check_aligned(x, 16, "x"), check_aligned(y, 16, "y"), check_aligned(scratch, 256, "scratch"), check_aligned(packed, 32, "packed");
+        const PackedMx at(n, h, ffn);
+        const ScratchMx s(scratch, n, k, h, ffn, m);
+        const uint8_t *gate = at.hp == h ? w->gate : packed + at.gate, *up_ = at.hp == h ? w->up : packed + at.up, *down = at.fp == ffn ? w->down : packed + at.down;
+        for (const uint8_t* p : {gate, up_, down}) check_aligned(p, 32, "codes");
+        const int picks = m * k, sms = attribute(cudaDevAttrMultiProcessorCount);
+        check(cudaMemsetAsync(s.counts, 0, size_t(n) * sizeof(int), stream), "cudaMemsetAsync");
+        launch(count_picks, dim3(up(picks, 128)), 128, 0, stream, idx, n, s.counts, s.ranks, picks);
+        launch(plan, dim3(1), 512, 0, stream, s.counts, n, s.offsets, s.total, s.tiles);
+        launch(quantize_input_mx, dim3(m, up(h, 4096)), 128, 0, stream, x, idx, s.ranks, s.offsets, n, k, s.x, s.x_scale, h);
+        JobMx j{};
+        j.counts = s.counts, j.offsets = s.offsets, j.total = s.total, j.tiles = s.tiles;
+        for (int i = 0; i < HEIGHTS; ++i) j.x[i] = describe(s.x, at.hp, s.rows, height(i));
+        j.w[0] = describe(gate, at.hp / 2, size_t(n) * ffn, MX_ROWS, true), j.w[1] = describe(up_, at.hp / 2, size_t(n) * ffn, MX_ROWS, true);
+        j.x_scale = s.x_scale, j.w_scale = packed, j.codes = s.f, j.scales = s.f_scale;
+        j.rows = ffn, j.steps = at.hp / 128, j.pieces = at.fp / MX_ROWS, j.sum_steps = 4;  // with 12 and one huge column, codes of f next to the middle of two came out wrong
+        launch(tiles_mx<true>, dim3(sms), 192, MX_SHARED, stream, j);
+        for (int i = 0; i < HEIGHTS; ++i) j.x[i] = describe(s.f, at.fp, s.rows, height(i));
+        j.w[0] = describe(down, at.fp / 2, size_t(n) * h, BN, true);
+        j.x_scale = s.f_scale, j.w_scale = packed + at.down_scale, j.out = s.down;
+        j.rows = h, j.steps = at.fp / 128, j.pieces = at.hp / BN, j.sum_steps = sum_steps(h);
+        launch(tiles_mx<false>, dim3(sms), 192, MX_SHARED, stream, j);
+        launch(reduce<float>, dim3(m, up(h, 1024)), 256, 0, stream, s.down, idx, weight, s.ranks, s.offsets, n, k, y, h);
     });
 }
 }

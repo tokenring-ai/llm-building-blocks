@@ -6,8 +6,9 @@
   "authors": ["Mark Dierolf"],
   "license": "MIT",
   "license_file": "LICENSE",
-  "origin": "tr-infer (MIT), crates/tr-model/src/cuda at 588ebd4f7: attn_tc_attend_tma of attn_tcgen05.cuh, with its use of the copy engine and tensor memory. Changed: queries, weights and Q8_0 numbers are pairs of float16 numbers instead of one; queries are scaled by powers of two and weights by 256; sums over tiles are kept in float32; Q8_0 in two arrays; bfloat16 is read as float16; one plain cache instead of several sequences, pages and rings; heads of 64 channels too; several tiles under way at a time. The instructions follow NVIDIA's PTX manual. tr-infer is not public; its copyright holder contributed this.",
+  "origin": "tr-infer (MIT), crates/tr-model/src/cuda at 588ebd4f7, and at 4fe528627 for FP8 and for decoding by the threads that make the weights: attn_tc_attend_tma and attn_tc_attend of attn_tcgen05.cuh, with their use of the copy engine and tensor memory. Changed: queries, weights and Q8_0 numbers are pairs of float16 numbers instead of one; queries are scaled by powers of two and weights by 256; sums over tiles are kept in float32; Q8_0 and FP8 in two arrays; FP8's scales multiply scores and weights instead of the codes; bfloat16 is read as float16; one plain cache instead of several sequences, pages and rings; heads of 64 channels too; several tiles under way at a time. The instructions follow NVIDIA's PTX manual. tr-infer is not public; its copyright holder contributed this.",
   "ops": {
-    "attend": {"dim": {"values": [64, 128, 256]}, "k_type": {"values": [1, 8, 30]}, "v_type": {"values": [1, 8, 30]}}
+    "attend": {"dim": {"values": [64, 128, 256]}, "k_type": {"values": [1, 8, 30]}, "v_type": {"values": [1, 8, 30]}},
+    "attend_fp8": {"dim": {"values": [64, 128, 256]}}
   }
 }

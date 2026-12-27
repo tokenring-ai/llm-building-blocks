@@ -1,16 +1,16 @@
-// See nvfp4_tcgen05.h.
+// See float_quant_tcgen05.h.
 //
-// - Up to 8 tokens with a small matrix: `rows`, float16 products of whole blocks of 16 columns, a lane a block.
-// - More: `tiles`, 128 tokens by 128 rows on the 5th generation of tensor cores. There a single thread starts a
+// - NVFP4, up to 8 tokens with a small matrix: `rows`, float16 products of whole blocks of 16 columns, a lane a block.
+// - Else: `tiles`, 128 tokens by 128 rows on the 5th generation of tensor cores. There a single thread starts a
 //   product of whole tiles in shared memory, which adds to sums in a memory of its own ("tensor memory",
 //   TMEM: 128 lanes of 512 words a processor). A block of threads works as a pipeline of three:
-//     warp 4      has the copy engine bring tiles of 256 columns into a ring of stages in shared memory
+//     warp 4      has the copy engine bring tiles of 256 columns (NVFP4) or 128 (MXFP4, MXFP8) into a ring of stages in shared memory
 //     warp 5      copies a stage's scales into tensor memory and starts its products
 //     warps 0-3   read the sums, a lane of tensor memory a thread, and write the results
 //   A block stays for all of its processor's tiles. Barriers in shared memory count what each step needs.
 //
 // The instructions' semantics are those of NVIDIA's PTX manual, chapter "Tensorcore 5th generation".
-#include "nvfp4_tcgen05.h"
+#include "float_quant_tcgen05.h"
 
 #include <algorithm>
 #include <cuda.h>
@@ -32,41 +32,57 @@
 
 namespace {
 
-constexpr int BM = 128, BN = 128, BK = 256;      // tokens, rows and columns of a tile
-constexpr int ATOM = 512;                        // bytes of the scales of 128 rows by 64 columns
-constexpr int CODE_BYTES = 128 * BK / 2, SCALE_BYTES = BK / 64 * ATOM, STAGE_BYTES = 2 * (CODE_BYTES + SCALE_BYTES);
+enum { NVFP4 = 0, MXFP4 = 4, MXFP8 = 5 };  // the specification's `format`
+
+constexpr int BM = 128, BN = 128;         // tokens and rows of a tile
+constexpr int ROW_BYTES = 128;            // of a tile's codes in shared memory, for tokens and rows alike
+constexpr int CODE_BYTES = 128 * ROW_BYTES;
+constexpr int ATOM = 512;                 // bytes of the scales of 128 rows by 4 groups of columns, in the tensor cores' order
+
+// What a format's tiles are like. The products of MXFP4 and MXFP8 take a column a byte, those of NVFP4 two.
+template <int Format>
+struct Kind {
+    static constexpr int GROUP = 32;      // columns to a scale
+    static constexpr int BK = 128;        // columns of a tile
+    static constexpr int DEEP = 32;       // columns of a product
+};
+template <>
+struct Kind<NVFP4> {
+    static constexpr int GROUP = 16, BK = 256, DEEP = 64;
+};
+__host__ __device__ constexpr int columns_of(int format) { return format == NVFP4 ? Kind<NVFP4>::BK : Kind<MXFP4>::BK; }
+__host__ __device__ constexpr int group_of(int format) { return format == NVFP4 ? Kind<NVFP4>::GROUP : Kind<MXFP4>::GROUP; }
 
 __host__ __device__ constexpr int up(int a, int b) { return (a + b - 1) / b; }
 __host__ __device__ constexpr int whole(int a, int b) { return up(a, b) * b; }
 
-// Where the scale of row r, group g of 16 columns lies, in rows of k columns (a multiple of 64): in atoms of 128
-// rows by 64 columns, each 32 lanes of 16 bytes, of which every four hold the scales of one row in a product.
-__device__ __forceinline__ size_t scale_at(int r, int g, int k) {
-    return size_t(r / 128) * k * 8 + (g / 4) * ATOM + (r % 32) * 16 + r / 32 % 4 * 4 + g % 4;
+// Where the scale of row r, group g of columns lies, in rows of so many groups (a multiple of 4): in atoms of 128
+// rows by 4 groups, each 32 lanes of 16 bytes, of which every four hold the scales of one row.
+__device__ __forceinline__ size_t scale_at(int r, int g, int groups) {
+    return size_t(r / 128) * groups * 128 + (g / 4) * ATOM + (r % 32) * 16 + r / 32 % 4 * 4 + g % 4;
 }
 
 // ---- Preparing ----
 
-// Scales [n][k / 16] to atoms, zeros where there is no row or column. A thread a word.
-__global__ void __launch_bounds__(256) pack_scales(const uint8_t* __restrict__ scale, int n, int k, uint8_t* __restrict__ out) {
+// Scales [n][own] to atoms of rows of `groups`, zeros where there is no row or column. A thread a word.
+__global__ void __launch_bounds__(256) pack_scales(const uint8_t* __restrict__ scale, int n, int own, int groups, uint8_t* __restrict__ out) {
     PDL_WAIT();
-    const int kp = whole(k, BK), words = kp / 64;
+    const int words = groups / 4;
     const size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (i >= size_t(whole(n, BN)) * words) return;
     const int r = int(i / words), g = int(i % words) * 4;
     uint32_t v = 0;
     UNROLL for (int b = 0; b < 4; ++b)
-        if (r < n && g + b < k / 16) v |= uint32_t(scale[size_t(r) * (k / 16) + g + b]) << (8 * b);
-    *reinterpret_cast<uint32_t*>(out + scale_at(r, g, kp)) = v;
+        if (r < n && g + b < own) v |= uint32_t(scale[size_t(r) * own + g + b]) << (8 * b);
+    *reinterpret_cast<uint32_t*>(out + scale_at(r, g, groups)) = v;
 }
 
-// Codes [n][k / 2] to rows of 8 bytes more.
-__global__ void __launch_bounds__(256) pack_codes(const uint64_t* __restrict__ W, int n, int k, uint64_t* __restrict__ out) {
+// Codes in rows of so many 8-byte words to rows of `wide` words, the rest zeros.
+__global__ void __launch_bounds__(256) pack_codes(const uint64_t* __restrict__ W, int n, int words, int wide, uint64_t* __restrict__ out) {
     PDL_WAIT();
-    const int words = k / 16;
     const size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
-    if (i >= size_t(n) * (words + 1)) return;
-    const size_t r = i / (words + 1), c = i % (words + 1);
+    if (i >= size_t(n) * wide) return;
+    const size_t r = i / wide, c = i % wide;
     out[i] = c < size_t(words) ? W[r * words + c] : 0;
 }
 
@@ -75,7 +91,7 @@ __global__ void __launch_bounds__(256) pack_codes(const uint64_t* __restrict__ W
 template <bool ATOMS>
 __global__ void __launch_bounds__(128) quantize(const float* __restrict__ x, int m, int k, float x_scale, uint8_t* __restrict__ code, uint8_t* __restrict__ scale) {
     PDL_WAIT();
-    const int kp = whole(k, BK), groups = kp / 16;
+    const int groups = whole(k, Kind<NVFP4>::BK) / 16;
     const size_t i = size_t(blockIdx.x) * 128 + threadIdx.x;
     if (i >= size_t(m) * groups) return;
     const int t = int(i / groups), g = int(i % groups);
@@ -95,7 +111,51 @@ __global__ void __launch_bounds__(128) quantize(const float* __restrict__ x, int
         word[j / 8] |= uint32_t(__nv_cvt_float_to_fp4(q, __NV_E2M1, cudaRoundNearest) & 15) << (j % 8 * 4);
     }
     reinterpret_cast<uint2*>(code)[i] = make_uint2(word[0], word[1]);
-    scale[ATOMS ? scale_at(t, g, kp) : i] = s8.__x;
+    scale[ATOMS ? scale_at(t, g, groups) : i] = s8.__x;
+}
+
+// 32 values to MXFP8: codes, and the scale's byte. `v` becomes what is left of them, which float32 holds exactly.
+__device__ __forceinline__ uint8_t round_mxfp8(float (&v)[32], uint32_t (&word)[8]) {
+    float most = 0.f;
+    UNROLL for (int j = 0; j < 32; ++j) most = fmaxf(most, fabsf(v[j]));
+    int e;
+    const float f = frexpf(most, &e);
+    e -= f <= 0.875f ? 9 : 8;  // the least e with most <= 448 * 2^e = 0.875 * 2^(e + 9)
+    if (most == 0.f || e < -126) {
+        UNROLL for (int j = 0; j < 8; ++j) word[j] = 0;
+        return 0;
+    }
+    const float up = __uint_as_float(uint32_t(127 - e) << 23), down = __uint_as_float(uint32_t(127 + e) << 23);
+    UNROLL for (int j = 0; j < 32; j += 2) {
+        const __nv_fp8x2_storage_t two = __nv_cvt_float2_to_fp8x2(make_float2(v[j] * up, v[j + 1] * up), __NV_SATFINITE, __NV_E4M3);
+        const float2 back = __half22float2(__nv_cvt_fp8x2_to_halfraw2(two, __NV_E4M3));
+        v[j] = fmaf(-back.x, down, v[j]), v[j + 1] = fmaf(-back.y, down, v[j + 1]);
+        if (j % 4 == 0) word[j / 4] = two;
+        else word[j / 4] |= uint32_t(two) << 16;
+    }
+    return uint8_t(e + 127);
+}
+
+// Activations to one or two MXFP8 numbers, a thread 32 columns: codes [numbers][m][kp] and scales in atoms, each number's `scale_bytes` long.
+template <int Numbers>
+__global__ void __launch_bounds__(128) quantize_mx(const float* __restrict__ x, int m, int k, uint8_t* __restrict__ code, uint8_t* __restrict__ scale, size_t scale_bytes) {
+    PDL_WAIT();
+    const int groups = whole(k, Kind<MXFP8>::BK) / 32;
+    const size_t i = size_t(blockIdx.x) * 128 + threadIdx.x, all = size_t(m) * groups;
+    if (i >= all) return;
+    const int t = int(i / groups), g = int(i % groups);
+    float v[32];
+    const float4* from = reinterpret_cast<const float4*>(x + size_t(t) * k + g * 32);
+    UNROLL for (int j = 0; j < 8; ++j) {
+        const float4 q = g < k / 32 ? from[j] : make_float4(0.f, 0.f, 0.f, 0.f);
+        v[4 * j] = q.x, v[4 * j + 1] = q.y, v[4 * j + 2] = q.z, v[4 * j + 3] = q.w;
+    }
+    UNROLL for (int d = 0; d < Numbers; ++d) {
+        uint32_t w[8];
+        scale[d * scale_bytes + scale_at(t, g, groups)] = round_mxfp8(v, w);
+        uint4* to = reinterpret_cast<uint4*>(code + (d * all + i) * 32);
+        to[0] = make_uint4(w[0], w[1], w[2], w[3]), to[1] = make_uint4(w[4], w[5], w[6], w[7]);
+    }
 }
 
 // ---- A few tokens ----
@@ -120,7 +180,7 @@ __global__ void __launch_bounds__(128) rows(const uint64_t* __restrict__ W, int 
     PDL_WAIT();
     constexpr int R = 4;
     extern __shared__ __align__(16) uint8_t shared[];
-    const int kp = whole(k, BK), t = blockIdx.y, lane = threadIdx.x & 31;
+    const int kp = whole(k, Kind<NVFP4>::BK), t = blockIdx.y, lane = threadIdx.x & 31;
     uint4 *xs = reinterpret_cast<uint4*>(shared), *ss = xs + kp / 32;
     for (int i = threadIdx.x; i < kp / 32; i += 128) xs[i] = x[size_t(t) * (kp / 32) + i];
     for (int i = threadIdx.x; i < kp / 256; i += 128) ss[i] = x_scale[size_t(t) * (kp / 256) + i];
@@ -132,7 +192,7 @@ __global__ void __launch_bounds__(128) rows(const uint64_t* __restrict__ W, int 
         const uint64_t a = reinterpret_cast<const uint64_t*>(xs)[g];
         const float s = e4m3(reinterpret_cast<const uint8_t*>(ss)[g]);
         UNROLL for (int r = 0; r < R; ++r)
-            if (r0 + r < n) sum[r] = fmaf(dot16(a, W[size_t(r0 + r) * stride + g]), s * e4m3(w_scale[scale_at(r0 + r, g, kp)]), sum[r]);
+            if (r0 + r < n) sum[r] = fmaf(dot16(a, W[size_t(r0 + r) * stride + g]), s * e4m3(w_scale[scale_at(r0 + r, g, kp / 16)]), sum[r]);
     }
     UNROLL for (int r = 0; r < R; ++r) {
         UNROLL for (int o = 16; o; o /= 2) sum[r] += __shfl_xor_sync(0xffffffffu, sum[r], o);
@@ -200,19 +260,32 @@ __device__ __forceinline__ void tmem_loaded() { asm volatile("tcgen05.wait::ld.s
 constexpr uint64_t ONE = 1;
 __device__ __forceinline__ uint64_t codes_at(uint32_t shared) { return shared >> 4 | ONE << 16 | uint64_t(1024 >> 4) << 32 | ONE << 46 | ONE * 2 << 61; }
 __device__ __forceinline__ uint64_t atom_at(uint32_t shared) { return shared >> 4 | ONE << 16 | uint64_t(128 >> 4) << 32 | ONE << 46; }
-constexpr uint32_t PRODUCT = 1u << 7 | 1u << 10 | uint32_t(BN >> 3) << 17 | uint32_t(BM >> 7) << 27;  // E2M1 x E2M1, scales E4M3, 64 columns
+constexpr uint32_t SIZE = uint32_t(BN >> 3) << 17 | uint32_t(BM >> 7) << 27;
+constexpr uint32_t PRODUCT = SIZE | 1u << 7 | 1u << 10;  // E2M1 x E2M1, scales E4M3, 64 columns
+// Table 52. E4M3 x E2M1 or E4M3, scales E8M0, 32 columns; the q-th scale of each word is taken.
+template <int Format>
+__device__ __forceinline__ uint32_t product_mx(uint32_t q) {
+    return SIZE | (Format == MXFP4 ? 5u : 0u) << 10 | 1u << 23 | q << 4 | q << 29;
+}
 
 // An atom of scales from shared memory to 4 words of tensor memory in all 128 lanes.
 __device__ __forceinline__ void copy_atom(uint32_t tmem, uint64_t atom) {
     asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;" ::"r"(tmem), "l"(atom) : "memory");
 }
-// 128 tokens by 128 rows by 64 columns; `more`: add to what is there.
+// 128 tokens by 128 rows by 64 or 32 columns; `more`: add to what is there.
 __device__ __forceinline__ void multiply(uint32_t sums, uint64_t x, uint64_t w, uint32_t x_scale, uint32_t w_scale, uint32_t more) {
     asm volatile("{\n"
                  ".reg .pred p;\n"
                  "setp.ne.b32 p, %6, 0;\n"
                  "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.scale_vec::4X [%0], %1, %2, %3, [%4], [%5], p;\n"
                  "}" ::"r"(sums), "l"(x), "l"(w), "r"(PRODUCT), "r"(x_scale), "r"(w_scale), "r"(more) : "memory");
+}
+__device__ __forceinline__ void multiply_mx(uint32_t sums, uint64_t x, uint64_t w, uint32_t product, uint32_t x_scale, uint32_t w_scale, uint32_t more) {
+    asm volatile("{\n"
+                 ".reg .pred p;\n"
+                 "setp.ne.b32 p, %6, 0;\n"
+                 "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [%0], %1, %2, %3, [%4], [%5], p;\n"
+                 "}" ::"r"(sums), "l"(x), "l"(w), "r"(product), "r"(x_scale), "r"(w_scale), "r"(more) : "memory");
 }
 // `bar` gets an arrival when all products and copies this thread has started are done.
 __device__ __forceinline__ void commit(uint64_t* bar) {
@@ -223,11 +296,12 @@ __device__ __forceinline__ void commit(uint64_t* bar) {
 
 struct Job {
     const uint8_t *x_scale, *w_scale;
+    size_t next_scales;     // bytes from the scales of an activation's first number to those of its second
     float* y;
     size_t ldy;
     float* part;            // where the columns are split: [splits][m][n rounded up to 4]
-    int m, n, k;            // k rounded up to whole tiles
-    int splits, split_steps;  // steps of 256 columns in each split but the last
+    int m, n, steps;          // tiles of columns
+    int splits, split_steps;  // tiles of columns in each split but the last
     int sum_steps;            // steps to a sum in tensor memory
     float last;             // what each result is multiplied by
 };
@@ -243,15 +317,27 @@ __device__ __forceinline__ Tile tile(const Job& j, int i) {
     i %= mt * nt;
     const int group = i / (8 * nt), in = i - group * 8 * nt, tall = min(8, mt - group * 8);
     a.t = group * 8 + in % tall, a.r = in / tall;
-    a.first = a.split * j.split_steps, a.end = min(a.first + j.split_steps, j.k / BK);
+    a.first = a.split * j.split_steps, a.end = min(a.first + j.split_steps, j.steps);
     return a;
 }
 
-constexpr int STAGES = 5, SUMS = 3;      // tiles of sums in tensor memory
+constexpr int SUMS = 3;                  // tiles of sums in tensor memory
 constexpr uint32_t WORDS = 512;          // of tensor memory: the sums, then two sets of scales
-constexpr uint32_t SHARED = STAGES * (STAGE_BYTES + 16) + SUMS * 16 + 16;
 
+// A stage in shared memory: the codes of the activations' numbers, those of W, the activations' scales, those of W.
+template <int Format, int Numbers>
+struct Stage {
+    static constexpr int SCALES = Kind<Format>::BK / Kind<Format>::GROUP / 4 * ATOM;
+    static constexpr int X_SCALES = (Numbers + 1) * CODE_BYTES, W_SCALES = X_SCALES + Numbers * SCALES;
+    static constexpr int FILLED = W_SCALES + SCALES, BYTES = (FILLED + 1023) / 1024 * 1024;
+    static constexpr int COUNT = Numbers == 1 ? 5 : 4;
+    static constexpr uint32_t SHARED = COUNT * (BYTES + 16) + SUMS * 16 + 16;
+};
+
+template <int Format, int Numbers>
 __global__ void __launch_bounds__(192, 1) tiles(const __grid_constant__ CUtensorMap x_map, const __grid_constant__ CUtensorMap w_map, const __grid_constant__ Job job) {
+    using S = Stage<Format, Numbers>;
+    constexpr int STAGES = S::COUNT, STAGE_BYTES = S::BYTES, BK = Kind<Format>::BK, DEEP = Kind<Format>::DEEP;
     PDL_WAIT();
     extern __shared__ __align__(1024) uint8_t shared[];
     uint64_t *full = reinterpret_cast<uint64_t*>(shared + STAGES * STAGE_BYTES), *empty = full + STAGES;  // a stage's
@@ -269,12 +355,13 @@ __global__ void __launch_bounds__(192, 1) tiles(const __grid_constant__ CUtensor
     tmem_after_sync();
     const uint32_t tmem = *address, memory = shared_address(shared);
     const int all = up(job.m, BM) * up(job.n, BN) * job.splits;
-    const size_t scale_row = size_t(job.k) * 8;  // of a tile's 128 rows
+    const size_t scale_row = size_t(job.steps) * S::SCALES;  // of a tile's 128 rows
 
     if (warp == 4) {
         if (lane == 0) {
             int count = 0;
-            const uint32_t bytes = STAGE_BYTES - (BM - min(job.m, BM)) * (BK / 2);
+            // of MXFP4's half bytes only what is copied counts, not the gaps between
+            const uint32_t bytes = S::FILLED - Numbers * (BM - min(job.m, BM)) * ROW_BYTES - (Format == MXFP4 ? CODE_BYTES / 2 : 0);
             for (int i = blockIdx.x; i < all; i += gridDim.x) {
                 const Tile a = tile(job, i);
                 for (int step = a.first; step < a.end; ++step, ++count) {
@@ -282,10 +369,13 @@ __global__ void __launch_bounds__(192, 1) tiles(const __grid_constant__ CUtensor
                     if (count >= STAGES) bar_wait(empty + s, (count / STAGES - 1) & 1);
                     const uint32_t to = memory + s * STAGE_BYTES;
                     bar_expect(full + s, bytes);
-                    copy_tile(to, &x_map, step * (BK / 2), a.t * BM, full + s);
-                    copy_tile(to + CODE_BYTES, &w_map, step * (BK / 2), a.r * BN, full + s);
-                    copy_bytes(to + 2 * CODE_BYTES, job.x_scale + a.t * scale_row + step * SCALE_BYTES, SCALE_BYTES, full + s);
-                    copy_bytes(to + 2 * CODE_BYTES + SCALE_BYTES, job.w_scale + a.r * scale_row + step * SCALE_BYTES, SCALE_BYTES, full + s);
+                    // a step is 128 of the map's elements: bytes, or for MXFP4's weights half bytes
+                    UNROLL for (int d = 0; d < Numbers; ++d) {
+                        copy_tile(to + d * CODE_BYTES, &x_map, step * 128, a.t * BM + d * job.m, full + s);
+                        copy_bytes(to + S::X_SCALES + d * S::SCALES, job.x_scale + d * job.next_scales + a.t * scale_row + step * S::SCALES, S::SCALES, full + s);
+                    }
+                    copy_tile(to + Numbers * CODE_BYTES, &w_map, step * 128, a.r * BN, full + s);
+                    copy_bytes(to + S::W_SCALES, job.w_scale + a.r * scale_row + step * S::SCALES, S::SCALES, full + s);
                 }
             }
         }
@@ -308,12 +398,21 @@ __global__ void __launch_bounds__(192, 1) tiles(const __grid_constant__ CUtensor
                         bar_wait(full + s, full_phase);
                         tmem_after_sync();
                         const uint32_t from = memory + s * STAGE_BYTES, scales = tmem + SUMS * BN + slot;
-                        const uint64_t x = codes_at(from), w = x + (CODE_BYTES >> 4), atoms = atom_at(from + 2 * CODE_BYTES);
+                        const uint64_t x = codes_at(from), w = x + (Numbers * CODE_BYTES >> 4), x_atoms = atom_at(from + S::X_SCALES), w_atoms = atom_at(from + S::W_SCALES);
                         // the products and copies of one thread see each other's tensor memory in order, so two sets of scales are enough
-                        UNROLL for (int q = 0; q < BK / 64; ++q) {
-                            copy_atom(scales + q * 4, atoms + q * (ATOM >> 4));
-                            copy_atom(scales + 16 + q * 4, atoms + ((SCALE_BYTES + q * ATOM) >> 4));
-                            multiply(sums, x + q * 2, w + q * 2, scales + q * 4, scales + 16 + q * 4, more + q);
+                        if constexpr (Format == NVFP4) {
+                            UNROLL for (int q = 0; q < BK / DEEP; ++q) {
+                                copy_atom(scales + q * 4, x_atoms + q * (ATOM >> 4));
+                                copy_atom(scales + 16 + q * 4, w_atoms + q * (ATOM >> 4));
+                                multiply(sums, x + q * 2, w + q * 2, scales + q * 4, scales + 16 + q * 4, more + q);
+                            }
+                        } else {
+                            copy_atom(scales + 16, w_atoms);
+                            UNROLL for (int d = 0; d < Numbers; ++d) copy_atom(scales + d * 4, x_atoms + d * (ATOM >> 4));
+                            // the small second numbers first: what a sum loses goes with its size
+                            for (int d = Numbers - 1; d >= 0; --d, more = 1)
+                                UNROLL for (int q = 0; q < BK / DEEP; ++q)
+                                    multiply_mx(sums, x + d * (CODE_BYTES >> 4) + q * 2, w + q * 2, product_mx<Format>(q), scales + d * 4, scales + 16, more + q);
                         }
                         commit(empty + s);
                         slot ^= 32;
@@ -428,7 +527,8 @@ void launch(void (*kernel)(KArgs...), dim3 grid, int threads, size_t shared, cud
 
 // The copy engine's description of a matrix of bytes, for tiles of `high` rows by 128 bytes. What lies outside comes as zeros,
 // but takes as long: with few tokens a tile has no more rows than there are.
-CUtensorMap describe(const void* p, size_t row_bytes, size_t n, int high) {
+// HALVES: of half bytes, 16 of which come as 8 bytes and 8 that mean nothing, as the products of MXFP4 want them.
+CUtensorMap describe(const void* p, size_t row_bytes, size_t n, int high, bool halves = false) {
     using Encode = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*, const cuuint32_t*,
                                 const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
     static const Encode encode = [] {  // from the driver, without linking to it
@@ -439,9 +539,9 @@ CUtensorMap describe(const void* p, size_t row_bytes, size_t n, int high) {
         return reinterpret_cast<Encode>(f);
     }();
     CUtensorMap map;
-    const cuuint64_t size[2] = {row_bytes, n}, stride[1] = {row_bytes};
-    const cuuint32_t box[2] = {BK / 2, cuuint32_t(high)}, step[2] = {1, 1};
-    if (encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(p), size, stride, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE,
+    const cuuint64_t size[2] = {halves ? row_bytes * 2 : row_bytes, n}, stride[1] = {row_bytes};
+    const cuuint32_t box[2] = {ROW_BYTES, cuuint32_t(high)}, step[2] = {1, 1};
+    if (encode(&map, halves ? CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B : CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(p), size, stride, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE,
                CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
         throw std::runtime_error("the copy engine cannot read this matrix");
     return map;
@@ -450,20 +550,33 @@ CUtensorMap describe(const void* p, size_t row_bytes, size_t n, int high) {
 // Whether `rows` is faster, as measured on Thor: it reads W once for each token, the tiles once for 128.
 bool few(int n, int k, int m) { return m <= 8 && size_t(m) * n * k <= size_t(m == 1 ? 8 : 5) << 19; }
 
-// Steps of 256 columns to a sum in tensor memory; these sums are added in float32. The tensor cores cut their sums off instead of
-// rounding them, and that adds up: at 4096 columns to a sum the results of 4096 rows are off by 1.8e-6, at 1536 by 7e-7, at 512 by
-// 4e-7. A token with few results may have small ones only, against which the same error weighs three times as much.
-int sum_steps(int n) { return n < 1024 ? 2 : 6; }
+// Columns to a sum in tensor memory; these sums are added in float32. The tensor cores cut their sums off instead of
+// rounding them, and that adds up: with NVFP4, at 4096 columns to a sum the results of 4096 rows are off by 1.8e-6, at 1536 by 7e-7, at 512 by
+// 4e-7. A token with few results may have small ones only, against which the same error weighs three times as much, or more: a matrix
+// with few rows takes hardly longer with short sums. MXFP8's products lose more than those of FP4 (4096 columns, one or two numbers for
+// each activation: at 1536 columns to a sum 9e-7 or 2.1e-6, at 768 5e-7 or 1e-6, at 512 3e-7 or 7e-7).
+int sum_columns(int format, int numbers, int n) {
+    if (format == NVFP4) return n < 1024 ? 512 : 1536;
+    if (n <= 128) return 128;
+    if (n < 1024) return 256;
+    return numbers == 2 ? 512 : format == MXFP8 ? 768 : 1536;
+}
 
-// Into how many parts the columns are split where there are fewer tiles than processors.
-int split_steps(int n, int k, int m) {
-    const int tiles = up(m, BM) * up(n, BN), steps = up(k, BK), sms = attribute(cudaDevAttrMultiProcessorCount);
-    const int splits = tiles < sms && steps >= 4 ? std::min({sms / tiles, steps / 2, 8}) : 1;
+// Into how many tiles of columns each part has where the columns are split, because there are fewer tiles than processors.
+int split_steps(int format, int n, int k, int m) {
+    const int tiles = up(m, BM) * up(n, BN), steps = up(k, columns_of(format)), most = steps * columns_of(format) / 512, sms = attribute(cudaDevAttrMultiProcessorCount);
+    const int splits = tiles < sms && most >= 2 ? std::min({sms / tiles, most, 8}) : 1;
     return up(steps, splits);
 }
 
-size_t code_bytes(int k, int m) { return size_t(m) * whole(k, BK) / 2; }
-size_t scale_bytes(int k, int m) { return size_t(whole(m, BM)) * whole(k, BK) / 16; }
+int numbers_of(int op) { return op == FLOAT_QUANT_MXFP8X2 ? 2 : 1; }
+// Of one number of all activations, and of the scales of a matrix or of one number.
+size_t code_bytes(int format, int k, int m) { return size_t(m) * whole(k, columns_of(format)) / (format == NVFP4 ? 2 : 1); }
+size_t scale_bytes(int format, int k, int n) { return size_t(whole(n, BM)) * whole(k, columns_of(format)) / group_of(format); }
+
+// Bytes of a row of W, and what the copy engine needs of it: steps of 16 bytes, and with half bytes whole tiles.
+size_t row_bytes(int format, int k) { return format == MXFP8 ? k : k / 2; }
+size_t mapped_row_bytes(int format, int k) { return format == MXFP8 ? k : format == MXFP4 ? whole(k, 128) / 2 : whole(k, 32) / 2; }
 
 template <class F>
 int guarded(F&& f) {
@@ -475,65 +588,85 @@ int guarded(F&& f) {
         return 1;
     }
 }
-void check_sizes(int n, int k) {
-    if (n < 1 || k < 1 || k % 16) throw std::runtime_error("k is not a whole number of groups of 16");
+void check_sizes(int format, int n, int k) {
+    if (format != NVFP4 && format != MXFP4 && format != MXFP8) throw std::runtime_error("no such format");
+    if (n < 1 || k < 1 || k % group_of(format)) throw std::runtime_error("k is not a whole number of groups");
 }
-void check_aligned(const void* p, const char* what) {
-    if (reinterpret_cast<uintptr_t>(p) & 15) throw std::runtime_error(std::string(what) + " must be aligned to 16 bytes");
+void check_aligned(const void* p, size_t to, const char* what) {
+    if (reinterpret_cast<uintptr_t>(p) % to) throw std::runtime_error(std::string(what) + " must be aligned to " + std::to_string(to) + " bytes");
+}
+
+template <int Format, int Numbers>
+void launch_tiles(int blocks, cudaStream_t stream, const CUtensorMap& x, const CUtensorMap& w, const Job& job) {
+    launch(tiles<Format, Numbers>, dim3(blocks), 192, Stage<Format, Numbers>::SHARED, stream, x, w, job);
 }
 
 }  // namespace
 
 extern "C" {
-const char* nvfp4_tcgen05_error() { return g_err.c_str(); }
+const char* float_quant_tcgen05_error() { return g_err.c_str(); }
 
-bool nvfp4_tcgen05_available() {
+bool float_quant_tcgen05_available() {
     cudaFuncAttributes a;
-    const bool ok = cudaFuncGetAttributes(&a, tiles) == cudaSuccess && attribute(cudaDevAttrComputeCapabilityMajor) == 11 &&
+    const bool ok = cudaFuncGetAttributes(&a, tiles<NVFP4, 1>) == cudaSuccess && attribute(cudaDevAttrComputeCapabilityMajor) == 11 &&
                     attribute(cudaDevAttrComputeCapabilityMinor) == 0;
     cudaGetLastError();
     return ok;
 }
 
-size_t nvfp4_tcgen05_packed_bytes(int n, int k) { return scale_bytes(k, n) + (k % 32 ? size_t(n) * (k / 2 + 8) : 0); }
+size_t float_quant_tcgen05_packed_bytes(int format, int n, int k) {
+    return scale_bytes(format, k, n) + (mapped_row_bytes(format, k) != row_bytes(format, k) ? n * mapped_row_bytes(format, k) : 0);
+}
 
-int nvfp4_tcgen05_pack(int n, int k, const uint8_t* W, const uint8_t* scale, uint8_t* packed, cudaStream_t stream) {
+int float_quant_tcgen05_pack(int format, int n, int k, const uint8_t* W, const uint8_t* scale, uint8_t* packed, cudaStream_t stream) {
     return guarded([&] {
-        check_sizes(n, k);
-        check_aligned(W, "W"), check_aligned(packed, "packed");
-        launch(pack_scales, dim3((size_t(whole(n, BN)) * whole(k, BK) / 64 + 255) / 256), 256, 0, stream, scale, n, k, packed);
-        if (k % 32)
-            launch(pack_codes, dim3((size_t(n) * (k / 16 + 1) + 255) / 256), 256, 0, stream, reinterpret_cast<const uint64_t*>(W), n, k,
-                   reinterpret_cast<uint64_t*>(packed + scale_bytes(k, n)));
+        check_sizes(format, n, k);
+        check_aligned(W, 16, "W"), check_aligned(packed, 32, "packed");
+        const size_t own = row_bytes(format, k), wide = mapped_row_bytes(format, k);
+        launch(pack_scales, dim3((scale_bytes(format, k, n) / 4 + 255) / 256), 256, 0, stream, scale, n, k / group_of(format),
+               whole(k, columns_of(format)) / group_of(format), packed);
+        if (wide != own)
+            launch(pack_codes, dim3((n * wide / 8 + 255) / 256), 256, 0, stream, reinterpret_cast<const uint64_t*>(W), n, int(own / 8), int(wide / 8),
+                   reinterpret_cast<uint64_t*>(packed + scale_bytes(format, k, n)));
     });
 }
 
-size_t nvfp4_tcgen05_scratch_bytes(int n, int k, int m) {
-    const int splits = few(n, k, m) ? 1 : up(up(k, BK), split_steps(n, k, m));
-    return code_bytes(k, m) + scale_bytes(k, m) + (splits > 1 ? size_t(splits) * m * whole(n, 4) * 4 : 0);
+size_t float_quant_tcgen05_scratch_bytes(int format, int op, int n, int k, int m) {
+    const int splits = format == NVFP4 && few(n, k, m) ? 1 : up(up(k, columns_of(format)), split_steps(format, n, k, m));
+    return numbers_of(op) * (code_bytes(format, k, m) + scale_bytes(format, k, m)) + (splits > 1 ? size_t(splits) * m * whole(n, 4) * 4 : 0);
 }
 
-int nvfp4_tcgen05_mul_quant(const nvfp4_matrix* w, const float* x, int m, float* y, size_t ldy, void* scratch, cudaStream_t stream) {
+int float_quant_tcgen05_mul(const float_quant_matrix* w, int op, const float* x, int m, float* y, size_t ldy, void* scratch, cudaStream_t stream) {
     return guarded([&] {
-        const int n = w->n, k = w->k, kp = whole(k, BK);
-        check_sizes(n, k);
+        const int format = w->format, n = w->n, k = w->k, kp = whole(k, columns_of(format)), numbers = numbers_of(op);
+        check_sizes(format, n, k);
+        if ((format == NVFP4) != (op == FLOAT_QUANT_NVFP4)) throw std::runtime_error("no such operation for this format");
         if (m < 1 || ldy < size_t(n)) throw std::runtime_error("bad sizes");
-        check_aligned(w->W, "W"), check_aligned(w->packed, "packed"), check_aligned(x, "x"), check_aligned(scratch, "scratch");
-        uint8_t *code = static_cast<uint8_t*>(scratch), *scale = code + code_bytes(k, m);
-        const uint8_t* W = k % 32 ? w->packed + scale_bytes(k, n) : w->W;
-        const size_t stride = k % 32 ? k / 2 + 8 : k / 2;
-        const float last = 1.f / w->global_scale / w->x_scale;
-        launch(few(n, k, m) ? quantize<false> : quantize<true>, dim3((size_t(m) * (kp / 16) + 127) / 128), 128, 0, stream, x, m, k, w->x_scale, code, scale);
-        if (few(n, k, m)) {
-            launch(rows, dim3(up(n, 16), m), 128, kp / 2 + kp / 16, stream, reinterpret_cast<const uint64_t*>(W), int(stride / 8), w->packed,
-                   reinterpret_cast<const uint4*>(code), reinterpret_cast<const uint4*>(scale), n, k, last, y, ldy);
-            return;
+        check_aligned(w->W, 32, "W"), check_aligned(w->packed, 32, "packed"), check_aligned(x, 16, "x"), check_aligned(scratch, 16, "scratch");
+        const size_t each = scale_bytes(format, k, m), stride = mapped_row_bytes(format, k);
+        uint8_t *code = static_cast<uint8_t*>(scratch), *scale = code + numbers * code_bytes(format, k, m);
+        const uint8_t* W = stride != row_bytes(format, k) ? w->packed + scale_bytes(format, k, n) : w->W;
+        const float last = format == NVFP4 ? 1.f / w->global_scale / w->x_scale : 1.f;
+        const dim3 blocks((size_t(m) * (kp / group_of(format)) + 127) / 128);
+        if (format == NVFP4) {
+            launch(few(n, k, m) ? quantize<false> : quantize<true>, blocks, 128, 0, stream, x, m, k, w->x_scale, code, scale);
+            if (few(n, k, m)) {
+                launch(rows, dim3(up(n, 16), m), 128, kp / 2 + kp / 16, stream, reinterpret_cast<const uint64_t*>(W), int(stride / 8), w->packed,
+                       reinterpret_cast<const uint4*>(code), reinterpret_cast<const uint4*>(scale), n, k, last, y, ldy);
+                return;
+            }
+        } else {
+            launch(numbers == 1 ? quantize_mx<1> : quantize_mx<2>, blocks, 128, 0, stream, x, m, k, code, scale, each);
         }
-        const int steps = split_steps(n, k, m), splits = up(kp / BK, steps);
-        float* part = reinterpret_cast<float*>(scale + scale_bytes(k, m));
-        const Job job = {scale, w->packed, y, ldy, part, m, n, kp, splits, steps, sum_steps(n), last};
-        const int all = up(m, BM) * up(n, BN) * splits;
-        launch(tiles, dim3(std::min(all, attribute(cudaDevAttrMultiProcessorCount))), 192, SHARED, stream, describe(code, kp / 2, m, std::min(m, BM)), describe(W, stride, n, 128), job);
+        const int steps = kp / columns_of(format), in_split = split_steps(format, n, k, m), splits = up(steps, in_split);
+        float* part = reinterpret_cast<float*>(scale + numbers * each);
+        const Job job = {scale, w->packed, each, y, ldy, part, m, n, steps, splits, in_split, sum_columns(format, numbers, n) / columns_of(format), last};
+        const CUtensorMap x_map = describe(code, code_bytes(format, k, 1), size_t(numbers) * m, std::min(m, BM));
+        const CUtensorMap w_map = describe(W, stride, n, 128, format == MXFP4);
+        const int grid = std::min(up(m, BM) * up(n, BN) * splits, attribute(cudaDevAttrMultiProcessorCount));
+        if (format == NVFP4) launch_tiles<NVFP4, 1>(grid, stream, x_map, w_map, job);
+        else if (format == MXFP4) (numbers == 1 ? launch_tiles<MXFP4, 1> : launch_tiles<MXFP4, 2>)(grid, stream, x_map, w_map, job);
+        else (numbers == 1 ? launch_tiles<MXFP8, 1> : launch_tiles<MXFP8, 2>)(grid, stream, x_map, w_map, job);
         if (splits > 1) launch(add_splits, dim3((size_t(m) * up(n, 4) + 255) / 256), 256, 0, stream, part, splits, m, n, last, y, ldy);
     });
 }

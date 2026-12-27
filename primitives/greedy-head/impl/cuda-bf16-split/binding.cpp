@@ -46,15 +46,16 @@ struct Buffer {
 constexpr size_t PAD = 64;  // elements after each array, which must stay as they are
 
 struct State {
-    int device, m, n, k;
+    int device, m, n, k, most = 0;  // most: of within_f32, 0 for argmax_f32
     size_t size, tiles, scratch_size;
     Buffer<uint8_t> W, base, scratch;
-    Buffer<float> x, rest;
-    Buffer<int32_t> row;
+    Buffer<float> x, rest, gap, logit;
+    Buffer<int32_t> row, count;
     cudaStream_t stream = nullptr;
 
     State(const lbb_case& c, int dev) : device(dev), m(int(lbb::param(c, "m"))), n(int(lbb::param(c, "n"))), k(int(lbb::param(c, "k"))) {
-        if (std::strcmp(c.op, "argmax_f32")) throw lbb::Unsupported(std::string("no operation ") + c.op);
+        const bool within = !std::strcmp(c.op, "within_f32");
+        if (!within && std::strcmp(c.op, "argmax_f32")) throw lbb::Unsupported(std::string("no operation ") + c.op);
         if (int(lbb::param(c, "type")) != 30) throw lbb::Unsupported("only BF16 (type 30)");
         if (m < 1 || n < 1 || k < 128 || k % 128) throw lbb::Unsupported("k must be a multiple of 128");
         int cards = 0, major = 0;
@@ -63,7 +64,8 @@ struct State {
         check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device), "cudaDeviceGetAttribute");
         if (major < 8) throw lbb::Unavailable("needs compute capability 8.0");
         const size_t line = size_t(k) * 2;
-        size = n * line, tiles = float_head_tiles(n), scratch_size = float_head_scratch_bytes(n, m);
+        size = n * line, tiles = float_head_tiles(n);
+        scratch_size = within ? float_head_within_scratch_bytes(n, m) : float_head_scratch_bytes(n, m);
         const uint8_t* given = lbb::input<uint8_t>(c, "W", int64_t(size));
         W.load(given, size, PAD), rest.alloc(n + PAD), base.alloc(tiles + PAD);
         {
@@ -74,7 +76,13 @@ struct State {
         }
         compare(given, line);
         x.load(lbb::input<float>(c, "x", int64_t(m) * k), size_t(m) * k);
-        row.alloc(m + PAD), scratch.alloc(scratch_size + PAD);
+        if (within) {
+            most = int(lbb::param(c, "most"));
+            if (most < 1) throw lbb::Unsupported("room for no row");
+            gap.load(lbb::input<float>(c, "gap", m), m);
+            count.alloc(m + PAD), logit.alloc(size_t(m) * most + PAD);
+        }
+        row.alloc(size_t(m) * std::max(most, 1) + PAD), scratch.alloc(scratch_size + PAD);
         check(cudaStreamCreate(&stream), "cudaStreamCreate");
     }
     ~State() {
@@ -100,14 +108,24 @@ struct State {
     }
     void run(int reps) {
         check(cudaSetDevice(device), "cudaSetDevice");
-        for (int i = 0; i < reps; ++i) ok(float_head_argmax(W.p, rest.p, base.p, n, k, x.p, m, row.p, scratch.p, stream));
+        for (int i = 0; i < reps; ++i)
+            ok(most ? float_head_within(W.p, rest.p, base.p, n, k, x.p, m, gap.p, most, count.p, row.p, logit.p, scratch.p, stream)
+                    : float_head_argmax(W.p, rest.p, base.p, n, k, x.p, m, row.p, scratch.p, stream));
         check(cudaStreamSynchronize(stream), "run");
     }
     void read(const lbb_case& c) {
         check(cudaSetDevice(device), "cudaSetDevice");
-        W.untouched(size), rest.untouched(n), base.untouched(tiles), row.untouched(m), scratch.untouched(scratch_size);
-        const std::vector<int32_t> v = row.read(0, m);
-        std::memcpy(lbb::output<int32_t>(c, "row", m), v.data(), size_t(m) * 4);
+        W.untouched(size), rest.untouched(n), base.untouched(tiles), scratch.untouched(scratch_size);
+        const size_t rows = size_t(m) * std::max(most, 1);
+        row.untouched(rows);
+        const std::vector<int32_t> v = row.read(0, rows);
+        std::memcpy(lbb::output<int32_t>(c, "row", rows), v.data(), rows * 4);
+        if (!most) return;
+        count.untouched(m), logit.untouched(rows);
+        const std::vector<int32_t> number = count.read(0, m);
+        const std::vector<float> value = logit.read(0, rows);
+        std::memcpy(lbb::output<int32_t>(c, "count", m), number.data(), size_t(m) * 4);
+        std::memcpy(lbb::output<float>(c, "logit", rows), value.data(), rows * 4);
     }
 };
 

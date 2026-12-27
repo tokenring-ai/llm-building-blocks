@@ -203,6 +203,21 @@ that is not here. (The OCP specification suggests another scale, the largest pow
 and lets larger values be cut off; it leaves the choice open.) vLLM's and FlashInfer's CUDA kernels take the rule above with
 an approximate reciprocal of 448.
 
+### `mul_mxfp8x2`
+
+For `format` 4 and 5: the activations as the sum of two MXFP8 numbers. The first is that of `mul_mxfp8`; the second rounds, by the same rule,
+what the first left over, with a scale of its own for each token and group of 32 columns:
+
+```
+P1[t][j] = 2^e1 * p1[t][j]           x rounded to MXFP8, as in mul_mxfp8
+P2[t][j] = 2^e2 * p2[t][j]           x - P1 rounded to MXFP8
+y[t][r] = sum over j of w[r][j] * (P1[t][j] + P2[t][j])
+```
+
+`x - P1` is exact in float32. **It still rounds**, and is not `mul`: on the test data the result of the median token changes by 5e-4,
+that of the worst of 10,498 tokens by 2e-3, against 2.4e-2 and 7e-2 with one number. That is because a scale serves 32 columns: a small activation
+beside a large one keeps fewer than the eight digits the two numbers have at best. It is for hardware that multiplies FP8 but not float32, where one number is not enough.
+
 ### `mul_q8x1`, `mul_q8x2_own`
 
 For `format` 4: the activations rounded to one or two 8-bit integers, **by 256 columns** (the last block may be
@@ -245,6 +260,8 @@ small output beside large ones.
   bfloat16 number.
 - `mul_mxfp8`: the rounded activations equal compressed-tensors' `fake_quantize` with the preset `MXFP8`, to the bit, for random
   values and ties, and differ in the one case above.
+- `mul_mxfp8x2`: that the sum of the two numbers is what the text says was checked with PyTorch's own conversion to `float8_e4m3fn`, to the bit, for random
+  values, ties of either number and small ones. The operation is a kernel's own definition; no library has it to compare with.
 - `mul_q8x1` and `mul_q8x2_own` are a kernel's own definitions. No independent implementation of them exists to compare with.
 
 Neither of the two libraries treats scale byte 255 as NaN (they read `2^128`); that follows the OCP specification.
@@ -258,7 +275,10 @@ a call with one token or a few takes as long as reading the matrix from memory, 
 
 On one thread, `cpu-avx512` is the faster one for a few tokens, `cpu-amx` for more: from 4 to 8 on.
 
+On NVIDIA Thor (`cuda-tcgen05`), MXFP4 and MXFP8 weights of 4096 x 4096 take 1.1 to 1.4 times as long as NVFP4's `mul_quant` with one number for each
+activation, and 1.7 to 1.9 times with two.
+
 `cpu-tr-infer` and `cuda-tr-infer` have the MX formats. Except for `cpu-tr-infer` with MXFP8, they do not read the
 checkpoint's bytes but strips of 16 rows, which their `pack` writes once at load, on the CPU; that is not part of the
-times. The products with rounded activations (`mul_mxfp8` on CUDA, `mul_q8x1` and `mul_q8x2_own` on the CPU) are there
+times. `cuda-tcgen05` reads the checkpoint's bytes, only packed anew. The products with rounded activations (`mul_mxfp8` on CUDA, `mul_q8x1` and `mul_q8x2_own` on the CPU) are there
 for their speed with batches.

@@ -12,8 +12,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 // Programmatic dependent launch (compute capability 9.0 and later): a kernel is let in while the one
@@ -33,7 +35,7 @@
 
 namespace {
 
-enum { F32 = KV_ATTENTION_F32, F16 = KV_ATTENTION_F16, Q8_0 = KV_ATTENTION_Q8_0, BF16 = KV_ATTENTION_BF16 };
+enum { F32 = KV_ATTENTION_F32, F16 = KV_ATTENTION_F16, Q8_0 = KV_ATTENTION_Q8_0, BF16 = KV_ATTENTION_BF16, FP8 = KV_ATTENTION_FP8 };
 constexpr unsigned ALL = 0xffffffffu;
 constexpr int NOTHING = -(1 << 28);  // the exponent of a sum that has seen nothing yet
 
@@ -123,6 +125,9 @@ __device__ __forceinline__ float code_at(uint32_t four, int i) {
     return __uint_as_float(__byte_perm(four ^ 0x80808080u, 0x4b000000u, 0x7540 + i)) - 8388736.f;  // 2^23 + 128 + code
 }
 
+// E4M3 number i of four, as float32
+__device__ __forceinline__ float e4m3_at(uint32_t four, int i) { return __half2float(__nv_cvt_fp8_to_halfraw(__nv_fp8_storage_t(four >> 8 * i), __NV_E4M3)); }
+
 // J channels of a row for every lane. If J is a power of two they are consecutive, lane * J onwards, and
 // one load; otherwise lane, lane + 32, ...
 template <int J>
@@ -155,11 +160,13 @@ __device__ __forceinline__ void load_as(const KvAttentionCache& c, size_t row, f
         uint32_t w[4];
         words<AT_ONCE * SIZE>(p + channel<J>(lane, j) * SIZE, w);
         float d = 1.f;
-        if (T == Q8_0) d = half_at(c.scales[row * J + channel<J>(lane, j) / 32]);
+        if (T == Q8_0) d = half_at(static_cast<const uint16_t*>(c.scales)[row * J + channel<J>(lane, j) / 32]);
+        if (T == FP8) d = static_cast<const float*>(c.scales)[row];
 #pragma unroll
         for (int i = 0; i < AT_ONCE; ++i) {
             const uint32_t bits = w[i * SIZE / 4] >> (i * SIZE % 4 * 8);
-            x[j + i] = T == F32 ? __uint_as_float(bits) : T == F16 ? half_at(bits) : T == BF16 ? __uint_as_float(bits << 16) : code_at(w[i / 4], i % 4) * d;
+            x[j + i] = T == F32 ? __uint_as_float(bits) : T == F16 ? half_at(bits) : T == BF16 ? __uint_as_float(bits << 16) :
+                       (T == FP8 ? e4m3_at(w[i / 4], i % 4) : code_at(w[i / 4], i % 4)) * d;
         }
     }
 }
@@ -178,6 +185,9 @@ __device__ __forceinline__ void load(const KvAttentionCache& c, int j, int last,
     } else if (c.type == BF16) {
 #pragma unroll
         LOAD(BF16, 2);
+    } else if (c.type == FP8) {
+#pragma unroll
+        LOAD(FP8, 1);
     } else {
 #pragma unroll
         LOAD(Q8_0, 1);
@@ -330,6 +340,8 @@ __global__ void __launch_bounds__(WARPS * 32) scan(Job job) {
 // up in the same accumulators. (Of a Q8_0 number's low part and the other operand's low part the product is left
 // out; it is below 2^-22 of the whole.) Before it is split, a query is scaled by a power of two that brings its largest
 // channel near float16's largest; keys and values of the types that float16 cannot hold likewise, 32 positions at a time.
+// FP8's codes are float16 numbers exactly. Its scales stay out of the products: a logit is multiplied by the scale of its key, and a
+// weight by the scale of its value before it is split. So the sums of weights and of values have each a power of two of their own.
 
 constexpr int STEP = 32;  // positions taken together
 
@@ -365,20 +377,22 @@ __device__ __forceinline__ float times_power(float x, int e) {
 }
 
 __host__ __device__ constexpr bool has_low(int type) { return type == Q8_0; }
+__host__ __device__ constexpr bool as_it_is(int type) { return type == F16 || type == FP8; }  // needs no power of two
 
 // Eight channels of a row as they are stored.
 template <int T>
 struct Raw {
     uint4 bits;
-    uint16_t scale;
+    std::conditional_t<T == FP8, float, uint16_t> scale;
 };
 template <int T>
 __device__ __forceinline__ Raw<T> fetch(const KvAttentionCache& c, size_t row, int dim, int channel) {
     Raw<T> r;
-    if (T == Q8_0) {
+    if constexpr (T == Q8_0 || T == FP8) {
         [[maybe_unused]] const uint2 codes = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(c.data) + row * dim + channel);
         r.bits = {codes.x, codes.y, 0, 0};
-        r.scale = c.scales[row * (dim / 32) + channel / 32];
+        if constexpr (T == FP8) r.scale = static_cast<const float*>(c.scales)[row];
+        else r.scale = static_cast<const uint16_t*>(c.scales)[row * (dim / 32) + channel / 32];
     } else {
         r.bits = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(c.data) + row * dim + channel);
     }
@@ -387,14 +401,14 @@ __device__ __forceinline__ Raw<T> fetch(const KvAttentionCache& c, size_t row, i
 // A bound of their magnitudes, as the bits of a float32.
 template <int T>
 __device__ __forceinline__ uint32_t peak_of(const Raw<T>& r) {
-    if (T == Q8_0) return __float_as_uint(half_at(r.scale & 0x7fff) * 128.f);
+    if constexpr (T == Q8_0) return __float_as_uint(half_at(r.scale & 0x7fff) * 128.f);
     uint32_t p = 0;
     const uint32_t w[4] = {r.bits.x, r.bits.y, r.bits.z, r.bits.w};
 #pragma unroll
     for (int i = 0; i < 4; ++i) p = max(p, max(w[i] >> 16 & 0x7fff, w[i] & 0x7fff));
     return p << 16;
 }
-// Times 2^up, as float16 numbers or pairs of them. A float16 cache is copied.
+// Times 2^up, as float16 numbers or pairs of them. A float16 cache is copied, and FP8 comes without its scale.
 template <int T>
 __device__ __forceinline__ void convert(const Raw<T>& r, int up, uint16_t* high, uint16_t* low) {
     uint4 a, b;
@@ -403,10 +417,14 @@ __device__ __forceinline__ void convert(const Raw<T>& r, int up, uint16_t* high,
     } else {
         const uint32_t w[4] = {r.bits.x, r.bits.y, r.bits.z, r.bits.w};
         uint32_t h[4], l[4];
-        const float d = T == Q8_0 ? times_power(half_at(r.scale), up) : 0.f;
+        float d = 0.f;
+        if constexpr (T == Q8_0) d = times_power(half_at(r.scale), up);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            if (T == Q8_0) {
+            if (T == FP8) {
+                const __half2 two = __half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(w[i / 2] >> i % 2 * 16), __NV_E4M3));
+                h[i] = *reinterpret_cast<const uint32_t*>(&two);
+            } else if (T == Q8_0) {
                 split(code_at(w[i / 2], i % 2 * 2) * d, code_at(w[i / 2], i % 2 * 2 + 1) * d, h[i], l[i]);
             } else {
                 h[i] = half_bits(times_power(__uint_as_float(w[i] << 16), up)) | half_bits(times_power(__uint_as_float(w[i] & 0xffff0000u), up)) << 16;
@@ -429,7 +447,8 @@ struct Shared {
     uint16_t ks[1 + has_low(K)][STEP][WIDTH], vs[1 + has_low(V)][STEP][WIDTH];
     int query_lift[TILE];
     uint32_t peaks[2][THREADS / 32];
-    int swap_exponent[2][J > 4 ? THREADS : 1];  // what two warps with the same queries tell each other
+    float scales[2][K == FP8 ? STEP : 1];  // of the keys and the values
+    int swap_exponent[K == FP8 ? 4 : 2][J > 4 ? THREADS : 1];  // what two warps with the same queries tell each other
     float swap_sum[J > 4 ? THREADS : 1];
 };
 
@@ -439,11 +458,13 @@ template <int J, int K, int V, int TILE>
 __global__ void __launch_bounds__(TILE > 64 ? 256 : 128) tile(Job job) {
     PDL_WAIT();
     constexpr int WIDTH = 32 * J, TWO = J > 4 ? 2 : 1, THREADS = TILE * 2 * TWO;
+    constexpr bool SCALED = K == FP8;
+    static_assert(SCALED == (V == FP8));
     constexpr int KEYS = STEP / TWO;                             // whose logits a warp computes
     constexpr int WIDE = 128, MOST = TWO == 1 ? WIDTH : WIDE;    // channels of the sums a warp keeps, at most
     constexpr int CHUNKS = STEP * WIDTH / 8, EACH = (CHUNKS + THREADS - 1) / THREADS;  // 8 channels each; a thread's
     extern __shared__ __align__(16) char shared[];
-    auto& [qs, ks, vs, query_lift, peaks, swap_exponent, swap_sum] = *reinterpret_cast<Shared<J, K, V, TILE>*>(shared);
+    auto& [qs, ks, vs, query_lift, peaks, scales, swap_exponent, swap_sum] = *reinterpret_cast<Shared<J, K, V, TILE>*>(shared);
     auto* swap = reinterpret_cast<uint32_t(*)[THREADS]>(&ks[0][0][0]);  // the keys are done with when it is used
 
     const int me = threadIdx.x, lane = me & 31, warp = me >> 5, half = TWO == 2 ? warp >> 1 : 0, block16 = (TWO == 2 ? warp & 1 : warp) * 16;
@@ -477,6 +498,7 @@ __global__ void __launch_bounds__(TILE > 64 ? 256 : 128) tile(Job job) {
     // A lane's two queries, and what it knows of them.
     const int mine[2] = {block16 + g, block16 + g + 8};
     int from[2], to[2], exponent[2] = {NOTHING, NOTHING};
+    int level[2] = {NOTHING, NOTHING};  // FP8: the power of two of the sums of values; otherwise it is that of the weights, `exponent`
     float sum[2] = {0.f, 0.f};
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -506,24 +528,24 @@ __global__ void __launch_bounds__(TILE > 64 ? 256 : 128) tile(Job job) {
 
     for (int j = begin; j < end; j += STEP) {
         int up_k = 0, up_v = 0;
-        if (K != F16 || V != F16) {
+        if (!as_it_is(K) || !as_it_is(V)) {
             uint32_t pk = 0, pv = 0;
 #pragma unroll
             for (int i = 0; i < EACH; ++i) {
-                if (K != F16) pk = max(pk, peak_of(raw_k[i]));
-                if (V != F16) pv = max(pv, peak_of(raw_v[i]));
+                if constexpr (!as_it_is(K)) pk = max(pk, peak_of(raw_k[i]));
+                if constexpr (!as_it_is(V)) pv = max(pv, peak_of(raw_v[i]));
             }
 #pragma unroll
             for (int h = 16; h; h /= 2) {
-                if (K != F16) pk = max(pk, __shfl_xor_sync(ALL, pk, h));
-                if (V != F16) pv = max(pv, __shfl_xor_sync(ALL, pv, h));
+                if (!as_it_is(K)) pk = max(pk, __shfl_xor_sync(ALL, pk, h));
+                if (!as_it_is(V)) pv = max(pv, __shfl_xor_sync(ALL, pv, h));
             }
             if (lane == 0) peaks[0][warp] = pk, peaks[1][warp] = pv;
             __syncthreads();
 #pragma unroll
             for (int w = 0; w < THREADS / 32; ++w) pk = max(pk, peaks[0][w]), pv = max(pv, peaks[1][w]);
-            if (K != F16) up_k = lift(pk);
-            if (V != F16) up_v = lift(pv);
+            if (!as_it_is(K)) up_k = lift(pk);
+            if (!as_it_is(V)) up_v = lift(pv);
         }
 #pragma unroll
         for (int i = 0; i < EACH; ++i) {
@@ -532,6 +554,8 @@ __global__ void __launch_bounds__(TILE > 64 ? 256 : 128) tile(Job job) {
                 const int at = banked(key, channel);
                 convert<K>(raw_k[i], up_k, &ks[0][key][at], &ks[has_low(K)][key][at]);
                 convert<V>(raw_v[i], up_v, &vs[0][key][at], &vs[has_low(V)][key][at]);
+                if constexpr (SCALED)
+                    if (channel == 0) scales[0][key] = raw_k[i].scale, scales[1][key] = raw_v[i].scale;
             }
         }
         __syncthreads();
@@ -567,7 +591,13 @@ __global__ void __launch_bounds__(TILE > 64 ? 256 : 128) tile(Job job) {
         }
 
         // Exponentials
-        int power_of[KEYS / 8][4], most[2] = {NOTHING, NOTHING};
+        constexpr int MOSTS = SCALED ? 4 : 2;  // the largest powers of the two queries' weights, and of their weights times scales
+        int power_of[KEYS / 8][4], most[MOSTS];
+#pragma unroll
+        for (int m = 0; m < MOSTS; ++m) most[m] = NOTHING;
+        const auto* both = scales;
+        const auto scale_of = [&](int which, int n, int e) { return both[which][SCALED ? half * KEYS + n * 8 + 2 * t + e : 0]; };
+        const auto size_of = [](float scale) { return scale > 0.f ? int(__float_as_uint(scale) >> 23) - 127 : NOTHING; };
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int down = -query_lift[mine[i]] - up_k;
@@ -578,38 +608,68 @@ __global__ void __launch_bounds__(TILE > 64 ? 256 : 128) tile(Job job) {
                     const int key = j + half * KEYS + n * 8 + 2 * t + e;
                     float& x = s[n][2 * i + e];
                     int& p = power_of[n][2 * i + e];
-                    x = exponential(times_power(x, down) * job.s.scale, p);
+                    x = times_power(x, down) * job.s.scale;
+                    if (SCALED) x *= scale_of(0, n, e);
+                    x = exponential(x, p);
                     if (key < from[i] || key > to[i]) x = 0.f, p = NOTHING;
                     most[i] = max(most[i], p);
+                    if (SCALED) most[MOSTS - 2 + i] = max(most[MOSTS - 2 + i], max(p + size_of(scale_of(1, n, e)), NOTHING));
                 }
-            most[i] = max(most[i], __shfl_xor_sync(ALL, most[i], 1));
-            most[i] = max(most[i], __shfl_xor_sync(ALL, most[i], 2));
+#pragma unroll
+            for (int m = i; m < MOSTS; m += 2) {
+                most[m] = max(most[m], __shfl_xor_sync(ALL, most[m], 1));
+                most[m] = max(most[m], __shfl_xor_sync(ALL, most[m], 2));
+            }
         }
         if (TWO == 2) {
-            swap_exponent[0][me] = most[0], swap_exponent[1][me] = most[1];
+#pragma unroll
+            for (int m = 0; m < MOSTS; ++m) swap_exponent[m][me] = most[m];
             __syncthreads();
-            most[0] = max(most[0], swap_exponent[0][me ^ THREADS / 2]), most[1] = max(most[1], swap_exponent[1][me ^ THREADS / 2]);
+#pragma unroll
+            for (int m = 0; m < MOSTS; ++m) most[m] = max(most[m], swap_exponent[m][me ^ THREADS / 2]);
         }
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            if (most[i] > exponent[i]) {
-                const float f = power(exponent[i] - most[i]);
-                sum[i] *= f;
+            if constexpr (!SCALED) {
+                if (most[i] > exponent[i]) {
+                    const float f = power(exponent[i] - most[i]);
+                    sum[i] *= f;
+#pragma unroll
+                    for (int n = 0; n < MOST / 8; ++n) acc[n][2 * i] *= f, acc[n][2 * i + 1] *= f;
+                    exponent[i] = most[i];
+                }
+                continue;
+            }
+            const int values = most[MOSTS - 2 + i];
+            if (values > level[i]) {
+                const float f = power(level[i] - values);
 #pragma unroll
                 for (int n = 0; n < MOST / 8; ++n) acc[n][2 * i] *= f, acc[n][2 * i + 1] *= f;
+                level[i] = values;
+            }
+            if (most[i] > exponent[i]) {
+                sum[i] *= power(exponent[i] - most[i]);
                 exponent[i] = most[i];
             }
         }
-        // Weights, times 2^15, in two parts: [16 positions][as mma takes them]
+        // Weights, times 2^15 or, with a scale's 1 to 2, 2^14, in two parts: [16 positions][as mma takes them]
+        constexpr float ONE = SCALED ? 16384.f : 32768.f;
         uint32_t high[STEP / 16][4], low[STEP / 16][4];
 #pragma unroll
         for (int n = 0; n < KEYS / 8; ++n)
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                const float a = s[n][2 * i] * power(power_of[n][2 * i] - exponent[i]), b = s[n][2 * i + 1] * power(power_of[n][2 * i + 1] - exponent[i]);
+                float a = s[n][2 * i] * power(power_of[n][2 * i] - exponent[i]), b = s[n][2 * i + 1] * power(power_of[n][2 * i + 1] - exponent[i]);
                 sum[i] += a + b;
+                if (SCALED) {
+                    const float va = scale_of(1, n, 0), vb = scale_of(1, n, 1);
+                    const int ea = size_of(va), eb = size_of(vb);
+                    const auto fraction = [](float x) { return __uint_as_float((__float_as_uint(x) & 0x7fffff) | 0x3f800000); };
+                    a = s[n][2 * i] * fraction(va) * power(max(power_of[n][2 * i] + ea, NOTHING) - level[i]);
+                    b = s[n][2 * i + 1] * fraction(vb) * power(max(power_of[n][2 * i + 1] + eb, NOTHING) - level[i]);
+                }
                 uint32_t h, l;
-                split(a * 32768.f, b * 32768.f, h, l);
+                split(a * ONE, b * ONE, h, l);
                 if (TWO == 1) {
                     high[n / 2][n % 2 * 2 + i] = h, low[n / 2][n % 2 * 2 + i] = l;
                 } else {
@@ -628,7 +688,7 @@ __global__ void __launch_bounds__(TILE > 64 ? 256 : 128) tile(Job job) {
         }
 
         // Weights times values
-        const float unit = times_power(1.f / 32768.f, -up_v);
+        const float unit = times_power(1.f / ONE, -up_v);
 #pragma unroll
         for (int n = 0; n < MOST; n += 16) {
             const int channel = half * WIDE + n;
@@ -669,7 +729,8 @@ __global__ void __launch_bounds__(TILE > 64 ? 256 : 128) tile(Job job) {
         }
         if (mine[i] >= rows) continue;
         const size_t out = job.output(kv, r0 + mine[i]), piece = size_t(blockIdx.x) * job.s.m * job.s.heads + out;
-        const float by = job.pieces == 1 ? 1.f / sum[i] : 1.f;
+        float by = job.pieces == 1 ? 1.f / sum[i] : 1.f;
+        if (SCALED && level[i] > NOTHING) by = times_power(by, min(max(level[i] - exponent[i], -252), 252));
         float* y = job.pieces == 1 ? job.y + out * WIDTH : job.part + piece * WIDTH;
 #pragma unroll
         for (int n = 0; n < MOST / 8; ++n) {
@@ -767,7 +828,8 @@ void launch_tile(const Job& job, int tile, dim3 grid, cudaStream_t stream) {
 }
 template <int J>
 void launch_tile(const Job& job, int tile, dim3 grid, cudaStream_t stream) {
-    if (job.k.type == F16) launch_tile<J, F16>(job, tile, grid, stream);
+    if (job.k.type == FP8) launch_tile<J, FP8, FP8>(job, tile, grid, stream);
+    else if (job.k.type == F16) launch_tile<J, F16>(job, tile, grid, stream);
     else if (job.k.type == BF16) launch_tile<J, BF16>(job, tile, grid, stream);
     else launch_tile<J, Q8_0>(job, tile, grid, stream);
 }
@@ -787,7 +849,7 @@ void launch_walk(const Job& job, const Plan& p, dim3 grid, cudaStream_t stream, 
 }
 
 void refuse(const KvAttentionShape& s, const KvAttentionCache& c) {
-    if (c.type != F32 && c.type != F16 && c.type != BF16 && c.type != Q8_0) throw std::runtime_error("unknown type of cache");
+    if (c.type != F32 && c.type != F16 && c.type != BF16 && c.type != Q8_0 && c.type != FP8) throw std::runtime_error("unknown type of cache");
     if (s.dim < 32 || s.dim > 256 || s.dim % 32) throw std::runtime_error("dim has to be a multiple of 32, at most 256");
     if (s.m < 1 || s.n < s.m || s.kv_heads < 1 || s.heads % s.kv_heads) throw std::runtime_error("bad shape");
 }
@@ -806,6 +868,7 @@ int kv_attention_cuda(const KvAttentionShape& s, const float* q, const KvAttenti
     try {
         refuse(s, k);
         refuse(s, v);
+        if ((k.type == FP8) != (v.type == FP8)) throw std::runtime_error("keys and values both in FP8 or neither");
         const Plan p = plan(s, k, v);
         Job job = {s, k, v, q, y};
         job.first = s.window ? std::max(0, s.n - s.m - s.window + 1) : 0;

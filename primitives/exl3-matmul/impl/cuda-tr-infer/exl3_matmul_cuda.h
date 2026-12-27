@@ -20,6 +20,7 @@ int exl3_matmul_cuda_rows_first(const uint16_t* trellis, int n, int k, int rate2
 int exl3_matmul_cuda_decode(const uint16_t* trellis, int n, int k, int rate2, uint16_t* r, cudaStream_t stream);
 
 // Bytes of `scratch` for m tokens. `f16`: for mul_f16.
+// For the current device: its number of multiprocessors counts. Call it with the same device as the product.
 size_t exl3_matmul_cuda_scratch_bytes(int n, int k, int m, bool f16);
 
 // y [m][n] = x [m][k] times the matrix, in float32. `tiles` is what rows_first wrote.

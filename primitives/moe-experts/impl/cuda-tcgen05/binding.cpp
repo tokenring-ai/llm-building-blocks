@@ -50,14 +50,16 @@ struct Stack {
 
 struct State {
     int device, m, n, k, h, ffn;
+    bool mx;
     Stack gate, up, down;
     Buffer<float> weight, x, y, x_scale, f_scale;
     Buffer<int> idx;
-    Buffer<uint8_t> scratch;
+    Buffer<uint8_t> scratch, packed;  // `packed`: of MXFP4 experts
     cudaStream_t stream = nullptr;
 
     State(const lbb_case& c, int dev) : device(dev) {
-        if (std::strcmp(c.op, "experts_quant")) throw lbb::Unsupported(std::string("no operation ") + c.op);
+        mx = !std::strcmp(c.op, "experts_mxfp8");
+        if (!mx && std::strcmp(c.op, "experts_quant")) throw lbb::Unsupported(std::string("no operation ") + c.op);
         int cards = 0;
         if (cudaGetDeviceCount(&cards) != cudaSuccess || device >= cards) throw lbb::Unavailable("no CUDA device " + std::to_string(device));
         check(cudaSetDevice(device), "cudaSetDevice");
@@ -72,6 +74,11 @@ struct State {
         check(cudaStreamCreate(&stream), "cudaStreamCreate");
         const size_t weights = size_t(n) * h * ffn, picks = size_t(m) * k;
         const auto load = [&](Stack& s, const std::string& name, int rows, int columns) {
+            if (mx) {
+                s.codes.load(lbb::input<uint8_t>(c, name.c_str(), int64_t(weights / 2)), weights / 2);
+                s.scale.load(lbb::input<uint8_t>(c, (name + "_scale").c_str(), int64_t(weights / 32)), weights / 32);
+                return;
+            }
             s.codes.load(lbb::input<uint8_t>(c, name.c_str(), int64_t(weights / 2)), weights / 2);
             s.scale.load(lbb::input<uint8_t>(c, (name + "_scale").c_str(), int64_t(weights / 16)), weights / 16);
             s.global.load(lbb::input(c, (name + "_global").c_str(), n), n);
@@ -79,22 +86,35 @@ struct State {
             if (moe_tcgen05_pack(n, rows, columns, s.scale.p, s.packed.p, stream)) throw std::runtime_error(moe_tcgen05_error());
         };
         load(gate, "gate", ffn, h), load(up, "up", ffn, h), load(down, "down", h, ffn);
+        if (mx) {
+            packed.alloc(moe_tcgen05_packed_bytes_mxfp4(n, h, ffn));
+            const MoeMxfp4 w = view();
+            if (moe_tcgen05_pack_mxfp4(n, h, ffn, &w, packed.p, stream)) throw std::runtime_error(moe_tcgen05_error());
+        }
         check(cudaStreamSynchronize(stream), "pack");
-        for (const Stack* s : {&gate, &up, &down}) s->packed.intact();
-        x_scale.load(lbb::input(c, "x_scale", n), n), f_scale.load(lbb::input(c, "f_scale", n), n);
+        if (mx) {
+            packed.intact();
+        } else {
+            for (const Stack* s : {&gate, &up, &down}) s->packed.intact();
+            x_scale.load(lbb::input(c, "x_scale", n), n), f_scale.load(lbb::input(c, "f_scale", n), n);
+        }
         idx.load(lbb::input<int32_t>(c, "idx", int64_t(picks)), picks);
         weight.load(lbb::input(c, "weight", int64_t(picks)), picks);
         x.load(lbb::input(c, "x", int64_t(m) * h), size_t(m) * h);
         y.alloc(size_t(m) * h);
-        scratch.alloc(moe_tcgen05_scratch(n, k, h, ffn, m));
+        scratch.alloc(mx ? moe_tcgen05_scratch_mxfp8(n, k, h, ffn, m) : moe_tcgen05_scratch(n, k, h, ffn, m));
     }
     ~State() {
         if (stream) cudaStreamDestroy(stream);
     }
+    MoeMxfp4 view() const { return {gate.codes.p, up.codes.p, down.codes.p, gate.scale.p, up.scale.p, down.scale.p}; }
     void run(int reps) {
         check(cudaSetDevice(device), "cudaSetDevice");
+        const MoeMxfp4 w = view();
+        for (int i = 0; mx && i < reps; ++i)
+            if (moe_tcgen05_experts_mxfp8(&w, packed.p, n, h, ffn, idx.p, weight.p, k, x.p, m, y.p, scratch.p, stream)) throw std::runtime_error(moe_tcgen05_error());
         const MoeStack g = gate.view(), u = up.view(), d = down.view();
-        for (int i = 0; i < reps; ++i)
+        for (int i = 0; !mx && i < reps; ++i)
             if (moe_tcgen05_experts_quant(&g, &u, &d, x_scale.p, f_scale.p, n, h, ffn, idx.p, weight.p, k, x.p, m, y.p, scratch.p, stream))
                 throw std::runtime_error(moe_tcgen05_error());
         check(cudaStreamSynchronize(stream), "run");

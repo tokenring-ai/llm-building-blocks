@@ -4,12 +4,12 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-enum { KV_ATTENTION_F32 = 0, KV_ATTENTION_F16 = 1, KV_ATTENTION_Q8_0 = 8, KV_ATTENTION_BF16 = 30 };  // ggml's numbers
+enum { KV_ATTENTION_F32 = 0, KV_ATTENTION_F16 = 1, KV_ATTENTION_Q8_0 = 8, KV_ATTENTION_BF16 = 30, KV_ATTENTION_FP8 = 100 };  // ggml's but the last
 
 struct KvAttentionCache {
     int type;
-    const void* data;        // [positions][kv_heads][dim]: the numbers, or the codes of Q8_0; aligned to 16 bytes
-    const uint16_t* scales;  // [positions][kv_heads][dim / 32], Q8_0 only
+    const void* data;    // [positions][kv_heads][dim]: the numbers, or the codes of Q8_0 or FP8; aligned to 16 bytes
+    const void* scales;  // Q8_0: float16 [positions][kv_heads][dim / 32]. FP8: float32 [positions][kv_heads], finite and not negative
 };
 
 struct KvAttentionShape {
