@@ -781,21 +781,28 @@ __global__ void __launch_bounds__(WM * WN * 32) codes_mma_f16(const uint8_t* __r
         __syncthreads();
     }
     auto products = [&](int buf) {
+        uint32_t a[MI][2][4];
 #pragma unroll
-        for (int kc = 0; kc < 2; kc++) {
-            uint32_t a[MI][4];
+        for (int mi = 0; mi < MI; mi++)
 #pragma unroll
-            for (int mi = 0; mi < MI; mi++) ldsm_x4(a[mi], &xs[buf][wm * MI * 16 + mi * 16 + (lane & 15)][kc * 16 + (lane >> 4) * 8]);
+            for (int kc = 0; kc < 2; kc++) ldsm_x4(a[mi][kc], &xs[buf][wm * MI * 16 + mi * 16 + (lane & 15)][kc * 16 + (lane >> 4) * 8]);
 #pragma unroll
-            for (int nj = 0; nj < NI; nj += 2) {
-                // outputs of tiles nj and nj + 1, columns kc * 16 .. + 7 and + 8 .. + 15
-                uint32_t b[4];
-                ldsm_x4(b, &ws[buf][wn * NI * 8 + nj * 8 + (lane & 7) + (lane >> 4) * 8][kc * 16 + ((lane >> 3) & 1) * 8]);
+        for (int nj = 0; nj < NI; nj += 2) {
+            uint32_t b[2][4];
 #pragma unroll
-                for (int mi = 0; mi < MI; mi++) {
-                    mma_f16(acc[mi][nj], a[mi], b[0], b[1]);
-                    mma_f16(acc[mi][nj + 1], a[mi], b[2], b[3]);
+            for (int kc = 0; kc < 2; kc++) ldsm_x4(b[kc], &ws[buf][wn * NI * 8 + nj * 8 + (lane & 7) + (lane >> 4) * 8][kc * 16 + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+            for (int mi = 0; mi < MI; mi++) {
+                // Tensor cores cut off digits where they align a product with the sum, always towards zero. In one long sum that adds
+                // up, most where all products have one sign (3.9e-5 for 8192 columns): so each step's 32 columns are a sum of their own.
+                float u[4] = {0.f, 0.f, 0.f, 0.f}, v[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int kc = 0; kc < 2; kc++) {
+                    mma_f16(u, a[mi][kc], b[kc][0], b[kc][1]);
+                    mma_f16(v, a[mi][kc], b[kc][2], b[kc][3]);
                 }
+#pragma unroll
+                for (int e = 0; e < 4; e++) acc[mi][nj][e] += u[e], acc[mi][nj + 1][e] += v[e];
             }
         }
     };

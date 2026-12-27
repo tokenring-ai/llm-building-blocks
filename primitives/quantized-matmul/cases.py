@@ -18,8 +18,9 @@ QUANTIZED = json.loads(pathlib.Path(__file__).with_name("blocks.json").read_text
 # up to 2.8e-6 on these cases. The first implementations keep partial sums and measure 1.5e-6 or
 # less. The mul_q8 operations sum integers within a block, which is exact, and measure 5e-7. mul_f16
 # is summed by a GPU's tensor cores, which cut off digits where they align the products: always
-# towards zero, so the losses add up. They measure 1.8e-6 on these cases and up to 4.1e-6 on random
-# ones with few outputs and no cancellation. (What mul_f16 loses against mul is a hundred times that.)
+# towards zero, so the losses add up, most where all products have one sign: one sum of 8192 columns is
+# off by up to 4e-5. Sums of at most 256 columns, added up outside of the tensor cores, stay below
+# 2e-6 on these cases. (What mul_f16 loses against mul is a hundred times that.)
 BOUNDS = {"mul": {"y": 2e-6}, "mul_q8": {"y": 1e-6}, "mul_q8x1": {"y": 1e-6}, "mul_q8x2": {"y": 1e-6}, "mul_f16": {"y": 5e-6}}
 BENCH_PARAMS = ("m", "type", "n", "k")  # what tells the benchmark's rows apart
 
@@ -122,7 +123,8 @@ def tensors(op, p, rng):
     """Random valid blocks, and activations with what makes real ones hard: tokens and blocks of very
     different sizes, an offset, one huge column, and a token that is all zero."""
     m, n, k, spread = p["m"], p["n"], p["k"], p["spread"]
-    few = n < 16  # so few outputs can cancel to nearly nothing, where no float32 sum is accurate
+    # only positive weights and activations: so few outputs can cancel to nearly nothing, where no float32 sum is accurate
+    few = n < 16 or p.get("one_sign", 0)
     later = p["type"] in BLOCKS or op not in ("mul", "mul_q8")
     if p["type"] in BLOCKS:
         b = later_blocks(p["type"], n * k // BLOCKS[p["type"]][0], few, spread, rng)
@@ -161,8 +163,8 @@ def tensors(op, p, rng):
     return {"W": b.reshape(-1), "x": x.astype(np.float32)}
 
 
-def case(op, type, n, k, m, spread=1.0, peak=300.0):
-    return op, {"type": type, "n": n, "k": k, "m": m, "spread": spread, "peak": peak}
+def case(op, type, n, k, m, spread=1.0, peak=300.0, **more):
+    return op, {"type": type, "n": n, "k": k, "m": m, "spread": spread, "peak": peak, **more}
 
 
 OPS = ("mul", "mul_q8")
@@ -206,6 +208,8 @@ TESTS += (
     # a little more work than fills a large GPU once, where blocks of threads may share a tile
     + [case("mul_f16", t, 12200, 1280, 300) for t in (Q3_K, Q6_K, IQ1_S)]
     + [case("mul_f16", t, 16384, 512, 300) for t in (Q5_1, Q4_K, IQ4_NL)]
+    # thousands of products of one sign, in which sums that cut off digits lose the most
+    + [case("mul_f16", t, 1600, 8192, 300, 0.0, one_sign=1) for t in (Q8_0, Q4_0, Q4_K, IQ3_S)]
 )
 BENCH = [case(op, t, 4096, k, m) for op in OPS for t in SHAPES for k in (4096, 12288) for m in (1, 16, 256)]
 BENCH += [case(op, t, 4096, 4096, m) for op, t in LATER for m in (1, 16, 256)]
