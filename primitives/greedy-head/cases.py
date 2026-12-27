@@ -16,7 +16,7 @@ LAST = {Q8_0: 127, Q4_K: 15, Q5_K: 31, Q6_K: 63}
 BOUNDS = {"argmax": {"row": 1e-6}}
 BENCH_PARAMS = ("m", "type", "n", "k", "peak")
 
-NORMAL, COPIES, NEAR, NEGATIVE, WILD, END = range(6)  # the parameter `data`
+NORMAL, COPIES, NEAR, NEGATIVE, WILD, END, LOW, CLOSE = range(8)  # the parameter `data`
 
 
 def pack(type, q, d, sc, mn, dmin):
@@ -63,6 +63,40 @@ def blocks(type, w, rng, wild=False):
     return pack(type, q, d, sc, mn, dmin)
 
 
+def low_bits(p, rng):
+    """Rows that a bound from the codes' highest 4 bits puts in the wrong order or cannot tell apart. The columns' signs aside, a code
+    is `base`, a multiple of 2^b, plus something, b being the bits below the highest 4.
+    LOW: a token's winner has 2^b - 1 more than `base` everywhere; another row has 2^b more in most columns and nothing in the rest.
+    That one's highest bits are larger, its product is smaller. CLOSE: all rows have 0 to 2^b - 1 more, and one row the most everywhere."""
+    m, n, k, type = p["m"], p["n"], p["k"], p["type"]
+    step = {Q8_0: 16, Q4_K: 1, Q5_K: 2, Q6_K: 4}[type]
+    most, base = max(step - 1, 1), CENTRE[type] + {Q8_0: 16, Q4_K: 4, Q5_K: 8, Q6_K: 16}[type]
+    sign = np.where(rng.integers(0, 2, (m, k)) == 0, -1, 1)
+    if p["data"] == LOW:
+        sign[0] = 1  # a bound that is off by a share of the sum of x shows only where that sum is large
+    x = rng.uniform(0.9, 1, (m, k))
+    mirror = lambda code, s: np.where(s > 0, code, 2 * CENTRE[type] - 1 - code)
+    if p["data"] == LOW:
+        more = np.where(np.arange(k) % 20 < {Q8_0: 18, Q5_K: 9, Q6_K: 14}[type], step, 0)
+        q = rng.integers(CENTRE[type] - step, CENTRE[type] + step, (n, k))
+        rows = rng.permutation(np.arange(1, n - 1))
+        winner, other = np.r_[n - 1, 0, rows][:m], rows[-m:]
+        for t in range(m):
+            q[winner[t]], q[other[t]] = mirror(base + most, sign[t]), mirror(base + more, sign[t])
+    else:
+        sign[:] = sign[0]
+        q = mirror(base + rng.integers(0, most + 1, (n, k)), sign[0])
+        winner, other = rng.permutation(n)[:2]
+        q[winner] = mirror(np.full(k, base + most), sign[0])
+        q[other] = np.where(np.arange(k) % 16 == 0, mirror(np.full(k, base), sign[0]), q[winner])
+    columns = REF["BLOCK"][type][0]
+    count = n * k // columns
+    full = lambda v, width: np.full((count, width), v)
+    d = np.full(count, 0.02 / WIDTH[type] / (1 if type == Q8_0 else 32))
+    W = pack(type, q.reshape(count, columns), d, full(32, 16 if type == Q6_K else 8), full(32, 8), d * CENTRE[type])
+    return x * sign, W.reshape(n, -1)
+
+
 def tensors(op, p, rng):
     m, n, k, type, data = p["m"], p["n"], p["k"], p["type"], p["data"]
     columns, size = REF["BLOCK"][type]
@@ -92,6 +126,8 @@ def tensors(op, p, rng):
         x[:] = x[0]
         away = blocks(type, -(0.5 * x[0] + 0.8 * rng.normal(0, 1, (min(n, 64), k))).reshape(-1, columns), rng)
         W = away.reshape(-1, W.shape[1])[rng.integers(0, min(n, 64), n)]
+    if data in (LOW, CLOSE):
+        x, W = low_bits(p, rng)
     # 8-bit codes for every 32 columns, with a float16 scale
     x = x.reshape(-1, 32)
     d = (abs(x).max(axis=1) / 127).astype(np.float16)
@@ -131,6 +167,11 @@ TESTS = (
     + [case(t, 131072 + 5, 2048, 16) for t in TYPES]
     # tokens beyond 16 and 32 whose scales differ, where a mix-up of tokens shows in the choice
     + [case(t, 5003, 1024, m, WILD, 0.0) for t in TYPES for m in (18, 40)]
+    # the winner's lead is in the bits below the highest 4
+    + [case(t, n, k, m, LOW, 0.0) for t in (Q8_0, Q5_K, Q6_K) for n, k, m in ((5, 256, 1), (65, 1024, 2), (200, 2560, 5), (3001, 1024, 16))]
+    # every row can win: the winner is anywhere in the list of rows that are left
+    + [case(t, n, 256, 1, CLOSE, 0.0) for t in TYPES for n in range(33, 73)]
+    + [case(t, n, 1024, m, CLOSE, 0.0) for t in TYPES for n in (100, 2100) for m in (1, 3)]
 )
 # A vocabulary of 248,320 tokens, as Qwen's; without a clear winner, bounds rule out little
 BENCH = [case(t, 248320, 2048, m, NORMAL, peak) for t in TYPES for m in (1, 16) for peak in (0.4, 0.0)]
