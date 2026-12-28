@@ -349,9 +349,9 @@ come before another, or be chosen over it, whose `s + bias` is larger by more th
 For `step`, `idx` and `weight` are given as the relative error of a logit's sum, of a score and of what follows, one number for all,
 that would explain them (see [`step`](#step-router-bias-x-gate-up-down-shared-shared_gate---idx-weight-y)). In plain float32, with numpy, the test cases have 1.1e-8, 1.7e-7 and, for `y`, 2.8e-6.
 
-### Two lossy implementations of `experts`
+### Four lossy implementations of `experts`
 
-`cuda-strata-kq` and `cuda-strata-fp4` **do not meet the bound** (3e-6) and are marked as lossy. They round `x`, and the gated
+`cuda-strata-kq`, `cuda-strata-fp4`, `cuda-grouped-lossy` and `rocm-grouped-lossy` **do not meet the bound** (3e-6) and are marked as lossy. Those for CUDA round `x`, and the gated
 activations before `down`, by the largest magnitude of each few columns; nothing is calibrated. The weights are exact.
 Relative error of `y` on the benchmark cases, and time against the fastest exact implementation of the same back end, on an RTX PRO 6000:
 
@@ -359,11 +359,33 @@ Relative error of `y` on the benchmark cases, and time against the fastest exact
 |---|---|---|---|---|---|---|
 | `cuda-strata-kq`, `Q4_K` | 8 bits, a scale for 32 columns | 1.2 to 1.7% | 3.0% | 1.5 times the time | 0.59 | 0.62 |
 | `cuda-strata-kq`, `Q6_K` | the same | 1.3 to 1.9% | 2.8% | 1.1 | 0.64 | 0.23 |
+| `cuda-grouped-lossy`, `Q4_K` | 8 bits, a scale for 32 columns | 1.2 to 1.7% | 3.0% | 1.5 | 0.67 | 0.59 |
+| `cuda-grouped-lossy`, `Q8_0` | the same | 1.2 to 1.4% | 2.7% | 1.5 | 0.86 | 0.68 |
+| `cuda-grouped-lossy`, `Q4_0` | the same | 1.0 to 1.2% | 2.1% | 1.7 | 0.73 | 0.18 |
 | `cuda-strata-fp4`, NVFP4 | NVFP4 | 12 to 14% | 32% | 2.7 | 0.77 | 0.37 |
 
 (`n=128 k=8 h=2048 ffn=768`.) On the small test cases single tokens are off by up to 7% and 120%: those whose exact `y` is a small
 difference of large terms. If a checkpoint has static scales, `experts_quant` is the better way to 4-bit activations: it is
 specified exactly, tested against that, and faster than `cuda-strata-fp4` (299 against 392 microseconds for 256 tokens).
+
+`cuda-grouped-lossy` rounds as `cuda-strata-kq` does and has the same errors. With `Q4_K` and `Q5_K` it is up to 12% slower than that up
+to 64 tokens, 5 to 10% faster at 256 and 1.4 to 1.5 times as fast from 1,024 on. It also takes `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1` and
+`IQ4_NL`; for the last there is no exact implementation on CUDA. On other random inputs of the same size single tokens were off by up to 5.4%.
+
+`rocm-grouped-lossy` rounds four things to bfloat16, each number by itself, to nearest with halves to even: `x`, the weights, the gated
+activations times the pick's `weight` (for `IQ4_NL` `weight` is applied in the last sum instead), and the output of `down` for each pick.
+The sums are float32. Error of `y`, and time against `rocm-grouped`, on a Radeon 8060S (`n=128 k=8 h=2048 ffn=768`):
+
+| | Median token | Worst token | 1 token | 16 tokens | 256 tokens | 1,024 tokens |
+|---|---|---|---|---|---|---|
+| `Q4_K` | 0.35 to 0.45% | 0.81% | 3.0 times the time | 0.96 | 0.74 | 0.51 |
+| `Q8_0` | 0.44 to 0.45% | 0.86% | 1.1 | 0.99 | 0.87 | 0.59 |
+| `IQ4_NL` | 0.35 to 0.43% | 0.85% | 2.8 | 0.81 | 0.68 | 0.50 |
+
+It also takes `Q5_K`, which `rocm-grouped` does not; its errors are the same. On the small test cases single tokens are off
+by up to 1.7%: those whose result hangs on a few large numbers, so that the rounding does not average out. Where the format allows it,
+look at `experts_f16` in `rocm-slender` first: it is specified exactly, its median error is about 0.05%, and at 256 tokens it takes 1.10
+times the time of this one for `Q4_K`, 1.21 for `Q8_0` and 1.08 for `Q5_K`.
 
 ## Speed
 

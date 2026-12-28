@@ -1,0 +1,26 @@
+{
+  "name": "cuda-grouped-lossy",
+  "summary": "LOSSY, for speed: activations rounded to 8 bits, each 32 columns by their largest magnitude; picks grouped by expert, tiles of up to 64 tokens by 128 rows on the integer tensor cores, straight from the GGUF bytes. For batches of 16 tokens and more; with Q4_K and Q5_K cuda-strata-kq is a little faster below 256",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later, dependent launch from 9.0. Measured on 12.0 only",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (crates/tr-model/src/cuda at 46d8ada9b, MIT, the same copyright holder; not public, contributed by its copyright holder), its path for grouped GGUF experts of 16 tokens and more with activations of one int8 (projection_q8.cuh): q8_quantize_fast, codes_mma_i8_grouped and i8_step_fast32; the combined swiglu and rounding after glu_q8 in decoder_block.cuh. Every result was bit-equal to tr-infer's tiles on the 294 test and benchmark cases of these types and 300 random ones. The tiles take over techniques of SlenderEngine by way of this repository's quantized-matmul/cuda-slender (MIT, copyright 2026 Niko1221 and the Strata contributors and 2026 Rafid Ahsan, notice in LICENSE): blocks copied to shared memory as they are and unpacked in registers, the order of the activations there, sums that start as the bits of a float32. The plan of a batch, the sum over a token's picks and the launches are from this repository's moe-experts/cuda-tr-infer (MIT, copyright Mark Dierolf). Changed: SwiGLU and the second rounding are one kernel, not two; tiles for every number of tokens, where tr-infer takes Q4_K with fewer than 16 tokens or at most 64 picks to products of single rows with another rounding; a NaN in the activations stays one, where tr-infer makes it 0; 32 activations that are all below 4e-37 are rounded like others, where the reciprocal overflows in tr-infer; no Q8_K and IQ4_XS, which this primitive does not have; no environment switches. The block layouts and the unpacking of the scales of Q4_K and Q5_K follow ggml (MIT, notice in LICENSE).",
+  "ops": {
+    "experts": {
+      "type": {"values": [2, 3, 6, 7, 8, 12, 13, 20]},
+      "h": {"multiple_of": 32},
+      "ffn": {"multiple_of": 32},
+      "n": {"max": 512},
+      "act": {"values": [0]}
+    }
+  },
+  "lossy": {
+    "experts": {
+      "why": "x and the gated activations are rounded to 8 bits, each 32 columns by their largest magnitude",
+      "limit": {"y": 0.08},
+      "median_limit": 0.08
+    }
+  }
+}

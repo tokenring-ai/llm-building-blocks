@@ -1,0 +1,42 @@
+{
+  "name": "rocm-grouped-lossy",
+  "summary": "LOSSY, for speed: activations, weights and each expert's output rounded to bfloat16; picks grouped by expert, tiles of up to 64 tokens on the bfloat16 matrix instructions, straight from the GGUF bytes. For batches of 16 tokens and more",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA in bfloat16 and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer's experts of a prompt on ROCm, at 46d8ada9b (MIT): enqueue_moe_prefill in crates/tr-model/src/hip/kernels.hip and its kernels mmb_routed_gen_glu_persist_kernel, mmb_routed_gen_down_persist_kernel and, for IQ4_NL, mmb_routed_glu_kernel and mmb_routed_kernel in mmb.hip beside it. That file is a port of mmb.cu, a kernel for ggml's CUDA back end in pwilkin's fork of llama.cpp (MIT, copyright the ggml authors, notice in LICENSE). Kept: what is rounded and where, tiles of 128 rows, bfloat16 weights and activations staged 64 columns at a time in shared memory while the next are read, the products on the matrix instruction with float32 sums, the gated activation in the same kernel, blocks that take the next piece of work when they are done. y is the same bit for bit. Changed: all of a block is read before any of it is decoded, where the original waited for its scales first; tiles of 64 tokens for all experts with 33 tokens or more, and for the others tiles of 32 tokens that take 64 rows of gate and of up; IQ4_NL on the same kernels, without waiting on the host for the number of tiles; h and ffn that are not a multiple of 64; picks of no expert; a NaN with all bits set stays one when it is rounded. Left out: the other formats, the router, the shared expert, all switches. The grouping of the picks and the reading of Q4_K's scales are from moe-experts/rocm-grouped in this repository (MIT, copyright 2026 Mark Dierolf); the layout of the scratch memory and the launches follow moe-experts/rocm-slender (MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "experts": {
+      "type": {
+        "values": [
+          8,
+          12,
+          13,
+          20
+        ]
+      },
+      "h": {
+        "multiple_of": 32
+      },
+      "ffn": {
+        "multiple_of": 32
+      },
+      "n": {
+        "max": 1024
+      }
+    }
+  },
+  "lossy": {
+    "experts": {
+      "why": "x, the weights, the gated activations and the output of each pick are rounded to bfloat16",
+      "limit": {
+        "y": 0.02
+      },
+      "median_limit": 0.01
+    }
+  }
+}
