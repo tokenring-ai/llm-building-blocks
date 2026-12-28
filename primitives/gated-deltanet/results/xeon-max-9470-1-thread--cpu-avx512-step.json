@@ -1,0 +1,108 @@
+{
+ "implementation": "cpu-avx512-step",
+ "source_sha256": "f14907e193f400291d4414ef86e6465db27d02b1aaf7415eae9b5ae41e247bed",
+ "date": "2026-12-28",
+ "hardware": {
+  "cpu": "Intel(R) Xeon(R) CPU Max 9470"
+ },
+ "largest_error": {
+  "step": {
+   "out": 9.748047139898774e-07,
+   "state": 1.101558135536387e-06,
+   "history": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "step",
+   "params": {
+    "m": 1,
+    "n": 1,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 256,
+   "median_us": 116.788,
+   "min_us": 116.642,
+   "max_us": 117.415
+  },
+  {
+   "op": "step",
+   "params": {
+    "m": 1,
+    "n": 2,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 128,
+   "median_us": 266.649,
+   "min_us": 266.201,
+   "max_us": 267.414
+  },
+  {
+   "op": "step",
+   "params": {
+    "m": 1,
+    "n": 4,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 64,
+   "median_us": 534.494,
+   "min_us": 533.693,
+   "max_us": 535.601
+  },
+  {
+   "op": "step",
+   "params": {
+    "m": 1,
+    "n": 8,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 32,
+   "median_us": 1073.951,
+   "min_us": 1071.894,
+   "max_us": 1079.676
+  },
+  {
+   "op": "step",
+   "params": {
+    "m": 1,
+    "n": 16,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 8,
+   "median_us": 2627.149,
+   "min_us": 2618.418,
+   "max_us": 2993.407
+  },
+  {
+   "op": "step",
+   "params": {
+    "m": 4,
+    "n": 1,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 128,
+   "median_us": 161.94,
+   "min_us": 161.708,
+   "max_us": 162.388
+  },
+  {
+   "op": "step",
+   "params": {
+    "m": 8,
+    "n": 1,
+    "nk": 16,
+    "nv": 32
+   },
+   "calls_per_batch": 128,
+   "median_us": 287.161,
+   "min_us": 279.733,
+   "max_us": 299.366
+  }
+ ]
+}

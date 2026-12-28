@@ -1,0 +1,24 @@
+{
+  "name": "cuda-strips-split",
+  "summary": "For a Q6_K head and one token at a time: a bound on every logit from the high 3 bits of the codes, then the exact product of the rows that can still win; the matrix is rearranged in place, with 4 bytes a row beside it. Slower than cuda-strata from 2 tokens on, and slower than a full product where no token stands out",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from compute capability 9.0; no copy of the matrix, but its bytes are rearranged, so whatever else reads it must know the layout; 4 bytes a row beside it, room for the rows to fill up a multiple of 16, and while it is rearranged at least 64 rows' bytes more",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "From tr-infer (MIT), crates/tr-model/src/cuda/ig_split_head.cuh, with q8_split_head.cuh and pdl.cuh beside it, at commit d73411b69. The strips of 16 rows, the split of a code into 3 and 3 bits, both bounds and their margins and the five kernels are from there. Changed: the scales lie in each tile of 64 rows, not in sections of their own, so that a tile takes the place of its rows and the matrix is rearranged in place from GGUF's bytes; the activations come as 8-bit codes instead of float32; the list of forbidden tokens, the scaling of logits, the check for values that are not finite, the activations of two scales and the kernel for all logits are gone; the lookup of embeddings has no norm. Fixed: there a row's product is its estimate plus the product of its low bits, two sums that cancel in a row of mostly zero weights, and the wrong row could win (by 2.6e-6 of sum |w| |x| in the tests, where 1e-6 is allowed); here that sum, with a margin for its rounding, only rules rows out, and the rest are multiplied with all 6 bits at once. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "argmax": {
+      "type": {
+        "values": [
+          14
+        ]
+      },
+      "k": {
+        "multiple_of": 256
+      }
+    }
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "name": "cuda-joined-step",
+  "summary": "Convolution, recurrence, norm and gate of a decoding step in one kernel, for any number of sequences. Little faster than separate kernels for one token of one sequence, unless they are in a chain; slower from 3 tokens of one sequence on",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 7.0 or later; dependent launch is used from 9.0",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "From tr-infer (MIT), crates/tr-model/src/cuda/decoder_block.cuh at commit d73411b69: gdn_decode_fused (here heads_kernel) and gdn_decode_fused_s4 (quarters_kernel), with the choice between them of nvfp4_resident_block.cuh. Changed: the state is [key][value] and not split into 16 columns; the output is float32 only, without the 8-bit formats, and nothing is rounded to bfloat16 on the way; the gate is SiLU only and the norm of queries and keys is 1 / sqrt(sum + eps) only; early launch is the caller's choice; the counters are in memory of the caller. The numbers are the same bits as there except for the factor 1 / sqrt(128), which is a constant here and the last bit off in the kernels there. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "step": {
+      "dk": {
+        "values": [
+          128
+        ]
+      },
+      "dv": {
+        "values": [
+          128
+        ]
+      },
+      "taps": {
+        "values": [
+          4
+        ]
+      }
+    }
+  }
+}

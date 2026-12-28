@@ -1,0 +1,20 @@
+{
+  "name": "cpu-avx512-step",
+  "summary": "The joined step on one thread, a key head at a time in blocks of up to 16 tokens, AVX-512F intrinsics; any sizes, 2 to 8 taps. No faster than the separate calls at one token, 6 to 9% at 4 to 8",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "put together for this repository from cpu-avx512 beside it (the recurrence, after gdn_block16_wy_avx512 of tr-infer), the convolution by channels, the exponential and SiLU of short-convolution/impl/cpu-tr-infer, and the norm and gate after gdn_gated_rmsnorm_avx512 (crates/tr-kernels/src/gdn.rs in tr-infer at commit d73411b69, MIT). tr-infer has no joined step for CPUs. New: the order, one key head at a time through all parts; the gates; the sums of squares in float64. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "step": {
+      "taps": {
+        "min": 2,
+        "max": 8
+      }
+    }
+  }
+}

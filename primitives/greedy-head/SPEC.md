@@ -121,3 +121,27 @@ With `peak` 0 there is no planted winner and a bound rules out little. That is t
 `min_p` 0.05 at temperature 1, and the tokens have 3, 1.5, 6 and 0.3 in turn. At `peak` 0.4 only the winner is that close. At 0.15 and 0 it
 depends on the token: from one row to nearly all of them, which is more than `most`. Measure with your model's own
 hidden states before you rely on a time.
+
+For `argmax` with `Q6_K` there are two CUDA kernels, and which is faster depends on that and on the number of tokens. Microseconds on an RTX PRO 6000
+Blackwell Max-Q, `n` 248,320 and `k` 2,048; the last column is `mul_q8` of the [block-quantized matrix product](../quantized-matmul/SPEC.md)'s
+`cuda-codes` and an argmax over all logits:
+
+| `m` | `peak` | `cuda-strips-split` | `cuda-strata` | full product |
+|---|---|---|---|---|
+| 1 | 0.4 | 169 | 222 | 327 |
+| 1 | 0.2 | 196 | 223 | 328 |
+| 1 | 0.15 | 426 | 245 | 328 |
+| 1 | 0 | 429 | 368 | 329 |
+| 2 | 0.4 | 345 | 230 | 349 |
+| 8 | 0.4 | 1390 | 249 | 529 |
+
+`cuda-strips-split` takes tokens one after the other. It pays for a single token whose winner stands out, or where memory is short: it keeps 4 bytes
+a row (1 MB here) beside the matrix, `cuda-strata` a copy of 4.5 bits a weight (286 MB). Rearranging this matrix (417 MB) takes 12 ms with 7 MB of
+memory for the time being, and 62 ms with 0.1 MB.
+
+## Splitting a code in two
+
+A kernel that adds up the high bits' part of a product and the low bits' part each for itself gets two sums that may be much larger than the product.
+In a row of mostly zero weights they cancel, and what is left is mostly their rounding errors. Such sums may rule a row out, with a margin
+for the rounding, but may not decide between two rows. `data` 8 (SPARSE) in [`cases.py`](cases.py) tests this. In `data` 6 and 9 (LOW and LOW3) the winner's
+lead is all in its low 2 or 3 bits; with 9 it lies on the bound, so a bound that is only a little too small loses it.

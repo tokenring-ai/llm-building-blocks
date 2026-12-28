@@ -18,7 +18,7 @@ BOUNDS = {"argmax": {"row": 1e-6}, "argmax_f32": {"row": 1e-6}}
 BOUNDS["within_f32"] = {"count": 1e-6, "row": 1e-6, "logit": 1e-6}
 BENCH_PARAMS = ("m", "type", "n", "k", "peak", "gap", "most")
 
-NORMAL, COPIES, NEAR, NEGATIVE, WILD, END, LOW, CLOSE = range(8)  # the parameter `data`
+NORMAL, COPIES, NEAR, NEGATIVE, WILD, END, LOW, CLOSE, SPARSE, LOW3 = range(10)  # the parameter `data`
 
 
 def pack(type, q, d, sc, mn, dmin):
@@ -69,17 +69,18 @@ def low_bits(p, rng):
     """Rows that a bound from the codes' highest 4 bits puts in the wrong order or cannot tell apart. The columns' signs aside, a code
     is `base`, a multiple of 2^b, plus something, b being the bits below the highest 4.
     LOW: a token's winner has 2^b - 1 more than `base` everywhere; another row has 2^b more in most columns and nothing in the rest.
-    That one's highest bits are larger, its product is smaller. CLOSE: all rows have 0 to 2^b - 1 more, and one row the most everywhere."""
+    That one's highest bits are larger, its product is smaller. LOW3 (Q6_K) is the same with b = 3, for a bound from the highest 3 bits: the winner
+    lies on the bound. CLOSE: all rows have 0 to 2^b - 1 more, and one row the most everywhere."""
     m, n, k, type = p["m"], p["n"], p["k"], p["type"]
-    step = {Q8_0: 16, Q4_K: 1, Q5_K: 2, Q6_K: 4}[type]
+    low, step = p["data"] in (LOW, LOW3), 8 if p["data"] == LOW3 else {Q8_0: 16, Q4_K: 1, Q5_K: 2, Q6_K: 4}[type]
     most, base = max(step - 1, 1), CENTRE[type] + {Q8_0: 16, Q4_K: 4, Q5_K: 8, Q6_K: 16}[type]
     sign = np.where(rng.integers(0, 2, (m, k)) == 0, -1, 1)
-    if p["data"] == LOW:
+    if low:
         sign[0] = 1  # a bound that is off by a share of the sum of x shows only where that sum is large
     x = rng.uniform(0.9, 1, (m, k))
     mirror = lambda code, s: np.where(s > 0, code, 2 * CENTRE[type] - 1 - code)
-    if p["data"] == LOW:
-        more = np.where(np.arange(k) % 20 < {Q8_0: 18, Q5_K: 9, Q6_K: 14}[type], step, 0)
+    if low:
+        more = np.where(np.arange(k) % 20 < (17 if step == 8 else {Q8_0: 18, Q5_K: 9, Q6_K: 14}[type]), step, 0)
         q = rng.integers(CENTRE[type] - step, CENTRE[type] + step, (n, k))
         rows = rng.permutation(np.arange(1, n - 1))
         winner, other = np.r_[n - 1, 0, rows][:m], rows[-m:]
@@ -97,6 +98,35 @@ def low_bits(p, rng):
     d = np.full(count, 0.02 / WIDTH[type] / (1 if type == Q8_0 else 32))
     W = pack(type, q.reshape(count, columns), d, full(32, 16 if type == Q6_K else 8), full(32, 8), d * CENTRE[type])
     return x * sign, W.reshape(n, -1)
+
+
+def codes(x):
+    """[m][k] -> 8-bit codes for every 32 columns, with a float16 scale."""
+    x = x.reshape(-1, 32)
+    d = (abs(x).max(axis=1) / 127).astype(np.float16)
+    return np.clip(np.rint(x / d.astype(np.float64)[:, None]), -127, 127).astype(np.int8), d
+
+
+def sparse(p, rng):
+    """Rows with 4 weights that are not zero, whose products with the first token lie as close together as a few units of 1e-6 of the largest.
+    A kernel that takes a weight as the sum of two larger numbers and adds each up for itself loses the order: both sums are large, not their total."""
+    m, n, k, type = p["m"], p["n"], p["k"], p["type"]
+    x = rng.uniform(0.5, 1, (m, k)) * np.where(rng.integers(0, 2, (m, k)) == 0, -1, 1)
+    q, d = codes(x[:1])
+    exact = (q * d.astype(np.float64)[:, None]).reshape(-1)
+    many = 100 * n
+    at = rng.permuted(np.tile(np.arange(0, k, k // 4), (many, 1)), axis=1) + rng.integers(0, k // 4, (many, 4))
+    size = rng.integers(1, 4, (many, 4)) * np.where(exact[at] < 0, -1, 1)
+    y = (exact[at] * size).sum(axis=1)
+    order = np.argsort(-y, kind="stable")
+    rows = rng.permutation(order[many // 2 : many // 2 + n])  # where they lie closest; nothing above them is in the matrix
+    w = np.full((n, k), CENTRE[type])
+    w[np.arange(n)[:, None], at[rows]] += size[rows]
+    columns = REF["BLOCK"][type][0]
+    count = n * k // columns
+    scale = np.full(count, 0.02 / WIDTH[type] / (1 if type == Q8_0 else 32))
+    full = lambda width: np.full((count, width), 32)
+    return x, pack(type, w.reshape(count, columns), scale, full(16 if type == Q6_K else 8), full(8), scale * CENTRE[type]).reshape(n, -1)
 
 
 def bf16(w):
@@ -224,12 +254,11 @@ def tensors(op, p, rng):
         x[:] = x[0]
         away = blocks(type, -(0.5 * x[0] + 0.8 * rng.normal(0, 1, (min(n, 64), k))).reshape(-1, columns), rng)
         W = away.reshape(-1, W.shape[1])[rng.integers(0, min(n, 64), n)]
-    if data in (LOW, CLOSE):
+    if data in (LOW, CLOSE, LOW3):
         x, W = low_bits(p, rng)
-    # 8-bit codes for every 32 columns, with a float16 scale
-    x = x.reshape(-1, 32)
-    d = (abs(x).max(axis=1) / 127).astype(np.float16)
-    q = np.clip(np.rint(x / d.astype(np.float64)[:, None]), -127, 127).astype(np.int8)
+    if data == SPARSE:
+        x, W = sparse(p, rng)
+    q, d = codes(x)
     if data == WILD and m > 2:
         q.reshape(m, k)[m // 2] = 0  # a token that is all zero: every row ties
         d.reshape(m, -1)[m // 2] = 0
@@ -323,9 +352,12 @@ TESTS = (
     + [case(t, 5003, 1024, m, WILD, 0.0) for t in TYPES for m in (18, 40)]
     # the winner's lead is in the bits below the highest 4
     + [case(t, n, k, m, LOW, 0.0) for t in (Q8_0, Q5_K, Q6_K) for n, k, m in ((5, 256, 1), (65, 1024, 2), (200, 2560, 5), (3001, 1024, 16))]
+    + [case(Q6_K, n, k, m, LOW3, 0.0) for n, k, m in ((5, 256, 1), (65, 1024, 2), (200, 2560, 5), (3001, 1024, 16))]
     # every row can win: the winner is anywhere in the list of rows that are left
     + [case(t, n, 256, 1, CLOSE, 0.0) for t in TYPES for n in range(33, 73)]
     + [case(t, n, 1024, m, CLOSE, 0.0) for t in TYPES for n in (100, 2100) for m in (1, 3)]
+    # nearly all weights are zero
+    + [case(t, n, k, m, SPARSE, 0.0) for t in TYPES for n, k, m in ((40, 256, 1), (3001, 1024, 2), (5003, 4096, 5))]
     # float32 activations and BF16 weights
     + [case(BF16, n, k, m) for n, k, m in SHAPES + ((64, 1152, 2), (129, 896, 5), (300, 4096, 6), (300, 5120, 7), (131072 + 5, 2048, 16))]
     + [case(BF16, 5003, 1024, m, data) for data in (COPIES, NEAR, NEGATIVE, WILD, END) for m in (1, 7, 16)]
