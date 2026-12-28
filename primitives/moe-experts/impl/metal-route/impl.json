@@ -1,0 +1,14 @@
+{
+  "name": "metal-route",
+  "summary": "Routing with all four scores, and picks from a table by token: a threadgroup for each token whose simdgroups sort 64 experts each, or one simdgroup for a token, all in registers",
+  "backend": "metal",
+  "requires": "an Apple GPU with simdgroups of 32 and macOS 14 (tested on an M5 Ultra only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The scores, the bias in the logits and the table are those of tr-infer's moe_route_scored (crates/tr-model/src/metal/expert_routing.metal at d73411b69, MIT) and ml5_route_sigmoid (wide_res_ml5.metal). The form with a simdgroup for each token follows its moe_route_sigmoid_small (legacy.metal), for up to 1024 experts instead of 64. The sort is ported from its CUDA kernel resident_route_pick (cuda/hc_small.cuh, MIT), as in moe-experts/cuda-route. Changed: sums keep their rounding errors, and exp is the one of moe-experts/metal-grouped in this repository. The square root of the softplus is computed another way: tr-infer's ln(1 + exp(x)) loses the scores of negative logits in float32 and does not meet this specification. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "route": {"score": {"values": [0, 1, 2, 3]}, "n": {"max": 1024}},
+    "route_table": {"score": {"values": [1, 2]}, "n": {"max": 1024}}
+  }
+}

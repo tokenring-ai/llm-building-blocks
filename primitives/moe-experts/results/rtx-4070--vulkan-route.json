@@ -1,0 +1,216 @@
+{
+ "implementation": "vulkan-route",
+ "source_sha256": "dfa7defd6bd28728e14d235de7d3b1f727d16d1b3ccfcd1be217696912a5dd16",
+ "date": "2026-12-28",
+ "hardware": {
+  "gpu": "NVIDIA GeForce RTX 4070",
+  "driver": "NVIDIA 615.71.10"
+ },
+ "largest_error": {
+  "route": {
+   "idx": 9.618079586983006e-08,
+   "weight": 1.4111842549618715e-07
+  },
+  "route_table": {
+   "idx": 0.0,
+   "weight": 1.5895856823619268e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "route",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "score": 0
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.213,
+   "min_us": 5.182,
+   "max_us": 5.323
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 16,
+    "n": 128,
+    "k": 8,
+    "score": 0
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.218,
+   "min_us": 5.188,
+   "max_us": 5.316
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 256,
+    "n": 128,
+    "k": 8,
+    "score": 0
+   },
+   "calls_per_batch": 4096,
+   "median_us": 6.094,
+   "min_us": 6.022,
+   "max_us": 6.137
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 1,
+    "n": 256,
+    "k": 8,
+    "score": 1
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.583,
+   "min_us": 5.453,
+   "max_us": 5.653
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 16,
+    "n": 256,
+    "k": 8,
+    "score": 1
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.791,
+   "min_us": 5.699,
+   "max_us": 5.884
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 256,
+    "n": 256,
+    "k": 8,
+    "score": 1
+   },
+   "calls_per_batch": 4096,
+   "median_us": 7.081,
+   "min_us": 7.042,
+   "max_us": 7.112
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 1,
+    "n": 384,
+    "k": 6,
+    "score": 2
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.749,
+   "min_us": 5.584,
+   "max_us": 5.879
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 16,
+    "n": 384,
+    "k": 6,
+    "score": 2
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.859,
+   "min_us": 5.825,
+   "max_us": 5.888
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 256,
+    "n": 384,
+    "k": 6,
+    "score": 2
+   },
+   "calls_per_batch": 4096,
+   "median_us": 7.382,
+   "min_us": 7.27,
+   "max_us": 7.424
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 1,
+    "n": 512,
+    "k": 10,
+    "score": 3
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.612,
+   "min_us": 5.547,
+   "max_us": 5.666
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 16,
+    "n": 512,
+    "k": 10,
+    "score": 3
+   },
+   "calls_per_batch": 4096,
+   "median_us": 5.717,
+   "min_us": 5.638,
+   "max_us": 5.834
+  },
+  {
+   "op": "route",
+   "params": {
+    "m": 256,
+    "n": 512,
+    "k": 10,
+    "score": 3
+   },
+   "calls_per_batch": 4096,
+   "median_us": 8.889,
+   "min_us": 8.879,
+   "max_us": 8.961
+  },
+  {
+   "op": "route_table",
+   "params": {
+    "m": 1,
+    "n": 384,
+    "k": 6,
+    "score": 2
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.904,
+   "min_us": 3.894,
+   "max_us": 3.921
+  },
+  {
+   "op": "route_table",
+   "params": {
+    "m": 16,
+    "n": 384,
+    "k": 6,
+    "score": 2
+   },
+   "calls_per_batch": 8192,
+   "median_us": 3.923,
+   "min_us": 3.909,
+   "max_us": 4.016
+  },
+  {
+   "op": "route_table",
+   "params": {
+    "m": 256,
+    "n": 384,
+    "k": 6,
+    "score": 2
+   },
+   "calls_per_batch": 8192,
+   "median_us": 4.054,
+   "min_us": 4.035,
+   "max_us": 4.138
+  }
+ ]
+}

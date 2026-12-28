@@ -1,0 +1,14 @@
+{
+  "name": "rocm-route",
+  "summary": "Routing with all four scores, and picks from a table by token: a workgroup for each token whose waves sort 64 experts each, or, for many tokens, one wave for a token, all in registers",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The form with a wave for each token follows tr-infer's route_topk_m_wave and route_sigmoid_m_wave (crates/tr-model/src/hip/kernels.hip at d73411b69, MIT) by way of moe-experts/rocm-grouped in this repository, whose shuffles without shared memory it has. The sort is ported from tr-infer's CUDA kernel resident_route_pick (cuda/hc_small.cuh, MIT), as in moe-experts/cuda-route; tr-infer has none for ROCm. route_table computes what its k_route does (hip/expert_routing.hip), which scores all experts; this reads only the logits of the picks. The square root of the softplus is computed another way: tr-infer's ln(1 + exp(x)) loses the scores of negative logits in float32 and does not meet this specification. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "route": {"score": {"values": [0, 1, 2, 3]}, "n": {"max": 1024}},
+    "route_table": {"score": {"values": [1, 2]}, "n": {"max": 1024}}
+  }
+}

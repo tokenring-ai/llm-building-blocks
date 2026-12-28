@@ -8,7 +8,7 @@ import statistics
 import numpy as np
 
 REF = runpy.run_path(str(pathlib.Path(__file__).with_name("reference.py")))
-SOFTMAX, SIGMOID = REF["SOFTMAX"], REF["SIGMOID"]
+SOFTMAX, SIGMOID, SQRT_SOFTPLUS, SIGMOID_LOGIT_BIAS = (REF[name] for name in ("SOFTMAX", "SIGMOID", "SQRT_SOFTPLUS", "SIGMOID_LOGIT_BIAS"))
 Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL = 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20
 BF16, NVFP4, FP8_EXPERT, FP8_ROW, FP8_BLOCK, MXFP4 = (REF[name] for name in ("BF16", "NVFP4", "FP8_EXPERT", "FP8_ROW", "FP8_BLOCK", "MXFP4"))
 FP8 = (FP8_EXPERT, FP8_ROW, FP8_BLOCK)
@@ -40,6 +40,7 @@ BLOCKS = {
 # step: idx and weight in the units of step_errors, where the rounding of the logits counts (below); y as in experts.
 BOUNDS = {
     "route": {"idx": 4e-7, "weight": 3e-7},
+    "route_table": {"idx": 0, "weight": 3e-7},
     "experts": {"y": 3e-6},
     "experts_quant": {"y": 3e-7},
     "experts_f16": {"y": 2e-6},
@@ -52,7 +53,7 @@ BENCH_PARAMS = ("m", "n", "k", "h", "ffn", "type", "bits", "group", "act", "scor
 TINY = float(np.finfo(np.float32).tiny)
 
 # The parameter `data`: how the inputs are drawn.
-RANDOM, TIES, NEAR_TIES, ALL_EQUAL, WIDE, SATURATED, SMALL, RULED_OUT = range(8)  # of route: the logits
+RANDOM, TIES, NEAR_TIES, ALL_EQUAL, WIDE, SATURATED, SMALL, RULED_OUT, LOW, ZEROS = range(10)  # of route and route_table: the logits
 ROUTED, SAME, LADDER, ABSENT, REPEATED = range(5)  # of experts: which expert each token takes
 TWINS, NEIGHBOURS = 5, 6  # of step, beside ROUTED, SAME and LADDER: pairs of equal experts, and of almost equal ones
 
@@ -268,9 +269,23 @@ def router(p, t, rng):
     return r
 
 
+def table(p, rng):
+    """The inputs of route_table beside the logits. With `past` some tokens are not in the table, the largest and smallest int32 among them."""
+    m, n, k, rows = p["m"], p["n"], p["k"], p["rows"]
+    experts = np.argsort(rng.random((rows, n)), axis=1)[:, :k] if rows * n < 1e6 else (rng.integers(0, n, (rows, 1)) + np.arange(k) * 7) % n
+    if p["repeated"]:
+        experts[:, -1] = experts[:, 0]
+    tokens = rng.integers(0, rows, m)
+    tokens[0], tokens[-1] = 0, rows - 1
+    if p["past"]:
+        tokens = np.where(rng.random(m) < 0.4, rng.choice([rows, rows + 1, -1, -rows, 2**31 - 1, -(2**31)], m), tokens)
+        tokens[m // 2] = rows
+    return {"table": experts.astype(np.int32), "tokens": tokens.astype(np.int32)}
+
+
 def tensors(op, p, rng):
     m, n, k = p["m"], p["n"], p["k"]
-    if op == "route":
+    if op in ("route", "route_table"):
         data = p["data"]
         logits = rng.normal(0, 1.5, (m, n)) + rng.normal(-1, 1, n)
         if data == TIES:
@@ -286,12 +301,20 @@ def tensors(op, p, rng):
             logits = rng.uniform(14, 40, (m, n))
         elif data == SMALL:  # sigmoids as small as DeepSeek's epsilon
             logits = rng.normal(-47, 3, (m, n))
+        elif data == LOW:  # where 1 + exp(logit), rounded to float32, has lost most of exp(logit)
+            logits = rng.normal(-9, 3, (m, n))
+        elif data == ZEROS:  # of either sign: they are equal
+            logits = rng.choice([0.0, -0.0, -1.0], (m, n))
         elif data == RULED_OUT:  # all but k to n experts of each token, as a choice of groups would do it
             keep = np.argsort(rng.random((m, n)), axis=1) < rng.integers(k, n + 1, (m, 1))
             logits = np.where(keep, logits, -np.inf)
+        if op == "route_table":
+            return {"logits": logits.astype(np.float32), **table(p, rng)}
         bias = rng.normal(0, 0.3 if data == RULED_OUT else 0.05, n) if p["biased"] else np.zeros(n)
         if p["biased"] and data in (TIES, ALL_EQUAL):
             bias = rng.integers(0, 2, n) * 0.25
+        if data == ZEROS:
+            bias = rng.choice([0.0, -0.0, -0.25], n)
         return {"logits": logits.astype(np.float32), "bias": bias.astype(np.float32)}
 
     h, ffn, type, spread = p["h"], p["ffn"], p["type"], p["spread"]
@@ -329,6 +352,14 @@ def relative(got, want):
     return float((np.linalg.norm(got - want, axis=1) / np.maximum(np.linalg.norm(want, axis=1), TINY)).max())
 
 
+def table_weight_error(p, t, got, want):
+    """The table may name experts whose scores all vanish in float32, so what a score of TINY more or less would do is no error."""
+    idx, y = np.maximum(want["idx"], 0).astype(np.int64), want["weight"]
+    total = np.take_along_axis(REF["scores"](p, t["logits"].astype(np.float64)), idx, axis=1).sum(axis=1, keepdims=True) + p["eps"]
+    off = np.where(want["idx"] >= 0, p["scale"] * TINY / (total if p["norm"] else 1), 0)
+    return relative(np.maximum(abs(got.astype(np.float64) - y) - off, 0) + y, y)
+
+
 def errors(op, p, inputs, got, want):
     if op == "experts":
         return {"y": relative(got["y"], want["y"])}
@@ -342,13 +373,16 @@ def errors(op, p, inputs, got, want):
         return {"y": fp4x2_error(p, inputs, got["y"])}
     if op == "experts_mxfp8":
         return {"y": mxfp8_error(p, inputs, got["y"])}
+    if op == "route_table":
+        return {"idx": float((got["idx"] != want["idx"]).mean(axis=1).max()), "weight": table_weight_error(p, inputs, got["weight"], want)}
     logits, bias, idx = inputs["logits"].astype(np.float64), inputs["bias"].astype(np.float64), got["idx"]
     score = REF["scores"](p, logits)
     if not all(choice_ok(p["n"], *row) for row in zip(idx, logits)):
         return {"idx": float("inf"), "weight": float("inf")}
+    ranked = np.where(logits > -np.inf, logits, 0) if p["score"] == SIGMOID_LOGIT_BIAS else score
     # the weights are judged for the experts chosen, so that a near-tie taken the other way is no error of theirs
     return {
-        "idx": max(choice_error(i, s, bias, l) for i, s, l in zip(idx, score, logits)),
+        "idx": max(choice_error(i, s, bias, l) for i, s, l in zip(idx, ranked, logits)),
         "weight": relative(got["weight"], REF["weights"](p, score, idx)),
     }
 
@@ -571,9 +605,10 @@ def choice_ok(n, idx, logits):
 
 
 def choice_error(idx, score, bias, logits):
-    """How far one token's picks are from the k best in descending order, in units of score + |bias|.
+    """How far one token's picks are from the k best in descending order, in units of |score| + |bias|. For
+    SIGMOID_LOGIT_BIAS `score` is the logit, to which the bias is added there.
     Below float32's smallest normal number nothing is told apart."""
-    choice, unit = score + bias, np.maximum(score + abs(bias), TINY)
+    choice, unit = score + bias, np.maximum(abs(score) + abs(bias), TINY)
     idx = idx.astype(np.int64)
     # Each pick against every expert that comes after it in the order: later picks, then those left out.
     left = logits > -np.inf
@@ -645,9 +680,23 @@ VERDICTS = (
 )
 
 
+# The same for the other two scores.
+MORE_VERDICTS = (
+    (SQRT_SOFTPLUS, [0, 2, 1, -1], [0, 0, 0, 0], [1, 2], True),
+    (SQRT_SOFTPLUS, [0, 2, 1, -1], [0, 0, 0, 2], [3, 1], True),  # the bias decides
+    (SQRT_SOFTPLUS, [30, 40, 30, 0], [0, 0, 0, 0], [0, 1], False),  # this score does not saturate
+    (SQRT_SOFTPLUS, [-88, -95, -89, -99], [0, 0, 0, 0], [2, 0], False),  # nor vanish where exp(logit) does
+    (SIGMOID_LOGIT_BIAS, [30, 40, 30, 0], [0, 0, 0, 0], [0, 1], False),  # nor is a logit rounded to 1
+    (SIGMOID_LOGIT_BIAS, [0, 2, 1, -1], [0, 0, 0, 0.5], [1, 2], True),  # with 0.5 on the sigmoid 3 and 1 would be right
+    (SIGMOID_LOGIT_BIAS, [0, 2, 1, -1], [0, 0, 0, 0.5], [1, 3], False),
+    (SIGMOID_LOGIT_BIAS, [0, 1, -np.inf, -1], [0, 0, 9, 0], [1, 0], True),
+    (SIGMOID_LOGIT_BIAS, [0, 1, -np.inf, -1], [0, 0, 9, 0], [2, 1], False),
+)
+
+
 def check_errors():
-    p = {"m": 1, "n": 4, "k": 2, "score": SIGMOID, "norm": 1, "eps": 0.0, "scale": 1.0}
-    for logits, bias, idx, right in VERDICTS:
+    p = {"m": 1, "n": 4, "k": 2, "norm": 1, "eps": 0.0, "scale": 1.0}
+    for p["score"], logits, bias, idx, right in [(SIGMOID, *v) for v in VERDICTS] + list(MORE_VERDICTS):
         t = {"logits": np.array([logits], np.float32), "bias": np.array(bias, np.float32)}
         idx = np.array([idx], np.int32)
         weight = REF["weights"](p, REF["scores"](p, t["logits"].astype(np.float64)), np.clip(idx, 0, 3))
@@ -692,6 +741,11 @@ def route(m, n, k, score=SOFTMAX, data=RANDOM, **p):
     return "route", {"m": m, "n": n, "k": k, "score": score, **{**default, **p}, "data": data}
 
 
+def route_table(m, n, k, rows, score=SQRT_SOFTPLUS, data=RANDOM, **p):
+    default = {"norm": 1, "eps": 1e-20, "scale": 1.5, "past": 0, "repeated": 0}
+    return "route_table", {"m": m, "n": n, "k": k, "rows": rows, "score": score, **{**default, **p}, "data": data}
+
+
 def experts(type, m, n, k, h, ffn, data=ROUTED, spread=1.0, peak=100.0):
     """`type` may be a layout of integers: type, bits, columns a scale (0: all), type of the scales, zero points or not."""
     p = {"m": m, "n": n, "k": k, "h": h, "ffn": ffn, "data": data, "spread": spread, "peak": peak}
@@ -731,6 +785,7 @@ def experts_f16(*args, **p):
     return "experts_f16", experts(*args, **p)[1]
 
 
+LATER_SCORES = (SQRT_SOFTPLUS, SIGMOID_LOGIT_BIAS)
 NARROW = {Q8_0: (96, 64), Q4_K: (256, 256)}
 LATER = (NVFP4, BF16)
 GGUF_F16 = (Q8_0, Q4_K, Q5_K, Q6_K)  # of experts_f16
@@ -821,6 +876,20 @@ TESTS = (
     + [route(9, 60, k, s, d) for s in (SOFTMAX, SIGMOID) for d in range(1, 8) for k in (1, 8, 60)]
     + [route(9, 60, 8, s, d, biased=1 - s) for s in (SOFTMAX, SIGMOID) for d in (*range(6), RULED_OUT)]
     + [route(9, 60, 8, s, norm=0) for s in (SOFTMAX, SIGMOID)]
+    # the two scores that came later: the same, and logits so low that a rounded 1 + exp(logit) is no use
+    + [route(m, n, k, s) for s in LATER_SCORES
+       for m, n, k in ((1, 1, 1), (3, 2, 1), (2, 8, 2), (5, 15, 15), (4, 16, 3), (3, 17, 16), (7, 33, 32), (65, 64, 8), (1, 384, 6), (257, 160, 6), (9, 512, 10), (2, 384, 384), (3, 1024, 40), (20, 1000, 1000))]
+    + [route(9, 60, k, s, d) for s in LATER_SCORES for d in range(1, 10) for k in (1, 8, 60)]
+    + [route(9, 60, 8, s, d, biased=0) for s in LATER_SCORES for d in range(9)]
+    + [route(9, 60, 8, s, norm=0) for s in LATER_SCORES]
+    # the same in a pool so large that an implementation may take another way
+    + [route(9, 300, 8, s, d) for s in (SOFTMAX, SIGMOID, *LATER_SCORES) for d in range(1, 10)]
+    # picks from a table
+    + [route_table(m, n, k, r) for m, n, k, r in ((1, 1, 1, 1), (3, 2, 1, 5), (5, 15, 15, 7), (7, 33, 32, 100), (65, 384, 6, 1000), (1, 384, 6, 3000), (257, 160, 6, 40), (3, 1024, 40, 9), (20, 1000, 1000, 3))]
+    + [route_table(9, 60, k, 50, s, d) for s in (SIGMOID, SQRT_SOFTPLUS) for d in range(9) for k in (1, 8)]
+    + [route_table(m, 60, 8, r, s, past=1) for s in (SIGMOID, SQRT_SOFTPLUS) for m, r in ((1, 50), (9, 1), (90, 50))]
+    + [route_table(9, 60, 8, 50, s, norm=0, past=1) for s in (SIGMOID, SQRT_SOFTPLUS)]
+    + [route_table(9, 60, 8, 50, s, repeated=1) for s in (SIGMOID, SQRT_SOFTPLUS)]
     # narrow and odd sizes; k = n; one token
     + [experts(Q8_0, m, n, k, h, f) for h, f in ((32, 32), (96, 160), (1056, 32), (288, 544)) for m, n, k in ((1, 1, 1), (1, 5, 5), (3, 6, 2), (40, 7, 3))]
     + [experts(Q4_K, m, n, k, h, f) for h, f in ((256, 256), (768, 512), (256, 1280)) for m, n, k in ((1, 1, 1), (1, 5, 5), (3, 6, 2), (40, 7, 3))]
@@ -930,6 +999,9 @@ TESTS = (
 BENCH = (
     [route(m, 128, 8) for m in (1, 16, 256)]
     + [route(m, 256, 8, SIGMOID) for m in (1, 16, 256)]
+    + [route(m, 384, 6, SQRT_SOFTPLUS, scale=1.5) for m in (1, 16, 256)]
+    + [route(m, 512, 10, SIGMOID_LOGIT_BIAS, eps=0.0, scale=3.16) for m in (1, 16, 256)]
+    + [route_table(m, 384, 6, 129280) for m in (1, 16, 256)]
     + [experts(t, m, **QWEN3_30B) for t in (Q4_K, Q8_0) for m in (1, 16, 256)]
     + [experts(Q4_K, m, **DEEPSEEK_V3) for m in (1, 2, 32)]
     + [experts(t, m, **QWEN3_30B) for t in (*LATER, Q6_K, Q4_0, IQ4_NL) for m in (1, 16, 256)]

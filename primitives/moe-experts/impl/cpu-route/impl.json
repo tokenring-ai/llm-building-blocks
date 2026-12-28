@@ -1,0 +1,14 @@
+{
+  "name": "cpu-route",
+  "summary": "Routing with all four scores, and picks from a table by token, on one thread: 16 experts at a time, the picks found by counting instead of one after another; slower than cpu-avx512 for a single repeated token with 128 experts",
+  "backend": "cpu",
+  "requires": "x86-64 with AVX-512F",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository; what it computes is that of tr-infer's router (crates/tr-kernels/src/router.rs at d73411b69, MIT: route_topk, route_sigmoid_noaux, route_sigmoid_noaux_logit_bias, route_sqrt_softplus, weight_selected_scores), which is scalar and sorts; no code is from there. The exponential is that of moe-experts/cpu-avx512 in this repository (MIT). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "route": {"score": {"values": [0, 1, 2, 3]}},
+    "route_table": {"score": {"values": [1, 2]}}
+  }
+}

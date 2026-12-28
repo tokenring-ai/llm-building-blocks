@@ -8,6 +8,9 @@ Papers: [DeepSeek-V3](https://arxiv.org/abs/2412.19437), [Qwen3](https://arxiv.o
 This file fixes the exact inference arithmetic. [`reference.py`](reference.py) is the same thing as
 code, in float64, and decides any disagreement.
 
+The reference's `route` with `score` 2 gives the numbers of the routing in DeepSeek-V4.1-Flash's own code, in float64, to 1e-11 (PyTorch's cut-off, above),
+with `score` 3 those of vLLM's Mistral Large 5, to 1e-15, and `route_table` those of SGLang's hash routing.
+
 The reference's `step` gives the numbers of transformers' whole blocks (5.27.1, their source with float64 in the place of
 float32): `Qwen3MoeSparseMoeBlock`, `Qwen2MoeSparseMoeBlock` with its gated shared expert, and `DeepseekV3MoE` with one group and its
 shared expert, to 5e-14, for all four of its types. The reference's `experts` gives the numbers of `Qwen3MoeExperts` of
@@ -28,6 +31,8 @@ the experts of a token (1 to `n`), `h` the hidden size and `ffn` the experts' in
 |---|---|---|
 | `logits` | float32 `[m][n]` | the router's matrix product; finite, or -infinity to rule an expert out |
 | `bias` | float32 `[n]` | added to the scores for the choice only; zeros if the model has none |
+| `table` | int32 `[rows][k]` | `route_table` only: the experts of each token id (`ffn.gate.tid2eid`, `ffn_gate_tid2eid.weight`) |
+| `tokens` | int32 `[m]` | `route_table` only: the tokens' ids, rows of `table` |
 | `idx` | int32 `[m][k]` | the chosen experts |
 | `weight` | float32 `[m][k]` | their weights |
 | `x` | float32 `[m][h]` | hidden states |
@@ -111,8 +116,10 @@ The columns are `h` for `gate` and `up`, `ffn` for `down`; the rows are the othe
 ```
 score 0 (softmax):  s[t][e] = exp(logits[t][e]) / sum over all n experts i of exp(logits[t][i])
 score 1 (sigmoid):  s[t][e] = 1 / (1 + exp(-logits[t][e]))
+score 2 (square root of the softplus):  s[t][e] = sqrt(ln(1 + exp(logits[t][e])))
+score 3 (sigmoid, bias in the logits):  s[t][e] as for score 1
 
-idx[t]       = the k experts with the largest s[t][e] + bias[e], largest first
+idx[t]       = the k experts with the largest s[t][e] + bias[e], largest first; for score 3 the largest logits[t][e] + bias[e]
 w[j]         = s[t][idx[t][j]]                      without the bias
 norm = 1:  w = w / (sum over the k picks of w + eps)
 weight[t][j] = scale * w[j]
@@ -123,6 +130,22 @@ Parameters: `m`, `n`, `k`, `score`, `norm`, `eps`, `scale`.
 An expert whose logit is -infinity is never chosen, whatever its bias. At least `k` logits of a token must be
 finite. NaN and +infinity are not allowed.
 
+**Score 2** is DeepSeek-V4's `F.softplus(logits).sqrt()`.
+
+- **There is no cut-off.** PyTorch and llama.cpp return `v` itself for `softplus(v)` above 20. That is less by 2.1e-9, 1e-10 of the value, which
+  float32 cannot show: with the cut-off or without, an implementation is right. A maximum with 0, which llama.cpp's and other code take before the root, changes nothing.
+- **`ln(1 + exp(v))` as it stands is not good enough in float32** for logits below 0: the sum rounds away what `exp(v)` is there. The
+  weights of picks with logits around -9 are then off by up to 7e-4, and below -17 they are 0. PyTorch and llama.cpp use `log1p`.
+- `exp(v)` leaves float32's range at -87, but the score is about `exp(v / 2)`, which does so at -174. Scores are right down to there. The implementations here compute, with
+  `h = exp(-|v| / 2)` and `t = h * h`,
+
+  ```
+  s = sqrt(v + ln(1 + t))  for v > 0        s = h * sqrt(ln(1 + t) / t)  otherwise
+  ```
+
+**Score 3** ranks by a sum of logits: the weights are those of the sigmoid of the logit alone. Experts whose sigmoids both round to 1 are still
+told apart, so ranking by `sigmoid(logits + bias)` in float32 is wrong, although the sigmoid is monotonic.
+
 **Ties.** Two experts of a token with equal logits and equal biases are equal: the lower index comes
 first, and is the one chosen if there is room for one. Every implementation can keep this rule, because
 equal inputs give equal scores. Where the inputs differ but the sums `s + bias` are closer than
@@ -132,6 +155,26 @@ either choice.
 A softmax is taken from the logits less their maximum, so logits of any finite size are fine. A score
 below float32's smallest normal number (1.2e-38; a sigmoid's for logits below about -87) may become zero. If all
 `k` scores of a token may be that small, `eps` must not be 0.
+
+### `route_table`: `logits, table, tokens` -> `idx, weight`
+
+DeepSeek-V4's first layers do not choose: the token's id names its experts (hash routing), and the logits only weigh them.
+
+```
+idx[t][j]    = table[tokens[t]][j]
+w[j]         = s[t][idx[t][j]]                      as in route, of score 1 or 2
+norm = 1:  w = w / (sum over the k picks of w + eps)
+weight[t][j] = scale * w[j]
+```
+
+Parameters: `m`, `n`, `k`, `rows`, `score`, `norm`, `eps`, `scale`. It is an operation of its own because it takes other inputs and has no choice to make: only `k` of
+a token's `n` logits are read, and there is no bias.
+
+- **A token that is not in the table**, below 0 or from `rows` on, is an error of the caller. PyTorch and ggml stop there. Kernels cannot, so the token is refused by itself: all its
+  `idx` are -1, which no expert is, and its weights 0. `experts` adds nothing for them, so a caller who cannot rule such tokens out has to look for the -1.
+  Nothing outside the table may be read, and no other row may be taken in its place.
+- The entries of `table` are 0 to `n - 1`. That is not checked here: check a table once, when it is loaded. An expert may come more than once in a row; each counts.
+- `idx` keeps the table's order. Logits are finite, or -infinity, whose score is 0. For very small scores and `eps` the same holds as for `route`.
 
 ### `experts`: `idx, weight, x, gate, up, down` -> `y`
 
@@ -293,7 +336,7 @@ shared 1:     y[t] += shared[t]
 shared 2:     y[t] += sigmoid(shared_gate . x[t]) * shared[t]
 ```
 
-Parameters: those of `route` and `experts`, with `type` 8, 12, 14 or 100 (`Q8_0`, `Q4_K`, `Q6_K`, NVFP4) and without `act`; and `shared`: 0 none, 1
+Parameters: those of `route`, with `score` 0 or 1, and `experts`, with `type` 8, 12, 14 or 100 (`Q8_0`, `Q4_K`, `Q6_K`, NVFP4) and without `act`; and `shared`: 0 none, 1
 added, 2 weighed by a gate first (Qwen2-MoE, Qwen3-Next).
 
 - Nothing is rounded between the steps: `logits` has about float32's precision, summed in any order. It is not an output.
@@ -326,6 +369,8 @@ see the same `x` and are added to `y`. `step` has both, but for the shared exper
 | GLM-4.5 | sigmoid | yes | 1 | 1e-20 | 2.5 | 160 | 8 | 5120 | 1536 |
 | Kimi K2 | sigmoid | yes | 1 | 1e-20 | 2.827 | 384 | 8 | 7168 | 2048 |
 | DeepSeek-V3 | sigmoid | yes | 1 | 1e-20 | 2.5 | 256 | 8 | 7168 | 2048 |
+| DeepSeek-V4.1-Flash | sqrt of softplus | yes | 1 | 1e-20 | 1.5 | 384 | 6 | 5120 | 2304 |
+| Mistral Large 5 | sigmoid | in the logits | 1 | 0 | 3.16 | 512 | 10 | | |
 
 - `norm` is `norm_topk_prob` in the models' configurations. DeepSeek's code does not normalise when
   `k` is 1, whatever that says.
@@ -334,8 +379,11 @@ see the same `x` and are added to `y`. `step` has both, but for the shared exper
   `s + bias`; the 8 experts then come from those. That step is not part of `route`. Do it before, and set the
   logits of the other groups to -infinity. GLM-4.5 and Kimi K2 have one group and need nothing.
 - The order of `idx` is unspecified in DeepSeek's code (`sorted=False`). It does not change `y`.
-- Not covered: other scores (the square root of a softplus, a bias in the logits), experts with other
-  activations than the two of `experts`, and experts with bias vectors.
+- **DeepSeek-V4** chooses in its first layers by `route_table`, where the checkpoint has a table; elsewhere by `route` with `score` 2. The
+  models that see images have a second bias for the tokens of an image (`bias_vl`), which such tokens use in all layers, also in place of the table: route them in a call of their own.
+- **Mistral Large 5** says in its configuration what the bias is added to: `router_bias_space` is `logit` (`score` 3) or `score` (`score` 1).
+  Its code has no epsilon.
+- Not covered: experts with other activations than the two of `experts`, and experts with bias vectors.
 
 ## Accuracy
 
@@ -344,7 +392,7 @@ see the same `x` and are added to `y`. `step` has both, but for the shared exper
 weights are judged for the experts that were chosen. `idx` is judged by `errors()` in
 [`cases.py`](cases.py): it must hold `k` different experts and keep the rule for ties, and no expert may
 come before another, or be chosen over it, whose `s + bias` is larger by more than the bound, in units of
-`s + |bias|`. The bounds are there too.
+`s + |bias|` (for `score` 3 with the logit and its magnitude for `s`). For `route_table` it has to be exactly right. The bounds are there too.
 
 For `step`, `idx` and `weight` are given as the relative error of a logit's sum, of a score and of what follows, one number for all,
 that would explain them (see [`step`](#step-router-bias-x-gate-up-down-shared-shared_gate---idx-weight-y)). In plain float32, with numpy, the test cases have 1.1e-8, 1.7e-7 and, for `y`, 2.8e-6.
@@ -442,6 +490,38 @@ layers in between, so for a single token its time is that of reading from memory
 `experts_quant` exists for its speed on a prompt: the codes of weights and activations go to the
 hardware's narrowest products as they are, 4-bit on some GPUs' tensor cores and 8-bit on a CPU's. `experts_fp4x2` does twice those
 products and needs no calibration.
+
+### Routing alone
+
+`cpu-route`, `cuda-route`, `rocm-route`, `vulkan-route` and `metal-route` have `route` with all four scores and
+`route_table`, and nothing else. The implementations with experts have `route` with scores 0 and 1 and refuse the others.
+Times of one call in microseconds, the medians of alternating runs in one process; the older one is `cuda-grouped`,
+`rocm-grouped`, `vulkan-grouped`, `metal-grouped` or, on the CPU, `cpu-avx512`:
+
+| | `score` 0, n=128 k=8, m=1 / 256: older | new | `score` 1, n=256 k=8, m=1 / 256: older | new |
+|---|--:|--:|--:|--:|
+| RTX PRO 6000 (CUDA) | 5.7 / 5.9 | 2.4 / 2.6 | 5.8 / 6.1 | 3.4 / 3.6 |
+| Radeon 8060S (ROCm) | 5.1 / 5.8 | 4.2 / 4.7 | 5.5 / 6.4 | 4.7 / 6.1 |
+| RTX 4070 (Vulkan) | 6.9 / 7.0 | 5.4 / 6.2 | 7.1 / 7.3 | 5.7 / 7.1 |
+| Radeon 8060S (Vulkan) | 4.0 / 4.4 | 3.0 / 3.4 | 4.9 / 5.7 | 4.7 / 5.0 |
+| M5 Ultra (Metal) | 15.0 / 8.1 | 5.4 / 4.3 | 18.8 / 11.2 | 7.3 / 6.5 |
+| Xeon Max 9470, one thread | 0.25 / 66 | 0.35 / 44 | 0.37 / 93 | 0.24 / 63 |
+
+**On the CPU the new one is slower for a single token with `score` 0 and 128 experts.** That time is of the same token again and
+again, whose branches the processor learns; it varied from 0.22 to 0.39 between runs. With 256 different tokens a token takes 0.17,
+against 0.26 of the older one. The time for `score` 1 and 256 tokens varied too, from 63 to 80.
+
+Two ways to find the picks on a GPU:
+
+- **Sort**: every warp sorts 64 experts in its registers, and one warp then merges the best sixteen of each. Its time hardly grows
+  with `n`, but it takes a warp for every 64 experts.
+- **One after another**: one warp for a token, `k` rounds of a maximum over its lanes. It leaves room for more tokens at once.
+
+On the NVIDIA GPU with CUDA the sort was faster at every size measured. On the others it depends on the number of tokens and
+experts; the limits in the sources are measured on one GPU each.
+
+With `norm`, without a bias and with a negligible `eps`, a softmax needs only the logits of the picks: the sum over all experts
+cancels. The new implementations use that.
 
 ### Blocks or strips
 

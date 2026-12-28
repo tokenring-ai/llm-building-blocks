@@ -5,7 +5,7 @@ import runpy
 
 import numpy as np
 
-SOFTMAX, SIGMOID = 0, 1
+SOFTMAX, SIGMOID, SQRT_SOFTPLUS, SIGMOID_LOGIT_BIAS = range(4)
 
 # `type`: ggml's numbers for GGUF blocks (../quantized-matmul), bfloat16, 100 + `format` of ../float-quant-matmul, and 200 +
 # `format` of ../integer-matmul
@@ -22,10 +22,20 @@ def sigmoid(v):
         return 1 / (1 + np.exp(-v))
 
 
+def softplus(v):
+    """ln(1 + exp(v)), good for every v. Without the cut-off of PyTorch and llama.cpp, v itself above 20: that is off by 1e-10 of it at most."""
+    return np.maximum(v, 0) + np.log1p(np.exp(-abs(v)))
+
+
 def scores(p, logits):
     """[m][n]: every expert's score, before any bias."""
-    if p["score"] == SIGMOID:
+    if p["score"] in (SIGMOID, SIGMOID_LOGIT_BIAS):
         return sigmoid(logits)
+    if p["score"] == SQRT_SOFTPLUS:
+        # sqrt(softplus(v)), with exp(v / 2) taken out below 0, so that it does not vanish before the score does
+        t = np.exp(-abs(logits))
+        ratio = np.divide(np.log1p(t), t, out=np.ones_like(t), where=t > 0)
+        return np.where(logits > 0, np.sqrt(softplus(np.maximum(logits, 0))), np.exp(np.minimum(logits, 0) / 2) * np.sqrt(ratio))
     s = np.exp(logits - logits.max(axis=1, keepdims=True))
     return s / s.sum(axis=1, keepdims=True)
 
@@ -40,10 +50,19 @@ def weights(p, score, idx):
 
 def route(p, t):
     score = scores(p, t["logits"])
-    choice = np.where(t["logits"] == -np.inf, -np.inf, score + t["bias"])  # an expert ruled out comes last
+    ranked = t["logits"] if p["score"] == SIGMOID_LOGIT_BIAS else score  # what the bias is added to
+    choice = np.where(t["logits"] == -np.inf, -np.inf, ranked + t["bias"])  # an expert ruled out comes last
     order = np.argsort(-choice, axis=1, kind="stable")  # stable: the lower expert first on a tie
     idx = order[:, : p["k"]].astype(np.int32)
     return {"idx": idx, "weight": weights(p, score, idx)}
+
+
+def route_table(p, t):
+    token = t["tokens"].astype(np.int64)
+    known = (token >= 0) & (token < p["rows"])
+    idx = t["table"].reshape(p["rows"], p["k"])[np.where(known, token, 0)]
+    weight = weights(p, scores(p, t["logits"]), idx)
+    return {"idx": np.where(known[:, None], idx, -1).astype(np.int32), "weight": np.where(known[:, None], weight, 0)}
 
 
 def matrix(p, t, name, e):
@@ -206,6 +225,6 @@ def experts_fp4x2(p, t):
 
 
 OPS = {
-    "route": route, "experts": experts, "experts_quant": experts_quant, "experts_f16": experts_f16, "experts_fp4x2": experts_fp4x2,
+    "route": route, "route_table": route_table, "experts": experts, "experts_quant": experts_quant, "experts_f16": experts_f16, "experts_fp4x2": experts_fp4x2,
     "experts_mxfp8": experts_mxfp8, "step": step,
 }  # fmt: skip

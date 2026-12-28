@@ -1,0 +1,6 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  lbb_vulkan_shader(route_sort route_sort.comp)
+  lbb_vulkan_shader(route route.comp)
+  lbb_vulkan_shader(route_table route_table.comp)
+endif()

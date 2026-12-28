@@ -1,0 +1,55 @@
+#version 460
+// `route_table` (../../SPEC.md): a token's row of the table names its experts; only their logits are read.
+//
+// A token outside the table gets idx -1 and weight 0. The entries of the table must be experts: that is not checked.
+// A subgroup a token, up to eight in a workgroup; invocation j % 32 has pick j. For any k up to 1024.
+//
+// Needs subgroups of exactly 32, and full ones. Dispatch (ceil(m / 8), 1, 1).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "scores.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint SCORE = 2;
+layout(push_constant) uniform Push { uint m, n, k, norm; float eps, scale; uint rows; } p;
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };   // [m][n]
+layout(set = 0, binding = 1) readonly buffer Table { int table[]; };       // [rows][k]
+layout(set = 0, binding = 2) writeonly buffer Index { int idx[]; };        // [m][k]
+layout(set = 0, binding = 3) buffer Weight { float weight[]; };            // [m][k]
+layout(set = 0, binding = 4) readonly buffer Tokens { int tokens[]; };     // [m]
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, t = gl_WorkGroupID.x * 8 + gl_SubgroupID;
+    if (t >= p.m) return;
+    const int token = tokens[t];
+    if (token < 0 || token >= int(p.rows)) {
+        for (uint j = lane; j < p.k; j += 32) {
+            idx[t * p.k + j] = -1;
+            weight[t * p.k + j] = 0.0;
+        }
+        return;
+    }
+    Sum sum = Sum(0.0, 0.0);
+    float first = 0.0;
+    for (uint j = lane; j < p.k; j += 32) {
+        const int e = table[uint(token) * p.k + j];
+        const float v = logits[t * p.n + uint(e)];
+        const float s = floatBitsToUint(v) == MINUS_INFINITY ? 0.0 : score_of(SCORE, v);
+        idx[t * p.k + j] = e;
+        add(sum, s);
+        if (j < 32) first = s;
+        else weight[t * p.k + j] = s;
+    }
+    [[unroll]] for (uint o = 16; o > 0; o /= 2) {  // the lanes' sums, with what they lost
+        const float other = subgroupShuffleXor(sum.total, o), lost = subgroupShuffleXor(sum.lost, o);
+        // the same two numbers in the same order in both, so that both get the same
+        const bool lower = (lane & o) == 0;
+        Sum both = Sum(lower ? sum.total : other, sum.lost + lost);
+        add(both, lower ? other : sum.total);
+        sum = both;
+    }
+    const float over = p.norm != 0 ? sum.total + (sum.lost + p.eps) : 1.0;
+    if (lane < p.k) weight[t * p.k + lane] = first / over * p.scale;
+    for (uint j = lane + 32; j < p.k; j += 32) weight[t * p.k + j] = weight[t * p.k + j] / over * p.scale;
+}

@@ -1,0 +1,14 @@
+{
+  "name": "cuda-route",
+  "summary": "Routing with all four scores, and picks from a table by token: a block for each token whose warps sort 64 experts each, or one warp for a token, all in registers",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; dependent launch is used from compute capability 9.0, and the reduction instructions from 8.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "route's sort is ported from tr-infer's resident_route_pick (crates/tr-model/src/cuda/hc_small.cuh at d73411b69, MIT): bitonic networks over a warp, 64 experts each, then over the best sixteen of every warp. tr-infer has it for the softmax only; changed: every score and a bias, experts that are ruled out, only as many warps as the experts need, and sums in float64 for the other scores. The form for large pools or many picks, a warp for each token with the picks one after another, follows its route_topk_w32 (decoder_block.cuh). route_table computes what its tr_route::route does (expert_routing.cuh), which scores all experts; this reads only the logits of the picks. The square root of the softplus is computed another way: tr-infer's ln(1 + exp(x)) loses the scores of negative logits in float32 and does not meet this specification. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "route": {"score": {"values": [0, 1, 2, 3]}, "n": {"max": 1024}},
+    "route_table": {"score": {"values": [1, 2]}, "n": {"max": 1024}}
+  }
+}

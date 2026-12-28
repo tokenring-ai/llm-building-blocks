@@ -1,0 +1,14 @@
+{
+  "name": "vulkan-route",
+  "summary": "Routing with all four scores, and picks from a table by token: a subgroup for each token, or, on NVIDIA's GPUs, a workgroup whose subgroups sort 64 experts each, all in registers",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3 and subgroups of 32 (NVIDIA, AMD from RDNA)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "route.comp follows moe-experts/vulkan-grouped in this repository, which is based on tr-infer's route.comp (crates/tr-model/src/vulkan/route.comp, MIT); the scores, the bias in the logits and the table are what that file has at d73411b69 as modes 1 to 4 and hash_ld, and wide_res_ml5.comp as mode 5. The sort is ported from tr-infer's CUDA kernel resident_route_pick (cuda/hc_small.cuh, MIT), as in moe-experts/cuda-route. The square root of the softplus is computed another way: tr-infer's ln(1 + exp(x)) loses the scores of negative logits in float32 and does not meet this specification. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "route": {"score": {"values": [0, 1, 2, 3]}, "n": {"max": 1024}},
+    "route_table": {"score": {"values": [1, 2]}, "n": {"max": 1024}, "k": {"max": 1024}}
+  }
+}

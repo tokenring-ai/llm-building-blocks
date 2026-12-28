@@ -1,0 +1,105 @@
+#version 460
+// `route` (../../SPEC.md) for n <= 512 and k <= 16: a workgroup a token, a subgroup for 64 experts.
+//
+// Each subgroup sorts its experts, two in an invocation, in registers (a bitonic network); then the first sorts the best
+// sixteen of every subgroup. Only the picks' logits are looked up again, for the weights.
+//
+// Needs subgroups of exactly 32, and full ones. Dispatch (m, 1, 1).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "scores.glsl"
+layout(local_size_x_id = 0) in;  // 32 * GROUPS
+layout(constant_id = 1) const uint GROUPS = 8;  // ceil(n / 64)
+layout(constant_id = 2) const uint SCORE = 1;  // not SOFTMAX
+layout(constant_id = 3) const bool BIASED = false;
+layout(push_constant) uniform Push { uint m, n, k, norm; float eps, scale; } p;
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };   // [m][n]
+layout(set = 0, binding = 1) readonly buffer Bias { float bias[]; };       // [n]; not read without BIASED
+layout(set = 0, binding = 2) writeonly buffer Index { int idx[]; };        // [m][k]
+layout(set = 0, binding = 3) writeonly buffer Weight { float weight[]; };  // [m][k]
+
+shared uint keys[GROUPS * 16], experts[GROUPS * 16];
+shared float kept[GROUPS * 64];  // the logits
+shared float picked[16];
+
+const uint NONE = 0xffffffffu;
+
+// (key, expert) in the order of the picks: the larger key first, of equal ones the lower expert.
+bool before(uint a, uint i, uint b, uint j) { return a > b || (a == b && i < j); }
+
+// A bitonic sort of the subgroup's 32 P pairs: pair lane * P + r is in k[r], e[r].
+#define SORT(NAME, P)                                                                                        \
+    void NAME(inout uint k[P], inout uint e[P], uint lane) {                                                 \
+        [[unroll]] for (uint size = 2; size <= 32 * P; size *= 2)                                            \
+            [[unroll]] for (uint stride = size / 2; stride > 0; stride /= 2)                                 \
+                [[unroll]] for (uint r = 0; r < P; ++r) {                                                    \
+                    const uint at = lane * P + r;                                                            \
+                    if (stride >= P) {                                                                       \
+                        const uint other = subgroupShuffleXor(k[r], stride / P), whose = subgroupShuffleXor(e[r], stride / P); \
+                        const bool take = before(k[r], e[r], other, whose) != (((at & stride) == 0) == ((at & size) == 0)); \
+                        k[r] = take ? other : k[r];                                                          \
+                        e[r] = take ? whose : e[r];                                                          \
+                    } else if ((r & stride) == 0) {                                                          \
+                        const uint q = r | stride, a = k[r], b = k[q], i = e[r], j = e[q];                   \
+                        const bool swap = before(a, i, b, j) != ((at & size) == 0);                          \
+                        k[r] = swap ? b : a;                                                                 \
+                        e[r] = swap ? j : i;                                                                 \
+                        k[q] = swap ? a : b;                                                                 \
+                        e[q] = swap ? i : j;                                                                 \
+                    }                                                                                        \
+                }                                                                                            \
+    }
+SORT(sort2, 2)
+SORT(sort4, 4)
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, group = gl_SubgroupID, t = gl_WorkGroupID.x;
+    uint key[2], e[2];
+    [[unroll]] for (uint r = 0; r < 2; ++r) {
+        const uint own = group * 64 + lane * 2 + r;
+        const float v = logits[t * p.n + min(own, p.n - 1)];
+        kept[own] = v;
+        const float s = by_logit(SCORE) ? v : score_of(SCORE, v);
+        const float choice = s + (BIASED ? bias[min(own, p.n - 1)] : 0.0);
+        const uint bits = choice == 0.0 ? 0u : floatBitsToUint(choice);  // one for both zeros
+        // the order of the floats; behind it what is ruled out, and then what is not there
+        key[r] = own >= p.n ? 0u : floatBitsToUint(v) == MINUS_INFINITY ? 1u : bits ^ (bits >> 31 != 0 ? 0xffffffffu : 0x80000000u);
+        e[r] = own < p.n ? own : NONE;
+    }
+    sort2(key, e, lane);
+    if (lane < 8)
+        [[unroll]] for (uint r = 0; r < 2; ++r) {
+            keys[group * 16 + lane * 2 + r] = key[r];
+            experts[group * 16 + lane * 2 + r] = e[r];
+        }
+    barrier();
+    if (group != 0) return;
+    uint top[4], whose[4];
+    [[unroll]] for (uint r = 0; r < 4; ++r) {
+        const uint at = lane * 4 + r;
+        const bool there = at < GROUPS * 16;
+        top[r] = there ? keys[min(at, GROUPS * 16 - 1)] : 0u;
+        whose[r] = there ? experts[min(at, GROUPS * 16 - 1)] : NONE;
+    }
+    sort4(top, whose, lane);
+    // picks 4 lane .. 4 lane + 3
+    const float most = SCORE == SOFTMAX_OF_PICKS ? subgroupBroadcastFirst(lane == 0 ? kept[whose[0]] : 0.0) : 0.0;
+    [[unroll]] for (uint r = 0; r < 4; ++r) {
+        const uint j = lane * 4 + r;
+        if (j >= p.k) break;
+        const float v = kept[whose[r]];
+        picked[j] = SCORE == SOFTMAX_OF_PICKS ? exp_exact(v - most) : score_of(SCORE, v);
+        idx[t * p.k + j] = int(whose[r]);
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    if (lane >= 16) return;
+    Sum sum = Sum(0.0, 0.0);
+    for (uint j = 0; j < p.k; ++j) add(sum, picked[j]);
+    const float over = p.norm != 0 ? sum.total + (sum.lost + p.eps) : 1.0;
+    if (lane < p.k) weight[t * p.k + lane] = picked[lane] / over * p.scale;
+}
