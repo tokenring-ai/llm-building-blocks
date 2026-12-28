@@ -1,0 +1,44 @@
+{
+  "name": "cpu-neon-strips",
+  "summary": "One thread of an Arm CPU, 18 types of weights from strips of 16 rows, into which they are laid once at load; the picks of an expert together, up to 8 at a time, each activation as four 8-bit digits, by 8-bit dot products or, with several tokens, matrix products",
+  "backend": "cpu",
+  "requires": "AArch64 with the 8-bit dot products (FEAT_DotProd: Armv8.4, or an option before that); the matrix products (FEAT_I8MM) are used where there are any",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Put together for this repository from its integer-matmul/cpu-neon (MIT, same author), which is from tr-infer (crates/tr-kernels/src/code_strips.rs, code_strips_neon.rs and quant.rs, MIT): the products, the digits and the values taken out of them. tr-infer has no kernel of its own for experts on Arm: it groups a batch's picks by expert, rounds the activations once for gate and up, and calls the matrix kernel for each (crates/tr-model/src/exec/pipeline/moe.rs at 46d8ada9b); so does this. Changed: four digits, where tr-infer takes one or two and is not exact enough for `experts`; the strips are strips.h and strips.cpp of moe-experts/rocm-strips, so scales stay as small as they were and are decoded with each product, in all the formats' kinds; tables of 16 codes. The activations' functions are those of cpu-tr-infer beside this, for NEON. The block layouts, the unpacking of the scales of Q4_K and Q5_K and IQ4_NL's 16 values follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "experts": {
+      "type": {
+        "values": [
+          2,
+          3,
+          6,
+          7,
+          8,
+          10,
+          11,
+          12,
+          13,
+          14,
+          20,
+          100,
+          104,
+          200,
+          201,
+          202,
+          203,
+          204
+        ]
+      },
+      "h": {
+        "multiple_of": 16
+      },
+      "ffn": {
+        "multiple_of": 16
+      }
+    }
+  }
+}

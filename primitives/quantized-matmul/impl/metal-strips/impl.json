@@ -1,0 +1,14 @@
+{
+  "name": "metal-strips",
+  "summary": "GGUF weights laid once, at load, into strips of 16 rows, as large as the file and with every bit kept: a few tokens in float32, more on the M5's tensor operations with activations as sums of two float16 numbers (mul) or rounded to one (mul_f16). Twelve formats. On an M5 Ultra the fastest here from 64 tokens on, 1.4 to 2 times as fast as metal-tensor-ops and metal-tables, and mostly for 2 to 8; for one token, and for 9 to 32 of matrices smaller than 4096 x 4096, those two are often faster and need no laying out",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 46d8ada9b (MIT), crates/tr-model/src/metal/formats.metal, legacy.metal, tensor_ops.metal and runtime.mm: the decoding of the strips, a few tokens in float32 by 8 or 16 rows (gemv_cs), tiles of 32 rows by 32 tokens that one, two or four simdgroups decode together (cs_tile, cs_tile_f16), the offsets moved into the whole numbers as far as they go, and the rule that cuts rows into pieces; the strips from crates/tr-kernels/src/code_strips.rs. gguf_strips.h and .cpp, which write them, are the files of cuda-tcgen05-strips beside this. tr-infer's tiles go back to integer-matmul/metal-tensor-ops of this repository. Changed: activations of mul are two float16 numbers with a power of two for the token, where the original has three bfloat16; the small scales of Q2_K to Q5_K are multiplied into the float16 weights exactly, so that a product has 64 or 128 columns in place of 16 or 32; tiles of 64 columns, and of 16 tokens up to 16; mul_f16 rounds a scale of two parts to float16 first, as SPEC.md has it, where the original rounds only the weight (for formats with one scale the results are the same bits); IQ4_NL and IQ4_XS take the same tiles, where the original multiplies in float32 without tensor operations. Left out: scales and tables of other formats, column orders, activations applied to the result, stacks of matrices. The block layouts and the values of IQ4 follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23]}, "k": {"multiple_of": 32}},
+    "mul_f16": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23]}, "k": {"multiple_of": 32}}
+  }
+}

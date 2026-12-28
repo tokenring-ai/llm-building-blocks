@@ -119,7 +119,7 @@ def fp8_weights(type, name, n, rows, cols, rng):
     return {name: code.reshape(-1), name + "_scale": scale.astype(np.float32).reshape(-1)}
 
 
-def mxfp4_weights(name, n, rows, cols, rng):
+def mxfp4_weights(name, n, rows, cols, rng, shift=0):
     """The same for MXFP4: codes as a quantizer writes them in most blocks, which reach 4 or 6, and any in the others.
     Quantizers write the scale 2^-127 for blocks of zeros only. The benchmarks' large matrices keep to that: anything else there
     is a subnormal weight, and times a CPU's slow way with those. The small ones have it with any codes."""
@@ -131,6 +131,7 @@ def mxfp4_weights(name, n, rows, cols, rng):
     kind = rng.integers(0, 64, power.shape)
     power[kind == 0] = 0  # 2^-127
     power[kind == 1] = 107  # with this the weights are subnormal in float16
+    power = np.maximum(power + shift, 0)
     if code.size > 1e8:
         code[power == 0] = 0
     code = code.reshape(-1)
@@ -151,6 +152,8 @@ def integer_weights(p, name, n, rows, cols, rng):
     s[kind == 0] = 0
     if p["scale_type"] == F32:
         s[kind == 1] = 1e-6
+    if p.get("power"):
+        s = s * 2.0 ** p["power"]
     z = np.clip(np.rint(rng.normal((top + 1) / 2, (top + 1) / 8, s.shape)), 0, top).astype(np.int64)
     z[rng.integers(0, 16, s.shape) == 0] = 0
     z[rng.integers(0, 16, s.shape) == 0] = top
@@ -173,13 +176,13 @@ def integer_weights(p, name, n, rows, cols, rng):
     return {name: np.concatenate([np.ravel(code[e % own]) for e in range(n)]), name + "_scale": store(s.reshape(-1), p["scale_type"]), **t}
 
 
-def weights(type, name, n, rows, cols, spread, rng):
+def weights(type, name, n, rows, cols, spread, rng, power=0):
     if type == NVFP4:
         return nvfp4_weights(name, n, rows, cols, rng)
     if type in FP8:
         return fp8_weights(type, name, n, rows, cols, rng)
     if type == MXFP4:
-        return mxfp4_weights(name, n, rows, cols, rng)
+        return mxfp4_weights(name, n, rows, cols, rng, power)
     if type == BF16:
         w = rng.normal(0, 1.5 / cols**0.5, (n * rows, cols)) * np.exp(rng.normal(0, spread / 2, (n * rows, 1)))
         w *= rng.random(w.shape) > 0.02
@@ -301,6 +304,7 @@ def tensors(op, p, rng):
     if m > 2:
         x[m // 3] = 0
         x[m - 1, : h // 2] = 0
+    x = x * 2.0 ** -p.get("power", 0)  # so that the gated activations have their usual size
     if op == "step":
         t = {"x": x.astype(np.float32)}
         t.update(router(p, t, rng))
@@ -311,7 +315,7 @@ def tensors(op, p, rng):
             x = (tie_mx if op == "experts_mxfp8" else tie)(x.shape, rng)
         t = {"idx": picks(p, rng).astype(np.int32), "weight": weight.astype(np.float32), "x": x.astype(np.float32)}
     for name, rows, cols in (("gate", ffn, h), ("up", ffn, h), ("down", h, ffn))[1 if p.get("act") else 0 :]:
-        t.update(integer_weights(p, name, n, rows, cols, rng) if type >= AWQ else weights(type, name, n, rows, cols, spread, rng))
+        t.update(integer_weights(p, name, n, rows, cols, rng) if type >= AWQ else weights(type, name, n, rows, cols, spread, rng, p.get("power", 0)))
     if op == "experts_quant":
         t.update(activation_scales(p, t, rng))
     return t
@@ -696,6 +700,11 @@ def experts(type, m, n, k, h, ffn, data=ROUTED, spread=1.0, peak=100.0):
     return "experts", {**dict(zip(("type", "bits", "group", "scale_type", "zeros"), type)), **p}
 
 
+def scaled(case, power):
+    """The same case with all scales times 2^power and the activations divided by it."""
+    return case[0], {**case[1], "power": power}
+
+
 def relu2(case, limit=16.0):
     """The same case with the clamped squared ReLU."""
     return case[0], {**case[1], "act": 1, "limit": limit}
@@ -906,6 +915,15 @@ TESTS = (
     # the clamped squared ReLU
     + [relu2(case) for t in (MXFP4, FP8_ROW) for case in of_a_type(t, t == MXFP4)]
     + [relu2(op(t, m, 9, 4, 128, 256), 2.5) for op in (experts, experts_f16) for t in (FP8_EXPERT, FP8_BLOCK, *INTEGERS) for m in (1, 30)]
+    # wide models: every format
+    + [experts(t, m, 5, 2, 7168, 512) for t in (*BLOCKS, MXFP4, *INTEGERS) for m in (1, 12)]
+    + [experts_f16(t, m, 5, 2, 7168, 512) for t in (*GGUF_F16, MXFP4, *INTEGERS) for m in (1, 12)]
+    # groups that are no power of two
+    + [op(t, m, 7, 3, 480, 960) for op in (experts, experts_f16) for t in ((AWQ, 4, 96, F16, 1), (CT_PACKED, 4, 160, F16, 1), (CT_INT8, 8, 96, F32, 0), (MLX, 4, 160, BF16_SCALES, 1)) for m in (1, 40)]
+    # small scales: weights that are subnormal in float16, or far below its range
+    + [scaled(op(t, m, 7, 3, 256, 384), s) for op, powers in ((experts, (-9, -30)), (experts_f16, (-9,))) for t in (MXFP4, (GPTQ, 4, 128, BF16_SCALES, 1), (CT_PACKED, 4, 32, F32, 0), (MLX, 4, 64, BF16_SCALES, 1)) for m in (1, 40) for s in powers]
+    # float32 scales and codes of 8 bits: the weight is rounded once from the exact product to float32, then to float16
+    + [experts_f16((CT_INT8, 8, 32, F32, 0), m, 6, 2, 288, 544) for m in (1, 40)]
     + steps()
 )  # fmt: skip
 

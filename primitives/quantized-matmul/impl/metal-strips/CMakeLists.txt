@@ -1,0 +1,5 @@
+if(LBB_METAL)
+  lbb_implementation(binding.mm gguf_strips.cpp)
+  target_compile_options(${LBB_TARGET} PRIVATE -fobjc-arc)
+  lbb_metal_library(gguf_strips.metal -std=metal4.0 -mmacosx-version-min=26.2 -fmetal-math-mode=safe)
+endif()

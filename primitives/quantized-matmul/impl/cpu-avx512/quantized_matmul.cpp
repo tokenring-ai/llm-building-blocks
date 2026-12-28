@@ -281,9 +281,11 @@ AVX512 void tile(const Panel& p, int cols, const float* x, size_t ldx, float* su
     }
 }
 
-// The same from the activations' codes, scales and sums of codes. The integer sum of 32 columns is exact.
+// The same from the activations' codes, scales and sums of codes. The integer sum of 32 columns is exact, and the panel
+// has a sum of its own here too.
 template <Type F, int T>
 VNNI void tile_q8(const PanelQ8& p, int cols, const int8_t* codes, const float* scale, const int32_t* sum, size_t k, float* sums) {
+    alignas(64) float own[T * ROWS] = {};
     for (int g = 0; g < cols / 32; ++g) {
         __m512i s[T][2];
         // Q8_0's codes are stored with 128 added, to be unsigned
@@ -304,10 +306,11 @@ VNNI void tile_q8(const PanelQ8& p, int cols, const int8_t* codes, const float* 
                 const __m512 d = _mm512_set1_ps(scale[t * (k / 32) + g]);
                 __m512 v = _mm512_mul_ps(_mm512_cvtepi32_ps(s[t][h]), w);
                 if (F == Q4_K) v = _mm512_fnmadd_ps(_mm512_loadu_ps(p.minus[g] + 16 * h), _mm512_set1_ps(float(sum[t * (k / 32) + g])), v);
-                _mm512_store_ps(sums + t * ROWS + 16 * h, _mm512_fmadd_ps(v, d, _mm512_load_ps(sums + t * ROWS + 16 * h)));
+                _mm512_store_ps(own + t * ROWS + 16 * h, _mm512_fmadd_ps(v, d, _mm512_load_ps(own + t * ROWS + 16 * h)));
             }
         }
     }
+    for (int i = 0; i < T * ROWS; i += 16) _mm512_store_ps(sums + i, _mm512_add_ps(_mm512_load_ps(own + i), _mm512_load_ps(sums + i)));
 }
 
 template <int T>

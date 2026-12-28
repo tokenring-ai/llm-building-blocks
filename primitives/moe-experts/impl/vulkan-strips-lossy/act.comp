@@ -1,0 +1,53 @@
+#version 460
+// Activations before they are multiplied, a workgroup a row. DOWN: silu(gate) * up, or with a limit the clamped squared ReLU of up.
+// HALVES, for tile.comp: times the power of two that brings the sum of the magnitudes to 2^14 .. 2^15, then rounded to float16.
+// Dispatch (rows). Needs subgroups of exactly 32.
+//
+// What is not finite stays so: then the power is 1, and at least one float16 is infinite or a NaN.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);  // DenormPreserve
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 16);  // RoundingModeRTE
+layout(local_size_x = 256) in;
+#include "math.glsl"
+layout(constant_id = 0) const bool DOWN = false;
+layout(constant_id = 1) const bool HALVES = false;
+layout(constant_id = 2) const bool GROUPED = false;  // without HALVES: the rows begin after those with
+layout(push_constant) uniform Push { uint columns; float limit; } p;        // limit: 0 for SwiGLU
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };              // [rows][columns]; DOWN: [rows][gate, up][columns]
+layout(set = 0, binding = 1) writeonly buffer F { uint f[]; };              // [rows][columns] float32; HALVES: [rows][blocks of 32 columns][16] of two
+layout(set = 0, binding = 2) writeonly buffer Power { float power_of[]; };  // [rows]: HALVES, what the numbers were divided by
+layout(set = 0, binding = 3) readonly buffer Counts { uint counts[]; };     // group.comp's: the first is the number of rows with HALVES
+shared float part[8];
+
+float value(uint row, uint j) {
+    if (!DOWN) return x[row * p.columns + j];
+    const float up = x[(2 * row + 1) * p.columns + j];
+    if (p.limit == 0.0) return silu(x[2 * row * p.columns + j]) * up;
+    if ((floatBitsToUint(up) & 0x7f800000u) == 0x7f800000u) return uintBitsToFloat(0x7fc00000u);  // max and min might hide a NaN
+    const float v = p.limit * tanh_exact(min(max(up, 0.0) / p.limit, 20.0));
+    return v * v;
+}
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, row = gl_WorkGroupID.x + (GROUPED && !HALVES ? counts[0] : 0);
+    if (!HALVES) {
+        for (uint j = id; j < p.columns; j += 256) f[row * p.columns + j] = floatBitsToUint(value(row, j));
+        return;
+    }
+    float all = 0.0;  // times 2^-16, or the sum of large numbers would overflow
+    for (uint j = 2 * id; j < p.columns; j += 512) all += (abs(value(row, j)) + abs(value(row, j + 1))) * (1.0 / 65536.0);
+    all = subgroupAdd(all);
+    if (gl_SubgroupInvocationID == 0) part[gl_SubgroupID] = all;
+    barrier();
+    all = 0.0;
+    for (uint i = 0; i < 8; ++i) all += part[i];
+    const int e = floatBitsToUint(all) < 0x7f800000u && all > 0.0 ? clamp(exponent(all) + 2, -126, 126) : 0;
+    if (id == 0) power_of[row] = power(e);
+    const uint width = (p.columns + 31) / 32 * 32;
+    for (uint j = 2 * id; j < width; j += 512)
+        f[(row * width + j) / 2] = j < p.columns ? packFloat2x16(f16vec2(vec2(value(row, j), value(row, j + 1)) * power(-e))) : 0;
+}

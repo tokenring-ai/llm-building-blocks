@@ -1,0 +1,78 @@
+{
+  "name": "metal-strips",
+  "summary": "From strips of 16 rows, into which the weights are laid once, at load, on the CPU: nothing is rounded and they stay as large as they were. 21 types of weights, grouped integers, FP8, MXFP4 and NVFP4 among them. One token, or few tokens to an expert, in float32; else picks grouped by expert on the GPU and tiles of up to 128 tokens on the M5's tensor operations. For few tokens slower than metal-grouped, which reads GGUF's Q8_0 and Q4_K as they are; for batches faster.",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 46d8ada9b (MIT), crates/tr-model/src/metal/legacy.metal, formats.metal, tensor_ops.metal and runtime.mm: the decoding of the strips, single picks in float32 with gate and up in one pass and all picks of a token in `down` (moe_gateup_cs, moe_down_cs), tiles of an expert's picks whose decoded rows several simdgroups share (mppq_cs_1, mppq_cs_2). strips.h and strips.cpp are those of rocm-strips beside this, from tr-infer's crates/tr-kernels/src/code_strips.rs and crates/tr-format/src/intq.rs. Changed: the original's tiles round weights and activations to one float16 or bfloat16 number each; here `experts` multiplies codes less their zero points, or times their small scale where float16 holds that, with activations as sums of two float16 numbers, and scales and biases come after the product; experts_f16 rounds as SPEC.md has it, activations by a power of two for the row; tiles of 32 rows by 64 columns that four simdgroups decode together for up to 32 tokens each; single picks take 8 or 16 rows of a strip at a time in four simdgroups. New: FP8, the clamped squared ReLU. Left out: tables of other codes, column orders, experts in tiers. Grouping, the sum over a token's experts and the exponential are from metal-grouped beside this (MIT, same author), the tile from quantized-matmul/metal-strips. The block layouts, the unpacking of the scales of Q4_K and Q5_K and IQ4_NL's 16 values follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "experts": {
+      "type": {
+        "values": [
+          2,
+          3,
+          6,
+          7,
+          8,
+          10,
+          11,
+          12,
+          13,
+          14,
+          20,
+          100,
+          101,
+          102,
+          103,
+          104,
+          200,
+          201,
+          202,
+          203,
+          204
+        ]
+      },
+      "n": {
+        "max": 1024
+      },
+      "h": {
+        "multiple_of": 16
+      },
+      "ffn": {
+        "multiple_of": 16
+      }
+    },
+    "experts_f16": {
+      "type": {
+        "values": [
+          8,
+          12,
+          13,
+          14,
+          101,
+          102,
+          103,
+          104,
+          200,
+          201,
+          202,
+          203,
+          204
+        ]
+      },
+      "n": {
+        "max": 1024
+      },
+      "h": {
+        "multiple_of": 32
+      },
+      "ffn": {
+        "multiple_of": 32
+      }
+    }
+  }
+}

@@ -291,10 +291,14 @@ struct Token {
                 f = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(v[0]), small_float(s.part[0].v[g])), vcvtq_f32_s32(v[1]), small_float(s.part[1].v[g]));
             }
         }
-        to = vfmaq_f32(to, f, vmulq_laneq_f32(s.scale.v[g], scale, 0));
-        if constexpr (Format<T>::BIAS || Format<T>::MINIMUM) {
-            if constexpr (PER == 1) to = vfmaq_laneq_f32(to, s.offset[0].v[g], scale, 3);
-            else to = vfmaq_laneq_f32(vfmaq_laneq_f32(to, s.offset[0].v[g], scale, 1), s.offset[1].v[g], scale, 2);
+        const float32x4_t by = vmulq_laneq_f32(s.scale.v[g], scale, 0);
+        if constexpr (Format<T>::BIAS || Format<T>::MINIMUM) {  // the two can nearly cancel: that comes before the sum
+            float32x4_t own = vmulq_f32(f, by);
+            if constexpr (PER == 1) own = vfmaq_laneq_f32(own, s.offset[0].v[g], scale, 3);
+            else own = vfmaq_laneq_f32(vfmaq_laneq_f32(own, s.offset[0].v[g], scale, 1), s.offset[1].v[g], scale, 2);
+            to = vaddq_f32(to, own);
+        } else {
+            to = vfmaq_f32(to, f, by);
         }
     }
 };

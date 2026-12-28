@@ -416,13 +416,13 @@ each size), with one exception:
 | `mul`, `Q8_0`, `Q4_K`, `IQ4_XS` | 2.0 to 3.5 times as fast | 1.8 to 2.5 | 1.2 to 2.2 |
 | `mul`, `Q6_K` | 2.8 | 1.2 | **0.98 to 1.0, and 0.93 with 1536 x 3840: take `cpu-vnni-rows`** |
 | `mul`, the other eight | 2.9 to 5.7 | 2.1 to 2.4 | 1.9 to 2.0 |
-| `mul_q8` | 1.6 to 2.4 | 1.6 to 4.1 | 1.1 to 4.0 |
+| `mul_q8` | 1.4 to 2.5 | 1.6 or more | 1.0 to 5.1 |
 
 No other implementation for x86 has `mul_q8x1` and `mul_q8x2` for these formats. `mul_q8x2` takes about as long as `mul_q8x1` with one token, up to 1.4 times
 as long, and 1.2 to 1.9 times with 16 or more.
 
 On a CPU without AMX the results are the same bits, but batches take longer. Measured on the same CPU with the tiles switched off
-(2048 x 4096, 16 and 256 tokens), these are slower than another implementation, and all else is faster:
+(2048 x 4096, 16 and 256 tokens), these are slower than another implementation, and the rest of `mul` is faster:
 
 | `mul` without AMX | Tokens | Time against the other's | Take instead |
 |---|---|---|---|
@@ -432,7 +432,8 @@ On a CPU without AMX the results are the same bits, but batches take longer. Mea
 | `Q8_0` | 256 | 1.21 | `cpu-avx512` |
 | `IQ4_XS` | 256 | 1.19 | `cpu-avx512-tables` |
 
-`mul_q8` of `IQ4_XS` with 256 tokens takes 1.34 times as long as in `cpu-avx512-tables` there.
+For `mul_q8` there, 64 and 256 tokens take 1.17 and 1.37 times as long as in `cpu-avx512-tables` with `IQ4_XS`, and 1.08 and 1.17 times
+as long as in `cpu-avx512` with `Q4_K`; with `Q8_0`, 256 tokens take 1.07 times as long as in `cpu-avx512`.
 
 ### Strips on NVIDIA Thor
 
@@ -459,3 +460,53 @@ The strips were the fastest at every size tried. Take `cuda-tcgen05` to keep the
 Tensor cores of that generation cut off digits towards zero where they add up, so one sum over thousands of columns drifts.
 `cuda-tcgen05-strips` starts a new one every 256 columns, or every 128 where there are few columns or rows. That leaves no room
 for tiles of 512 tokens, which would be faster for some formats from 512 tokens on.
+
+### Strips on Apple GPUs
+
+`metal-strips` does `mul` and `mul_f16` on an M5's tensor operations from strips of 16 rows, laid out once from the file's blocks at the same
+size (each section is rounded up to 64 bytes). One CPU thread of an M5 Ultra lays 4096 x 4096 weights in 2 ms (`Q8_0`) or 11 to 21 ms, as
+long as a hundred to 1,600 products with one token. After that the original is not needed. Microseconds of `mul` for 4096 x 4096 on an M5 Ultra, timed in turn
+in one session:
+
+| Weights | Tokens | `metal-strips` | `metal-tensor-ops`, or for `IQ4_XS` `metal-tables` |
+|---|---|---|---|
+| `Q8_0` | 1 | 13.9 | **12.1** |
+| | 4 | 19.0 | 38.6 |
+| | 16 | 41.4 | **38.6** |
+| | 64 | 76.3 | 111 |
+| | 256 | 230 | 391 |
+| | 1024 | 759 | 1259 |
+| `Q4_K` | 1 | 14.7 | 15.9 |
+| | 4 | 20.7 | 51.4 |
+| | 16 | 44.5 | 46.6 |
+| | 64 | 80.3 | 126 |
+| | 256 | 243 | 442 |
+| | 1024 | 775 | 1515 |
+| `IQ4_XS` | 1 | 13.6 | **12.2** |
+| | 4 | 22.8 | 50.1 |
+| | 16 | 42.5 | 50.6 |
+| | 64 | 78.6 | 137 |
+| | 256 | 238 | 437 |
+| | 1024 | 755 | 1301 |
+
+**Where the strips are slower, take `metal-tensor-ops` or `metal-tables`:** for one token (up to 1.8 times as fast for 1024 x 12288, and equal or behind only for
+`Q4_K` with 4096 rows or more), for 9 to 32 tokens of 1024 x 4096, 4096 x 1024 and 1024 x 12288 (1.1 to 1.5 times), and for 8 tokens of 1024 x 12288
+(1.2 to 1.4 times). `Q6_K`, whose whole numbers do not fit float16 with their scales, needs 1.6 times the time of the others from 256 tokens on.
+
+`mul_f16` takes 55 to 60% of the time of `mul` from 256 tokens on (133 to 136 us for 256 tokens and 418 to 438 for 1,024, all formats), and 29 to 34 us for up to 16
+tokens, where `mul` is faster for up to 4.
+
+### Strips on Arm's matrix unit
+
+`cpu-sme-strips` does `mul_q8x1` and `mul_q8x2` with `Q8_0` on SME2, which Apple's M4 and M5 have: outer products of 8-bit digits, 16 rows by 32
+lines of digits at a time. Milliseconds for 4096 x 4096 on one thread of an M5 Ultra, timed in turn in one session:
+
+| | m=1 | m=4 | m=8 | m=16 | m=32 | m=64 | m=256 |
+|---|---|---|---|---|---|---|---|
+| `mul_q8x1`, `cpu-sme-strips` | 0.68 | 0.70 | 0.66 | 0.63 | 1.23 | 2.46 | 9.83 |
+| `mul_q8x1`, `cpu-neon` | **0.16** | **0.45** | 0.77 | 1.51 | 2.98 | 5.94 | 23.7 |
+| `mul_q8x2`, `cpu-sme-strips` | 0.69 | 0.71 | 0.67 | 1.22 | 2.44 | 4.89 | 19.5 |
+| `mul_q8x2`, `cpu-neon` | **0.17** | **0.65** | 1.26 | 2.49 | 4.98 | 9.98 | 39.9 |
+
+**For up to 4 tokens take `cpu-neon`**, which needs no matrix unit: the unit takes as long for one line of digits as for 16. The cores of a cluster share one
+unit, so several threads will not gain as much from it as they do from NEON; that was not measured.

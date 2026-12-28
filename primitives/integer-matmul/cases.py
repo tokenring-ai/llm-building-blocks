@@ -89,6 +89,8 @@ def tensors(op, p, rng):
             s = s * rng.choice([-1, 1], (n, g))
         t["W"], t["scales"] = pack(q, bits), s
         t["biases"] = store(-s * z * rng.uniform(0.98, 1, (n, g)), p["scale_type"])
+    if p.get("power"):  # small scales, which only bfloat16 and float32 hold with all their digits
+        t["scales"] = t["scales"] * 2.0 ** p["power"]
     t["scales"] = store(t["scales"], p["scale_type"])
 
     x = rng.normal(0.1, 1, (m, k)) * np.exp(rng.normal(0, spread, (m, 1)))
@@ -113,9 +115,11 @@ def tensors(op, p, rng):
     return {name: v.reshape(-1).copy() for name, v in t.items()}
 
 
-def case(op, format, bits, group, n, k, m, scale_type=F16, zeros=1, order=0, spread=1.0, peak=100.0, gain=1.0, ties=0, act=None):
+def case(op, format, bits, group, n, k, m, scale_type=F16, zeros=1, order=0, spread=1.0, peak=100.0, gain=1.0, ties=0, act=None, power=0):
     p = {"format": format, "bits": bits, "group": group, "n": n, "k": k, "m": m, "scale_type": scale_type, "zeros": zeros, "order": order}
     p |= {"spread": spread, "peak": peak, "gain": gain, "ties": ties}
+    if power:
+        p |= {"power": power}
     return op, p if act is None else p | {"act": act}
 
 
@@ -178,6 +182,8 @@ TESTS = (
     + [case(op, f, b, k, n, k, m, BF16, 0, o, spread=0.0, peak=1.0, gain=g) for op in OPS for f, b, n, k, m, o, g in ((GPTQ, 8, 32, 2304, 8, 1, 1e19), (CT_PACKED, 5, 212, 2560, 15, 0, 1.0))]
     # very small and very large activations
     + [of(op, l, 96, 640, m, gain=g) for op in OPS for l in MAIN for m in (1, 20) for g in (1e-25, 1e25)]
+    # scales too small for float16, or that would lose digits in it
+    + [of(op, LAYOUTS[i], 100, 1024, m, power=s) for op in OPS for i in (4, 9, 15) for m in (1, 40) for s in (-6, -9, -12)]
     # activations halfway between two codes
     + [of(op, l, 96, 640, m, ties=1) for op in OPS for l in MAIN for m in (1, 20)]
     # as the W8A8 checkpoints round the activations

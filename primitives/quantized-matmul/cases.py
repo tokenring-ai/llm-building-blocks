@@ -16,7 +16,9 @@ QUANTIZED = json.loads(pathlib.Path(__file__).with_name("blocks.json").read_text
 # Relative L2 error of the worst token. Summing thousands of float32 products with a huge column
 # among them costs digits: weights decoded without error and multiplied by a float32 BLAS measure
 # up to 2.8e-6 on these cases. The first implementations keep partial sums and measure 1.5e-6 or
-# less. The mul_q8 operations sum integers within a block, which is exact, and measure 5e-7. mul_f16
+# less. The mul_q8 operations sum integers within a block, which is exact, and measure 9.5e-7 or less. For that a
+# block's offset has to come off its products before they are added to the row's sum: where the two nearly cancel,
+# kernels that added them one after the other measured up to 2.7e-6. mul_f16
 # is summed by a GPU's tensor cores, which cut off digits where they align the products: always
 # towards zero, so the losses add up, most where all products have one sign: one sum of 8192 columns is
 # off by up to 4e-5. Sums of at most 256 columns, added up outside of the tensor cores, stay below
@@ -119,6 +121,21 @@ def ties(x, rng):
     g[chosen] = v * np.exp2(rng.integers(-9, -4, (len(v), 1)))
 
 
+def balance(type, b):
+    """Changes blocks so that every group's offset is minus its scale times the middle of the codes: codes and offsets each
+    add up to thousands of times what is left of them."""
+    if type in (Q4_1, Q5_1):
+        b[:, 2:4] = (-(7.5 if type == Q4_1 else 15.5) * b[:, :2].copy().view("<f2").astype(np.float64)).astype("<f2").view(np.uint8).reshape(-1, 2)
+        return
+    at, middle = {Q2_K: (80, 1.5), Q4_K: (0, 7.5), Q5_K: (0, 15.5)}[type]
+    b[:, at + 2 : at + 4] = (middle * b[:, at : at + 2].copy().view("<f2").astype(np.float64)).astype("<f2").view(np.uint8).reshape(-1, 2)
+    if type == Q2_K:
+        b[:, :16] = (b[:, :16] & 15) * 17
+    else:
+        b[:, 8:12] = b[:, 4:8]
+        b[:, 12:16] = (b[:, 12:16] & 15) * 17
+
+
 def tensors(op, p, rng):
     """Random valid blocks, and activations with what makes real ones hard: tokens and blocks of very
     different sizes, an offset, one huge column, and a token that is all zero."""
@@ -148,6 +165,9 @@ def tensors(op, p, rng):
         d[kind == 1] = 5e-6  # a subnormal float16
         b[:, :2] = d.astype("<f2").view(np.uint8).reshape(-1, 2)
 
+    if p.get("balanced"):
+        balance(p["type"], b)
+
     x = rng.normal(0.1, 1, (m, k)) * np.exp(rng.normal(0, spread, (m, 1)))
     x *= np.exp(rng.normal(0, spread, (m, k // 32))).repeat(32, axis=1)
     if later:
@@ -157,6 +177,9 @@ def tensors(op, p, rng):
     if spread and k >= 64:
         x[:, k // 3] *= p["peak"]
     x = np.clip(x, -1e6, 1e6)  # beyond 8e6, mul_q8's float16 scale for Q8_0 is infinite
+    if p.get("balanced"):  # activations that are nearly all the same
+        x = 3 + rng.normal(0, 0.03, (m, k))
+    x = x * p.get("gain", 1.0)
     if m > 2:
         x[m // 2] = 0
         x[m - 1, : k // 2] = 0
@@ -213,5 +236,16 @@ TESTS += (
     # thousands of products of one sign, in which sums that cut off digits lose the most
     + [case("mul_f16", t, 1600, 8192, 300, 0.0, one_sign=1) for t in (Q8_0, Q4_0, Q4_K, IQ3_S)]
 )
+OFFSETS = (Q4_1, Q5_1, Q2_K, Q4_K, Q5_K)
+TESTS += (
+    # activations beyond float16's range and far below 1
+    [case(op, t, 100, 1280, m, gain=g) for op, types in (("mul", (*SHAPES, *BLOCKS)), *((op, WIDE) for op in ROUNDED)) for t in types for m in (1, 20) for g in (2.0**40, 2.0**-40)]
+    # offsets that nearly cancel the codes: an implementation must not add up the two apart in float32
+    + [case(op, t, 100, 4096, m, 0.0, balanced=1) for op in (*OPS, *ROUNDED) for t in OFFSETS for m in (1, 20)]
+    + [case("mul", t, 200, 12288, m, 0.0, balanced=1) for t in OFFSETS for m in (1, 40)]
+    # long rows and many tokens at once: one float32 sum over all columns is too inaccurate for the operations on integers
+    + [case(op, t, 64, 12288, 130) for op, types in (("mul_q8", (*SHAPES, *BLOCKS)), ("mul_q8x1", WIDE), ("mul_q8x2", WIDE)) for t in types]
+)
+
 BENCH = [case(op, t, 4096, k, m) for op in OPS for t in SHAPES for k in (4096, 12288) for m in (1, 16, 256)]
 BENCH += [case(op, t, 4096, 4096, m) for op, t in LATER for m in (1, 16, 256)]

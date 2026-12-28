@@ -382,6 +382,13 @@ INLINE float32x4_t join(const int32x4_t (&v)[D]) {
     return f;
 }
 
+// a * d + b * e, all in one rounding or nearly. The two products of 256 columns can cancel to a hundredth of their size, so what
+// the first one's rounding cuts off is added again.
+INLINE float32x4_t difference(int32x4_t a, float32x4_t d, int32x4_t b, float32x4_t e) {
+    const float32x4_t v = vcvtq_f32_s32(a), p = vmulq_f32(v, d), cut = vfmaq_f32(vnegq_f32(p), v, d);
+    return vaddq_f32(vfmaq_f32(p, vcvtq_f32_s32(b), e), cut);
+}
+
 // ---- One row by one token
 
 // The product of 256 columns, which takes the row's codes 16 columns at a time, in their order.
@@ -420,14 +427,13 @@ struct Product {
                 UNROLL for (int c = 0; c < 16; c += 4) o = vmlaq_s32(o, vld1q_s32(r.scale + c), vld1q_s32(t.sum + c));
                 sum = vmlaq_n_s32(sum, o, -ZERO<T>);
             }
-            y = vfmaq_n_f32(y, vcvtq_f32_s32(sum), r.d * t.scale[0]);
             if constexpr (OFFSET<T>) {
                 int32x4_t o = vdupq_n_s32(0);
                 UNROLL for (int c = 0; c < UNITS<T>; c += 4)
                     o = vmlaq_s32(o, vld1q_s32(r.offset + c), BY16<T> ? vld1q_s32(t.sum + c) : vpaddq_s32(vld1q_s32(t.sum + 2 * c), vld1q_s32(t.sum + 2 * c + 4)));
-                y = vfmaq_n_f32(y, vcvtq_f32_s32(o), r.e * t.scale[0]);
+                return vfmaq_n_f32(y, difference(sum, vdupq_n_f32(r.d), o, vdupq_n_f32(r.e)), t.scale[0]);
             }
-            return y;
+            return vfmaq_n_f32(y, vcvtq_f32_s32(sum), r.d * t.scale[0]);
         } else {
             if constexpr (OFFSET<T>) {
                 UNROLL for (int c = 0; c < UNITS<T>; c += 4) {
@@ -561,21 +567,28 @@ I8MM INLINE void product4(const TwoRows* r, const TwoTokens<D>* t, float32x4_t (
                 UNROLL for (int i = 0; i < R; ++i) {
                     int32x4_t digits[D];
                     UNROLL for (int d = 0; d < D; ++d) digits[d] = v[d][x][i];
-                    part[x][i] = vfmaq_f32(part[x][i], join<T, D>(digits), vmulq_f32(r[i].w[c], t[x].scale[c]));
+                    const float32x4_t f = join<T, D>(digits), by = vmulq_f32(r[i].w[c], t[x].scale[c]);
+                    if constexpr (OFFSET<T>) {  // the products and their offsets can nearly cancel: that comes before the sum
+                        constexpr int PER = UNITS<T> / 8;
+                        float32x4_t own = vmulq_f32(f, by);
+                        UNROLL for (int h = 0; h < PER; ++h) own = vfmaq_f32(own, r[i].o[PER * c + h], t[x].total[PER * c + h]);
+                        part[x][i] = vaddq_f32(part[x][i], own);
+                    } else {
+                        part[x][i] = vfmaq_f32(part[x][i], f, by);
+                    }
                 }
     }
     UNROLL for (int x = 0; x < C; ++x)
         UNROLL for (int i = 0; i < R; ++i) {
             if constexpr (ONE) {
-                y[x][i] = vfmaq_f32(y[x][i], vcvtq_f32_s32(sum[x][i]), vmulq_f32(r[i].d, t[x].scale[0]));
                 if constexpr (OFFSET<T>) {
                     int32x4_t o = vdupq_n_s32(0);
                     UNROLL for (int c = 0; c < UNITS<T>; ++c) o = vmlaq_s32(o, r[i].offset[c], t[x].sum[c]);
-                    y[x][i] = vfmaq_f32(y[x][i], vcvtq_f32_s32(o), vmulq_f32(r[i].e, t[x].scale[0]));
+                    y[x][i] = vfmaq_f32(y[x][i], difference(sum[x][i], r[i].d, o, r[i].e), t[x].scale[0]);
+                } else {
+                    y[x][i] = vfmaq_f32(y[x][i], vcvtq_f32_s32(sum[x][i]), vmulq_f32(r[i].d, t[x].scale[0]));
                 }
             } else {
-                if constexpr (OFFSET<T>)
-                    UNROLL for (int c = 0; c < UNITS<T>; ++c) part[x][i] = vfmaq_f32(part[x][i], r[i].o[c], t[x].total[c]);
                 y[x][i] = vaddq_f32(y[x][i], part[x][i]);
             }
         }

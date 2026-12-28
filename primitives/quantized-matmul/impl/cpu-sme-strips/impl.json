@@ -1,0 +1,34 @@
+{
+  "name": "cpu-sme-strips",
+  "summary": "One thread, Q8_0 only, from strips of 16 rows, into which the weights are laid once: SME2's outer products of 8-bit digits. For batches; slower than cpu-neon for up to 4 tokens",
+  "backend": "cpu",
+  "requires": "AArch64 with SME2 and streaming vectors of 64 bytes (Apple M4, M5)",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 46d8ada9b (MIT), crates/tr-kernels/src/code_strips_neon.rs (sme_q8_signed) and code_strips.rs, from Rust with assembly to C++ with intrinsics: the strips, the outer product of four columns of 16 rows and 16 tokens, the sums scaled after each 32 columns. Changed: 16 rows by 32 lines of digits on two of the four tiles of the matrix unit in turn, where tr-infer has 16 lines on one; the sums are scaled and added up in the other two, four vectors at a time (SME2; tr-infer needs SME only, and adds them up in memory); a strip has its scales behind its codes; two digits too. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul_q8x1": {
+      "type": {
+        "values": [
+          8
+        ]
+      },
+      "k": {
+        "multiple_of": 32
+      }
+    },
+    "mul_q8x2": {
+      "type": {
+        "values": [
+          8
+        ]
+      },
+      "k": {
+        "multiple_of": 32
+      }
+    }
+  }
+}

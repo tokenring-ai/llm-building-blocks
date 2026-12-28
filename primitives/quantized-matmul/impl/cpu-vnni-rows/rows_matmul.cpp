@@ -286,7 +286,9 @@ struct Row256 {
         __m512 y = _mm512_mul_ps(_mm512_cvtepi32_ps(v), _mm512_set1_ps(s.d));
         if constexpr (OFFSET<T>) {
             const __m256i o = _mm256_madd_epi16(s.offset, _mm256_load_si256(reinterpret_cast<const __m256i*>(x.sum)));
-            y = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_zextsi256_si512(o)), _mm512_set1_ps(s.e), y);
+            // Codes and offsets can nearly cancel. Half of the offsets goes to each half of the lanes, as the products do: in
+            // some lanes alone they would pile up over the row, and the digits of the difference would be lost.
+            y = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_broadcast_i32x8(o)), _mm512_set1_ps(0.5f * s.e), y);
         }
         return _mm512_fmadd_ps(y, _mm512_set1_ps(x.scale), sum);
     }
@@ -306,15 +308,19 @@ struct Row8 {
     }
     VNNI INLINE __m512 add(const Activations& x, __m512 sum) const {
         const __m256 d = _mm256_load_ps(x.scale32);
+        // A block's offset times its sum of codes, an eighth for each of its lanes: it comes off the products before they
+        // are added to the row's sum, for the two can nearly cancel.
+        __m256 less = _mm256_setzero_ps();
+        if constexpr (OFFSET<T>) less = _mm256_mul_ps(_mm256_mul_ps(s.offset, _mm256_set1_ps(0.125f)), _mm256_load_ps(x.sum32));
+        __m512 own = _mm512_setzero_ps();  // of these 256 columns: added one by one, the products would be rounded to the size of the row's sum
         UNROLL for (int c = 0; c < 4; ++c) {
             const __m512i q = _mm512_load_si512(x.q + 64 * c);
             const __m512i v = OFFSET<T> ? _mm512_dpbusd_epi32(start[c], s.q[c], q) : _mm512_dpbusd_epi32(start[c], q, s.q[c]);
-            sum = _mm512_fmadd_ps(_mm512_cvtepi32_ps(v), _mm512_mul_ps(scale[c], lanes(d, c)), sum);
+            const __m512 by = _mm512_mul_ps(scale[c], lanes(d, c));
+            if constexpr (OFFSET<T>) own = _mm512_add_ps(own, _mm512_fmadd_ps(_mm512_cvtepi32_ps(v), by, lanes(less, c)));
+            else own = _mm512_fmadd_ps(_mm512_cvtepi32_ps(v), by, own);
         }
-        if constexpr (OFFSET<T>) {
-            sum = _mm512_fmadd_ps(_mm512_zextps256_ps512(s.offset), _mm512_zextps256_ps512(_mm256_load_ps(x.sum32)), sum);
-        }
-        return sum;
+        return _mm512_add_ps(sum, own);
     }
 };
 

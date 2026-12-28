@@ -349,9 +349,9 @@ come before another, or be chosen over it, whose `s + bias` is larger by more th
 For `step`, `idx` and `weight` are given as the relative error of a logit's sum, of a score and of what follows, one number for all,
 that would explain them (see [`step`](#step-router-bias-x-gate-up-down-shared-shared_gate---idx-weight-y)). In plain float32, with numpy, the test cases have 1.1e-8, 1.7e-7 and, for `y`, 2.8e-6.
 
-### Five lossy implementations of `experts`
+### Six lossy implementations of `experts`
 
-`cuda-strata-kq`, `cuda-strata-fp4`, `cuda-grouped-lossy`, `cuda-strips-lossy` and `rocm-grouped-lossy` **do not meet the bound** (3e-6) and are marked as lossy. Those for CUDA round `x`, and the gated
+`cuda-strata-kq`, `cuda-strata-fp4`, `cuda-grouped-lossy`, `cuda-strips-lossy`, `rocm-grouped-lossy` and `vulkan-strips-lossy` **do not meet the bound** (3e-6) and are marked as lossy. Those for CUDA round `x`, and the gated
 activations before `down`, by the largest magnitude of each few columns; nothing is calibrated. The weights are exact.
 Relative error of `y` on the benchmark cases, and time against the fastest exact implementation of the same back end, on an RTX PRO 6000:
 
@@ -398,6 +398,27 @@ It also takes `Q5_K`, which `rocm-grouped` does not; its errors are the same. On
 by up to 1.7%: those whose result hangs on a few large numbers, so that the rounding does not average out. Where the format allows it,
 look at `experts_f16` in `rocm-slender` first: it is specified exactly, its median error is about 0.05%, and at 256 tokens it takes 1.10
 times the time of this one for `Q4_K`, 1.21 for `Q8_0` and 1.08 for `Q5_K`.
+
+`vulkan-strips-lossy` rounds `x`, the weights and the gated activations to float16, each number by itself. On an NVIDIA GPU the sum over a row is
+float16 too, on others float32, and most of the error on an RTX 4070 comes from that. A single token, and experts that few tokens picked, are computed in
+float32 without rounding. Error of `y` for 256 tokens, and time against the fastest exact Vulkan implementation (`n=128 k=8 h=2048 ffn=768`):
+
+| | Median token | Worst token | 1 token | 16 tokens | 256 tokens | 1,024 tokens |
+|---|---|---|---|---|---|---|
+| RTX 4070, `Q4_K` | 0.37% | 0.57% | 1.00 times the time | 0.88 | 0.64 | 0.55 |
+| RTX 4070, `Q8_0` | 0.38% | 0.51% | 1.00 | 0.98 | 0.76 | 0.53 |
+| RTX 4070, AWQ of 4 bits | 0.36% | 0.57% | 1.00 | 0.91 | 0.52 | 0.39 |
+| Radeon 8060S, `Q4_K` | 0.050% | 0.099% | 1.00 | 0.99 | 0.96 | 0.65 |
+| Radeon 8060S, `Q8_0` | 0.050% | 0.082% | 1.00 | 0.99 | 0.95 | 0.59 |
+| Radeon 8060S, AWQ of 4 bits | 0.045% | 0.081% | 1.00 | 1.01 | 0.60 | 0.46 |
+
+It takes every type that `vulkan-strips` takes. On the RTX 4070 the error grows with the columns: 0.8% for the worst token with `h=7168`, 1.2% with `h=8192`. In
+the test cases single tokens are off by up to 0.8% there and 0.3% on the Radeon, in 600 random cases by up to 2.0% and 0.6%: those whose exact `y` is a small
+difference of large terms. No sum can overflow: a power of two for each row of activations brings the sum of their magnitudes to between 2^14 and 2^15, and one for each row
+of weights brings those below 1. So the error is the same for activations of 1e-15 and of 1e10. NaN and infinities in `x` make all of that token's `y` not finite.
+
+Float16 sums over 128 or 256 columns, added up in float32, bring the median error on the RTX 4070 from 0.37% to 0.12 or 0.15%, and float32 sums throughout to
+0.05%. That takes 9 to 19% more time for 256 and 1,024 tokens on 32 experts, and 31 to 36% more, so it is not done.
 
 ## Speed
 
@@ -486,6 +507,39 @@ needs no laying out, look at the others first. On a Radeon 8060S, `experts` in `
 `experts_f16` with `Q4_K` at 256 tokens is 13% faster in `rocm-slender`. From 256 tokens on, `experts` in `vulkan-grouped` is faster than `vulkan-strips` for
 `Q4_K` and `IQ4_NL` by up to 40%, and for `Q8_0` by up to 18% (equal at 256 tokens on an RTX 4070). For 1,024 tokens take `experts_f16` if its rounding is
 acceptable: it takes 50 to 75% of the time of `experts`.
+
+**On Apple GPUs**, `metal-strips` does `experts` and `experts_f16` from the same strips, in all the types that `rocm-strips` has. One CPU thread of an
+M5 Ultra lays 128 experts of 3 x 2048 x 768 weights (300 to 600 MiB) in 0.4 to 1.5 s, FP8 in 0.03 s; the strips are at most 0.2% larger, and the
+original is not needed after that. Microseconds of `experts` on an M5 Ultra, `n=128 k=8 h=2048 ffn=768`, timed in turn in one session:
+
+| Weights | | m=1 | m=4 | m=16 | m=64 | m=256 | m=1024 |
+|---|---|---|---|---|---|---|---|
+| `Q8_0` | `metal-strips` | 34.6 | 131 | 415 | 867 | 1398 | 2798 |
+| | `metal-grouped` | **26.2** | **113** | **396** | 1568 | 1544 | 3645 |
+| `Q4_K` | `metal-strips` | 34.1 | 93.6 | 339 | 914 | 1462 | 3085 |
+| | `metal-grouped` | **30.0** | **73.3** | **238** | 948 | 2252 | 5729 |
+| `Q6_K` | `metal-strips` | 35.0 | 99.4 | 339 | 1073 | 1805 | 4175 |
+| compressed-tensors, 4 bits, a scale for 32 | `metal-strips` | 29.2 | 76.6 | 265 | 884 | 1357 | 2797 |
+| NVFP4 | `metal-strips` | 34.7 | 88.9 | 322 | 838 | 1268 | 2589 |
+| FP8, a scale a row | `metal-strips` | 33.1 | 120 | 413 | 830 | 1283 | 2615 |
+
+- **For few tokens with `Q8_0` or `Q4_K` take `metal-grouped`**: it needs no laying out and is up to 1.4 times faster. With DeepSeek-V3's sizes
+  (`n=32 h=7168 ffn=2048`) that holds up to 4 tokens. From 64 tokens on, or 16 with those sizes, `metal-strips` takes 0.49 to 0.96 of its time.
+- `experts_f16` in `metal-strips` takes 0.54 to 0.63 of the time of `experts` at 256 and 1,024 tokens (`Q8_0`, `Q4_K`, 4-bit integers), and at 16 tokens a little more.
+
+**On Arm CPUs**, `cpu-neon-strips` does `experts` in 18 types (not FP8 and bfloat16) from the same strips on one thread. It is this repository's Arm product for
+grouped integers, called for each expert with its picks, up to 8 at a time, and takes as long as those products by themselves. Milliseconds on
+one thread of an M5 Ultra, `n=128 k=8 h=2048 ffn=768`:
+
+| Weights | m=1 | m=4 | m=16 | m=64 |
+|---|---|---|---|---|
+| `Q8_0` | 0.82 | 3.27 | 13.0 | 51.6 |
+| `Q4_K` | 1.33 | 5.07 | 18.0 | 64.9 |
+| `Q6_K` | 1.86 | 7.14 | 24.3 | 84.6 |
+| NVFP4 | 1.52 | 5.74 | 20.9 | 73.4 |
+| MXFP4 | 1.10 | 4.24 | 15.3 | 55.8 |
+| compressed-tensors, 4 bits, a scale for 32 | 1.01 | 4.02 | 15.5 | 58.4 |
+| MLX, 4 bits, a scale for 64 | 0.91 | 3.57 | 13.7 | 51.7 |
 
 ### Joined or one after another
 

@@ -1,0 +1,98 @@
+#version 460
+// Expert matrices packed by strips.h, for experts that few tokens picked, in float32: nothing is
+// rounded before the sums.
+//
+// A workgroup takes a strip of 16 rows and one tile of group.comp, whose tokens share the codes, TOKENS at a time. A lane has a
+// row, and every 16th block of 32 columns.
+//
+// Needs subgroups of exactly 32. Dispatch (strips, tiles); DIRECT (strips, picks), or for `down` (strips, tokens), and then the results
+// are the sums over a token's experts already.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+#define FROM_ZERO
+#include "matrix.glsl"
+layout(constant_id = 10) const uint TOKENS = 1;
+layout(constant_id = 11) const bool DOWN = false;    // a pick's activations are its own, not its token's
+layout(constant_id = 12) const bool DIRECT = false;  // each pick by itself, in its place, without group.comp. TOKENS is 1
+layout(constant_id = 13) const bool EVEN = false;    // the columns are a multiple of 32
+layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };              // [tokens or slots][columns / 4]
+layout(set = 0, binding = 2) readonly buffer Tiles { uvec4 tiles[]; };     // expert, first slot, tokens; .w: how many come before those for this
+layout(set = 0, binding = 3) readonly buffer TokenOf { int token_of[]; };
+layout(set = 0, binding = 4) readonly buffer Index { int idx[]; };         // [m][k]
+layout(set = 0, binding = 5) readonly buffer Weight { float weight[]; };  // [m][k]
+layout(set = 0, binding = 6) writeonly buffer Y { float y[]; };            // [slots][stride], or [m][stride]
+const bool SUMMED = DIRECT && DOWN;
+
+shared float partial[8][TOKENS][16];
+
+vec4 number(const Raw raw, uint quad, const Group g) {
+    const uint q = bytes_of(raw, quad);
+    vec4 w;
+    if (KIND == FP8) w = vec4(fp8_number(q & 255), fp8_number(q >> 8 & 255), fp8_number(q >> 16 & 255), fp8_number(q >> 24));
+    else w = vec4(q & 255, q >> 8 & 255, q >> 16 & 255, q >> 24) - g.zero;
+    return HAS_BIAS ? fma(vec4(g.scale), w, vec4(g.bias)) : w;
+}
+const bool WHOLE = HAS_BIAS;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, row = lane % 16, half_ = lane / 16;
+    const uint r = gl_WorkGroupID.x * 16 + row, blocks_ = (p.columns + 31) / 32;
+    const uint tiles_ = SUMMED ? p.k : 1;
+    float total = 0.0;
+    for (uint pick = gl_WorkGroupID.y * tiles_; pick < (gl_WorkGroupID.y + 1) * tiles_; ++pick) {
+        const uvec3 tile = DIRECT ? uvec3(idx[pick], pick, 1) : tiles[tiles[0].w + pick].xyz;
+        if (tile.x >= p.n) continue;
+        const uint from = tile.x * p.expert;
+        for (uint first = 0; first < tile.z; first += TOKENS) {
+            uint line[TOKENS];
+            float sum[TOKENS];
+            [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+                const uint slot = tile.y + min(first + t, tile.z - 1);
+                line[t] = DOWN ? slot : DIRECT ? slot / p.k : uint(token_of[slot]);
+                sum[t] = 0.0;
+            }
+            for (uint b = 2 * gl_SubgroupID + half_; b < blocks_; b += 16) {
+                const bool whole = EVEN || 32 * b + 32 <= p.columns;
+                vec4 w[8];
+                float scale[PARTED];
+                Raw raw[2];
+                [[unroll]] for (uint i = 0; i < 2; ++i) raw[i] = load(from, r, EVEN ? 32 * b + 16 * i : min(32 * b + 16 * i, p.columns - 16));
+                [[unroll]] for (uint i = 0; i < PARTED; ++i) {
+                    const Group g = group_of(from, r, EVEN ? 32 * b + 16 * i : min(32 * b + 16 * i, p.columns - 16));
+                    scale[i] = g.scale;
+                    [[unroll]] for (uint q = i * 4; q < i * 4 + 8 / PARTED; ++q) w[q] = number(raw[q / 4], q % 4, g);
+                }
+                [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+                    if (first + t >= tile.z) continue;
+                    const uint at = line[t] * (p.columns / 4) + 8 * b;
+                    [[unroll]] for (uint i = 0; i < PARTED; ++i) {
+                        float s = 0.0;
+                        [[unroll]] for (uint q = i * 4; q < i * 4 + 8 / PARTED; ++q) {
+                            const vec4 v = q < 4 || whole ? x[at + q] : vec4(0.0);
+                            [[unroll]] for (uint e = 0; e < 4; ++e) s = fma(w[q][e], v[e], s);
+                        }
+                        sum[t] = WHOLE ? sum[t] + s : fma(s, scale[i], sum[t]);
+                    }
+                }
+            }
+            [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+                sum[t] += subgroupShuffleXor(sum[t], 16);
+                if (half_ == 0) partial[gl_SubgroupID][t][row] = sum[t];
+            }
+            barrier();
+            if (gl_SubgroupID == 0 && half_ == 0)
+                [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+                    if (first + t >= tile.z) continue;
+                    float s = 0.0;
+                    [[unroll]] for (uint i = 0; i < 8; ++i) s += partial[i][t][row];
+                    if (SUMMED) total = fma(weight[pick], s, total);
+                    else y[(tile.y + first + t) * p.stride + p.offset + r] = s;
+                }
+            barrier();
+        }
+    }
+    if (SUMMED && gl_SubgroupID == 0 && half_ == 0) y[gl_WorkGroupID.y * p.stride + r] = total;
+}

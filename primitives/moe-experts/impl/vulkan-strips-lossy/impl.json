@@ -1,0 +1,37 @@
+{
+  "name": "vulkan-strips-lossy",
+  "summary": "LOSSY, for speed: activations and weights rounded to one float16 each, and on NVIDIA GPUs the sums over a row too. From strips of 16 rows, into which the weights are laid once, at load, on the CPU. For 64 tokens and more; one token, and experts that few tokens picked (up to 2 on NVIDIA; else up to 4, or 8 with codes of 8 bits), are computed in float32 and exact",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3, subgroups of 32, float16 arithmetic that keeps subnormal numbers and rounds to the nearest, and float16 cooperative matrices of 16 x 16 by 16 x 16 with float32 results (VK_KHR_cooperative_matrix). On NVIDIA GPUs those with float16 results are used. Tested on an RTX 4070 and a Radeon 8060S",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 46d8ada9b (MIT): crates/tr-model/src/vulkan/mm_cm.comp, its kernel for grouped integers (MM_FMT 20): what is rounded and where, one running sum over a whole row, of float16 numbers on an NVIDIA GPU (MM_ACC 3) and of float32 numbers otherwise, decoded rows and activations that the subgroups share in shared memory, codes read ahead into registers. With tr-infer's scaling and SwiGLU in place of those here, y has its bits on an RTX 4070 but for a few numbers. Changed: the powers of two against overflow. tr-infer has one for a row of activations, and only where the row is large; here each row of activations is always brought to a sum of magnitudes from 2^14 to 2^15, and each row of weights below 1, so that no sum can overflow and small weights keep their digits. The pick's weight is applied after `down`, not before its activations are rounded. New: all types of weights but grouped integers and Q8_0; tiles of 32 tokens for smaller groups. Left out: gate, up and SwiGLU in one pass, which the original has for 8 bits. strips.h, strips.cpp, few.comp (from int_groups_few.comp there), group.comp, combine.comp, matrix.glsl and math.glsl are from vulkan-strips beside this (MIT, same author). The block layouts, the unpacking of the scales of Q4_K and Q5_K and IQ4_NL's 16 values follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "experts": {
+      "type": {
+        "values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 100, 101, 102, 103, 104, 200, 201, 202, 203, 204]
+      },
+      "n": {
+        "max": 1024
+      },
+      "h": {
+        "multiple_of": 16
+      },
+      "ffn": {
+        "multiple_of": 16
+      }
+    }
+  },
+  "lossy": {
+    "experts": {
+      "why": "x, the weights and the gated activations are rounded to float16; on NVIDIA GPUs the sums over a row are float16 too",
+      "limit": {
+        "y": 0.025
+      },
+      "median_limit": 0.008
+    }
+  }
+}
