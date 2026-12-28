@@ -1,0 +1,37 @@
+#version 460
+// x, times the norm's weights if there are any, as the tiles take it (split.glsl). Also a workgroup's sums, for the norm of x^2 (without the
+// weights), and of the products with the gate of a shared expert. Dispatch (ceil(k / 256), m rounded up to a multiple of 16).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "split.glsl"
+layout(push_constant) uniform Push {
+    uvec2 x, weight, gate;  // [m][k], [k] or null, [k] or null
+    uvec2 parts, scales, squares, dots;  // the last two [m][ceil(k / 256)]
+    uint k, m;
+} p;
+shared vec2 sums[8];
+
+void main() {
+    const uint t = gl_WorkGroupID.y, j = gl_GlobalInvocationID.x;
+    const bool there = j < p.k && t < p.m;
+    float v = there ? Floats(p.x).v[t * p.k + j] : 0.0;
+    vec2 s = vec2(0.0);
+    if (given(p.weight)) {
+        s.x = v * v;
+        v *= there ? Floats(p.weight).v[j] : 0.0;
+    }
+    if (given(p.gate) && there) s.y = v * Floats(p.gate).v[j];
+    if (given(p.weight) || given(p.gate)) {
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = s;
+        barrier();
+        if (gl_LocalInvocationIndex == 0 && t < p.m) {
+            s = sums[0];
+            [[unroll]] for (uint i = 1; i < 8; ++i) s += sums[i];
+            const uint at = t * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+            if (given(p.weight)) ToFloats(p.squares).v[at] = s.x;
+            if (given(p.gate)) ToFloats(p.dots).v[at] = s.y;
+        }
+    }
+    split(v, t, p.k, p.parts, p.scales);
+}

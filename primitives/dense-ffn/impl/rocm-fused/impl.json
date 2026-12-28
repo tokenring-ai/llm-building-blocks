@@ -1,0 +1,14 @@
+{
+  "name": "rocm-fused",
+  "summary": "Two launches for one token, and up to eight of bfloat16, with waves for gate beside waves for up; five for a batch, on the matrix instructions, with gate and up side by side in one launch. 1.5 to 2 times faster than separate steps for a shared expert, 1.01 to 1.14 times for one token of a large block",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at d73411b69 (MIT), crates/tr-model/src/hip/kernels.hip: the sequence of steps (enqueue_dense_ffn, mtp_rmsnorm_m, swiglu_plain, add_vec_combine), which it launches one after another, with activations rounded to 8 bits or bfloat16 for most products. The joined kernels are new here, and nothing is rounded in ffn. Their products are from this repository (MIT, same author), from its files for the same GPU: dense-matmul/rocm-wmma (bfloat16: rows for a few tokens, tiles; from kernels.hip and dense_wmma.hip), quantized-matmul/rocm-wmma (Q8_0, Q4_K; from wmma_gemm.hip) and float-quant-matmul/rocm-wmma (NVFP4). Changed: a launch multiplies with several matrices side by side; the activations are split together with the norm's weight, and the norm's division comes after the products; in the kernels for few tokens a wave reads one matrix, gate or up, and hands its sums to its neighbour for the activation. The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "ffn": {"type": {"values": [8, 12, 30, 100]}},
+    "ffn_bf16": {"type": {"values": [30]}}
+  }
+}

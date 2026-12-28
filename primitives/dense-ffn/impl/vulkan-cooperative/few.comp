@@ -1,0 +1,95 @@
+#version 460
+// The feed-forward block (../../SPEC.md) for a few tokens, in two dispatches; -DFORMAT as in common.glsl, -DROUNDED for `ffn_bf16`.
+//
+//   front (DOWN false)  norm, gate and up, activation. Even subgroups multiply with rows of gate, odd ones with the same rows of up; then they
+//                       put the products together. A workgroup reads all of x, so it adds up the norm itself: dividing the finished products is
+//                       as good as dividing x. Dispatch (ceil(ffn / (4 * ROWS)), ceil(m / TOKENS)); one more along x if there is a token gate
+//   back (DOWN true)    down, times the token gate, plus the residual. Dispatch (ceil(h / (8 * ROWS)), ceil(m / TOKENS))
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "rows.glsl"
+#include "activation.glsl"
+layout(constant_id = 4) const bool DOWN = false;
+layout(push_constant) uniform Push {
+    uvec2 W[2], S[2];     // gate and up, or down
+    uvec2 x, weight;      // [m][k]; the norm's [h] or null
+    uvec2 token_gate, c;  // [h] or null; the tokens' gates [m]
+    uvec2 r, y;           // the residual or null; what comes out: [m][ffn], or [m][h]
+    float last[2], eps, limit;  // last: what the products are multiplied by
+    uint h, ffn, m, act;
+} p;
+#ifdef ROUNDED
+const bool ROUND = true;
+#else
+const bool ROUND = false;
+#endif
+shared float products[8][ROWS * TOKENS];
+
+float inverse_root(float squares) { return inversesqrt(squares / float(p.h) + p.eps); }
+
+void token_gates(uint t0) {
+    float dot[TOKENS], squares[TOKENS];
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) dot[t] = squares[t] = 0.0;
+    for (uint j = gl_LocalInvocationIndex; j < p.h; j += 256) {
+        const float gate = Floats(p.token_gate).v[j], by = given(p.weight) ? Floats(p.weight).v[j] : 1.0;
+        [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+            const float v = t0 + t < p.m ? Floats(p.x).v[(t0 + t) * p.h + j] : 0.0;
+            squares[t] = fma(v, v, squares[t]);
+            dot[t] = fma(v * by, gate, dot[t]);
+        }
+    }
+    block_sum(dot);
+    if (given(p.weight)) block_sum(squares);
+    const uint t = gl_LocalInvocationIndex;
+    if (t < TOKENS && t0 + t < p.m) ToFloats(p.c).v[t0 + t] = sigmoid(given(p.weight) ? dot[t] * inverse_root(squares[t]) : dot[t]);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, t0 = gl_WorkGroupID.y * TOKENS;
+    if (!DOWN && given(p.token_gate) && gl_WorkGroupID.x == gl_NumWorkGroups.x - 1) {
+        token_gates(t0);
+        return;
+    }
+    const uint k = DOWN ? p.ffn : p.h, n = DOWN ? p.h : p.ffn, which = DOWN ? 0 : sg % 2;
+    const uint r0 = DOWN ? (gl_WorkGroupID.x * 8 + sg) * ROWS : (gl_WorkGroupID.x * 4 + sg / 2) * ROWS;
+    const uvec2 W = which == 0 ? p.W[0] : p.W[1], S = which == 0 ? p.S[0] : p.S[1], weight = DOWN ? uvec2(0) : p.weight;
+    float sum[ROWS][TOKENS], squares[TOKENS];
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+        squares[t] = 0.0;
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) sum[r][t] = 0.0;
+    }
+    for (uint c0 = 0; c0 < k; c0 += COLUMNS) {
+        const uint columns = min(COLUMNS, k - c0);
+        barrier();
+        stage(p.x, weight, k, p.m, t0, c0, columns, ROUND, squares);
+        barrier();
+        multiply(W, S, k, n, r0, c0, columns, gl_WorkGroupID.x * 8 + sg, sum);
+    }
+    float by[TOKENS];
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) by[t] = 1.0;
+    if (given(weight)) {
+        block_sum(squares);
+        [[unroll]] for (uint t = 0; t < TOKENS; ++t) by[t] = inverse_root(squares[t]);
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; ++r)
+        [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+            const float s = subgroupAdd(sum[r][t]);
+            if (lane == (r * TOKENS + t) % 32) products[sg][r * TOKENS + t] = s;
+        }
+    barrier();
+    if (!DOWN && sg % 2 == 1) return;
+    for (uint i = lane; i < ROWS * TOKENS; i += 32) {
+        const uint r = r0 + i / TOKENS, t = t0 + i % TOKENS;
+        if (r >= n || t >= p.m) continue;
+        float v = products[sg][i] * p.last[0] * by[i % TOKENS];
+        if (ROUND) v = to_bf16(v);
+        if (!DOWN) {
+            float u = products[sg + 1][i] * p.last[1] * by[i % TOKENS];
+            if (ROUND) u = to_bf16(u);
+            ToFloats(p.y).v[t * n + r] = activate(p.act, p.limit, v, u);
+        } else {
+            if (given(p.c)) v *= Floats(p.c).v[t];
+            ToFloats(p.y).v[t * n + r] = given(p.r) ? Floats(p.r).v[t * n + r] + v : v;
+        }
+    }
+}

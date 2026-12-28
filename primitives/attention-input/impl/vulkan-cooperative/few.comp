@@ -1,0 +1,74 @@
+#version 460
+// The attention's input (../../SPEC.md) for a few tokens: norm, one of the three products, and its heads, in one dispatch; -DFORMAT as in
+// common.glsl. The dispatches for q, k and v need no barrier between them.
+//
+// A workgroup computes HEADS whole heads, PASSES times 8 * ROWS rows. It reads all of x, so it adds up the norm itself: dividing the finished
+// products is as good as dividing x. The products go to shared memory, and then a subgroup ends a head of a token.
+// Dispatch (ceil(heads / HEADS), ceil(m / TOKENS)).
+//
+// With PLAIN it only writes the products, divided by the norm, [m][heads * dim], for finish.comp: for heads that do not fit into shared memory.
+// Dispatch (ceil(heads * dim / (8 * ROWS)), ceil(m / TOKENS)).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "rows.glsl"
+layout(constant_id = 4) const uint HEADS = 1;
+layout(constant_id = 5) const uint PASSES = 1;
+layout(constant_id = 6) const uint VALUES = 1024;  // products of a workgroup: TOKENS * HEADS * dim, and at least 8 * ROWS * TOKENS
+layout(constant_id = 7) const bool PLAIN = false;
+layout(push_constant) uniform Push {
+    uvec2 W, S, x, weight;  // the matrix [heads * dim][h] and its scales; [m][h]; the input's norm [h]
+    uvec2 bias, norm;       // [heads * dim] or null; the heads' norm [dim] or null
+    uvec2 pos, rope, to;    // rows of [][rot / 2][2]; [m][heads][dim]
+    float last, eps, head_eps;  // last: what the products are multiplied by
+    uint h, m, heads, dim, rot, adjacent;  // rot: 0 for v
+} p;
+shared float products[VALUES];
+uint own;         // which of the products are the head's
+float factor;
+#define PRODUCT(J) (products[own + (J)] * factor)
+#include "heads.glsl"
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, t0 = gl_WorkGroupID.y * TOKENS, n = p.heads * p.dim;
+    const uint first = PLAIN ? gl_WorkGroupID.x * 8 * ROWS : gl_WorkGroupID.x * HEADS * p.dim, wanted = PLAIN ? 8 * ROWS : HEADS * p.dim;
+    float squares[TOKENS], unused[TOKENS];
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) squares[t] = unused[t] = 0.0;
+    for (uint pass = 0; pass < PASSES; ++pass) {
+        const uint in_ = (pass * 8 + sg) * ROWS;
+        float sum[ROWS][TOKENS];
+        [[unroll]] for (uint r = 0; r < ROWS; ++r)
+            [[unroll]] for (uint t = 0; t < TOKENS; ++t) sum[r][t] = 0.0;
+        for (uint c0 = 0; c0 < p.h; c0 += COLUMNS) {
+            const uint columns = min(COLUMNS, p.h - c0);
+            if (pass == 0 || p.h > COLUMNS) {
+                barrier();
+                if (pass == 0) stage(p.x, p.weight, p.h, p.m, t0, c0, columns, false, squares);
+                else stage(p.x, p.weight, p.h, p.m, t0, c0, columns, false, unused);
+                barrier();
+            }
+            multiply(p.W, p.S, p.h, n, first + in_, c0, columns, gl_WorkGroupID.x * 8 + sg, sum);
+        }
+        [[unroll]] for (uint r = 0; r < ROWS; ++r)
+            [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+                const float s = subgroupAdd(sum[r][t]);
+                if (lane == (r * TOKENS + t) % 32 && in_ + r < wanted) products[t * wanted + in_ + r] = s;
+            }
+    }
+    block_sum(squares);  // waits for the products, too
+    float by[TOKENS];
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) by[t] = inversesqrt(squares[t] / float(p.h) + p.eps) * p.last;
+    if (PLAIN) {
+        for (uint i = gl_LocalInvocationIndex; i < wanted * TOKENS; i += 256) {
+            const uint r = first + i % wanted, t = i / wanted;
+            if (r < n && t0 + t < p.m) ToFloats(p.to).v[(t0 + t) * n + r] = products[i] * by[t];
+        }
+        return;
+    }
+    for (uint i = sg; i < HEADS * TOKENS; i += 8) {
+        const uint head = gl_WorkGroupID.x * HEADS + i % HEADS, t = i / HEADS;
+        if (head >= p.heads || t0 + t >= p.m) continue;
+        own = (t * HEADS + i % HEADS) * p.dim;
+        factor = by[t];
+        write_head(t0 + t, head);
+    }
+}

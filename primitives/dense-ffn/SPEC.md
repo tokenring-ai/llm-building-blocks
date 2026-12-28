@@ -209,6 +209,86 @@ one encoder with a barrier after each; the median of 5 rounds. SiLU, norm and re
   rearranged at load, which no Metal kernel of `float-quant-matmul` does. `Q8_0` and `Q4_K`, whose steps use such weights already, show what joining as such is worth:
   2 to 14% from 256 tokens on with large matrices, 1.1 to 1.4 times with small ones.
 
+### On an AMD GPU: yes, the same way
+
+Radeon 8060S (a GPU in the processor, about 230 GB/s of memory), microseconds, `rocm-fused` against the ROCm kernels of those primitives and tr-infer's step kernels, measured in the same way:
+
+| `h` x `ffn` | Weights | 1 token | 4 tokens | 16 tokens | 64 tokens | 256 tokens | 1,024 tokens |
+|---|---|---|---|---|---|---|---|
+| 4096 x 14336 | bfloat16 | 1,601 / 1,611 (1.01) | 1,587 / 1,626 (1.02) | 2,355 / 2,382 (1.01) | 3,227 / 3,285 (1.02) | 6,934 / 7,368 (1.06) | 24,379 / 26,373 (1.08) |
+| 4096 x 14336 | `Q8_0` | 864 / 910 (1.05) | 885 / 919 (1.04) | 923 / 975 (1.06) | 2,239 / 2,329 (1.04) | 8,623 / 8,837 (1.02) | 34,564 / 35,295 (1.02) |
+| 4096 x 14336 | `Q4_K` | 474 / 520 (1.10) | 631 / 677 (1.07) | 679 / 733 (1.08) | 2,413 / 2,492 (1.03) | 9,387 / 9,656 (1.03) | 37,339 / 38,155 (1.02) |
+| 4096 x 14336 | NVFP4 | 447 / 488 (1.09) | 762 / 829 (1.09) | 792 / 868 (1.10) | 1,934 / 2,130 (1.10) | 6,892 / 7,631 (1.11) | 28,170 / 29,608 (1.05) |
+| 2560 x 9728 | bfloat16 | 644 / 665 (1.03) | 660 / 684 (1.04) | 713 / 732 (1.03) | 838 / 895 (1.07) | 2,885 / 2,983 (1.03) | 11,473 / 12,110 (1.06) |
+| 2560 x 9728 | `Q8_0` | 368 / 389 (1.06) | 406 / 430 (1.06) | 434 / 453 (1.04) | 1,001 / 1,051 (1.05) | 3,986 / 3,933 (0.99) | 14,783 / 15,096 (1.02) |
+| 2560 x 9728 | `Q4_K` | 164 / 174 (1.06) | 284 / 319 (1.12) | 312 / 354 (1.14) | 1,070 / 1,132 (1.06) | 4,228 / 4,355 (1.03) | 16,053 / 16,442 (1.02) |
+| 2560 x 9728 | NVFP4 | 162 / 185 (1.14) | 257 / 288 (1.12) | 280 / 318 (1.13) | 808 / 960 (1.19) | 2,987 / 3,226 (1.08) | 12,243 / 12,531 (1.02) |
+| 2560 x 768 | bfloat16 | 18.9 / 29.8 (1.58) | 25.6 / 34.1 (1.33) | 37.6 / 58.5 (1.56) | 87.7 / 108 (1.24) | 304 / 319 (1.05) | 1,102 / 1,328 (1.20) |
+| 2560 x 768 | `Q8_0` | 15.5 / 29.6 (1.91) | 36.4 / 58.2 (1.60) | 39.7 / 60.9 (1.53) | 104 / 135 (1.29) | 352 / 378 (1.07) | 1,361 / 1,549 (1.14) |
+| 2560 x 768 | `Q4_K` | 15.2 / 28.4 (1.87) | 37.1 / 58.6 (1.58) | 40.5 / 61.2 (1.51) | 112 / 142 (1.27) | 377 / 403 (1.07) | 1,464 / 1,645 (1.12) |
+| 2560 x 768 | NVFP4 | 14.7 / 28.9 (1.97) | 30.1 / 51.8 (1.72) | 33.2 / 56.5 (1.70) | 88.7 / 108 (1.22) | 297 / 346 (1.16) | 1,119 / 1,262 (1.13) |
+
+- **Small blocks are 1.5 to 2 times faster for 1 to 16 tokens** (bfloat16 with 4 tokens 1.3), and 1.05 to 1.3 times for larger batches. When 300 MB of such blocks are gone through in turn, so that no weights are in the cache, one token is still 1.2 to 1.6 times faster.
+- Large blocks gain 1 to 19%, except for `Q8_0` at 2560 x 9728 with 256 tokens, which is level (1.04 and 1.05 in other runs). With one token the time is that of the memory: 352 MB of bfloat16 in 1.6 ms are 220 GB/s.
+- **A wave should read one matrix.** The first form gave each wave rows of both `gate` and `up`, so that it could go on to the activation alone. It was slower than separate
+  launches for some sizes, with eight tokens of bfloat16 more than two times. Waves for `gate` beside waves for `up`, which pass their sums on through shared memory, are not.
+- `gate` and `up` in one launch were never clearly slower than in a launch each here, unlike on the larger GPU above.
+- `Q8_0` and `Q4_K` get slower from 16 to 64 tokens by much more than bfloat16: their activations are split into two digits and multiplied twice at full precision. An engine that rounds activations to 8 bits
+  needs half the time at 256 tokens (tr-infer's own steps: 2.1 ms for `Q8_0`, 1.9 ms for `Q4_K` at 2560 x 9728) and is off by about 2e-3 and 8e-4 of the result.
+- `ffn_bf16`, which is what tr-infer runs for bfloat16 batches, takes 1.5 ms at 2560 x 9728 and 256 tokens, half of `ffn`, and is 0 to 7% faster than tr-infer's own steps with large blocks, 14 to 35% with 2560 x 768.
+
+### On Vulkan: yes, on both makes of GPU
+
+`vulkan-cooperative` against the Vulkan kernels of the same primitives and shaders for norm, activation and addition. All dispatches are in one command buffer with a barrier after each step; 11 rounds, in turns, after half a
+second of warming up. The matrices of the steps are the same, but each product there takes activations of its own, which were made beforehand. Microseconds, on a **Radeon 8060S** (driver RADV):
+
+| `h` x `ffn` | Weights | 1 token | 4 tokens | 16 tokens | 64 tokens | 256 tokens | 1,024 tokens |
+|---|---|---|---|---|---|---|---|
+| 4096 x 14336 | bfloat16 | 1,599 / 1,603 (1.00) | 1,635 / 1,734 (1.06) | 2,302 / 2,312 (1.00) | 3,586 / 3,682 (1.03) | 9,739 / 10,026 (1.03) | 36,442 / 38,440 (1.05) |
+| 4096 x 14336 | `Q8_0` | 850 / 945 (1.11) | 906 / 1,108 (1.22) | 1,156 / 1,224 (1.06) | 3,383 / 3,728 (1.10) | 10,898 / 11,161 (1.02) | 41,479 / 42,476 (1.02) |
+| 4096 x 14336 | `Q4_K` | 455 / 470 (1.03) | 592 / 1,140 (1.92) | 1,160 / 1,206 (1.04) | 3,411 / 3,782 (1.11) | 11,146 / 11,598 (1.04) | 40,798 / 41,643 (1.02) |
+| 4096 x 14336 | NVFP4 | 484 / 493 (1.02) | 782 / 1,347 (1.72) | 1,218 / 1,449 (1.19) | 2,157 / 2,281 (1.06) | 7,770 / 8,256 (1.06) | 29,828 / 30,960 (1.04) |
+| 2560 x 9728 | bfloat16 | 638 / 676 (1.06) | 657 / 701 (1.07) | 778 / 849 (1.09) | 1,290 / 1,344 (1.04) | 4,106 / 4,263 (1.04) | 15,005 / 15,673 (1.04) |
+| 2560 x 9728 | `Q8_0` | 363 / 368 (1.01) | 442 / 508 (1.15) | 548 / 590 (1.08) | 1,337 / 1,556 (1.16) | 4,863 / 5,052 (1.04) | 18,096 / 18,834 (1.04) |
+| 2560 x 9728 | `Q4_K` | 194 / 211 (1.08) | 311 / 499 (1.60) | 504 / 553 (1.10) | 1,464 / 1,771 (1.21) | 4,919 / 5,345 (1.09) | 17,945 / 18,807 (1.05) |
+| 2560 x 9728 | NVFP4 | 209 / 200 (0.96) | 304 / 447 (1.47) | 475 / 538 (1.13) | 935 / 1,055 (1.13) | 3,217 / 3,441 (1.07) | 12,521 / 13,063 (1.04) |
+| 2560 x 768 | bfloat16 | 17.9 / 27.3 (1.53) | 25.2 / 42.8 (1.70) | 58.6 / 78.8 (1.34) | 137 / 175 (1.28) | 392 / 492 (1.26) | 1,446 / 1,744 (1.21) |
+| 2560 x 768 | `Q8_0` | 16.1 / 25.3 (1.57) | 41.8 / 58.4 (1.40) | 56.0 / 67.4 (1.20) | 180 / 212 (1.18) | 460 / 611 (1.33) | 1,851 / 2,219 (1.20) |
+| 2560 x 768 | `Q4_K` | 15.1 / 22.6 (1.50) | 34.1 / 65.7 (1.93) | 63.6 / 77.5 (1.22) | 186 / 217 (1.17) | 460 / 605 (1.31) | 1,963 / 2,232 (1.14) |
+| 2560 x 768 | NVFP4 | 18.8 / 29.4 (1.56) | 38.5 / 63.3 (1.64) | 59.3 / 75.4 (1.27) | 127 / 164 (1.29) | 346 / 428 (1.24) | 1,237 / 1,538 (1.24) |
+
+and on a **GeForce RTX 4070**:
+
+| `h` x `ffn` | Weights | 1 token | 4 tokens | 16 tokens | 64 tokens | 256 tokens | 1,024 tokens |
+|---|---|---|---|---|---|---|---|
+| 4096 x 14336 | bfloat16 | 771 / 791 (1.03) | 824 / 854 (1.04) | 1,228 / 1,286 (1.05) | 2,042 / 2,148 (1.05) | 5,844 / 7,011 (1.20) | 23,327 / 27,115 (1.16) |
+| 4096 x 14336 | `Q8_0` | 424 / 428 (1.01) | 540 / 972 (1.80) | 945 / 1,001 (1.06) | 1,183 / 1,287 (1.09) | 4,240 / 4,348 (1.03) | 15,412 / 15,860 (1.03) |
+| 4096 x 14336 | `Q4_K` | 232 / 240 (1.03) | 463 / 644 (1.39) | 624 / 659 (1.06) | 900 / 975 (1.08) | 3,457 / 3,538 (1.02) | 12,783 / 13,183 (1.03) |
+| 4096 x 14336 | NVFP4 | 240 / 256 (1.07) | 583 / 824 (1.41) | 812 / 848 (1.04) | 1,253 / 1,428 (1.14) | 4,726 / 4,993 (1.06) | 18,437 / 19,392 (1.05) |
+| 2560 x 9728 | bfloat16 | 328 / 347 (1.06) | 345 / 397 (1.15) | 587 / 674 (1.15) | 1,054 / 1,099 (1.04) | 2,589 / 3,450 (1.33) | 10,220 / 12,616 (1.23) |
+| 2560 x 9728 | `Q8_0` | 182 / 197 (1.08) | 250 / 382 (1.53) | 354 / 400 (1.13) | 508 / 571 (1.12) | 1,397 / 1,554 (1.11) | 5,222 / 5,495 (1.05) |
+| 2560 x 9728 | `Q4_K` | 105 / 119 (1.14) | 244 / 299 (1.22) | 299 / 327 (1.10) | 432 / 498 (1.15) | 1,415 / 1,559 (1.10) | 5,383 / 5,632 (1.05) |
+| 2560 x 9728 | NVFP4 | 103 / 117 (1.13) | 285 / 443 (1.55) | 387 / 470 (1.22) | 604 / 694 (1.15) | 2,114 / 2,292 (1.08) | 8,140 / 8,658 (1.06) |
+| 2560 x 768 | bfloat16 | 18.8 / 28.0 (1.49) | 30.6 / 55.4 (1.81) | 70.9 / 83.6 (1.18) | 115 / 145 (1.25) | 295 / 414 (1.40) | 998 / 1,354 (1.36) |
+| 2560 x 768 | `Q8_0` | 19.3 / 26.9 (1.39) | 32.9 / 49.1 (1.49) | 34.0 / 50.9 (1.50) | 58.6 / 81.9 (1.40) | 156 / 246 (1.57) | 549 / 691 (1.26) |
+| 2560 x 768 | `Q4_K` | 17.7 / 25.2 (1.42) | 31.1 / 49.0 (1.58) | 32.2 / 49.8 (1.55) | 57.8 / 81.0 (1.40) | 157 / 240 (1.53) | 566 / 704 (1.24) |
+| 2560 x 768 | NVFP4 | 17.7 / 33.4 (1.89) | 43.4 / 68.9 (1.59) | 45.5 / 71.6 (1.57) | 77.7 / 112 (1.44) | 230 / 316 (1.37) | 793 / 977 (1.23) |
+
+- **A shared expert is 1.4 to 1.9 times faster for one token**, 1.4 to 1.9 for four and 1.1 to 1.6 for batches.
+- With one token a large block gains little, 0 to 14%: the time is that of reading the weights. **In one case joining loses**: NVFP4 at 2560 x 9728 on the Radeon takes 4% longer than the steps.
+- With four tokens `Q8_0`, `Q4_K` and NVFP4 gain 1.15 to 1.9 times. Much of that is not from joining: the block still multiplies four tokens in float32, row by row, where the separate products already use matrix instructions, which want 16 at a time.
+- How many rows a subgroup should take was found by trying, and the wrong number costs up to ten times: with eight rows and four tokens of `Q4_K` the Radeon's registers do not suffice, and one block took 6.7 ms and not 0.6.
+- The RTX 4070 reads bfloat16 faster in vectors of 16 bytes than in words: 18.8 microseconds and not 30.2 for one token at 2560 x 768. The Radeon does not.
+- **NVIDIA's cooperative matrices add up less exactly than float32 does, always to the same side.** Sums over 64 columns, as in `dense-matmul/vulkan-tr-infer`, were enough for every test there, but far in the tail of GELU, where an error
+  of `g` counts many times, they led to 3.3e-6, more than the bound. Sums over 16 columns, or 32 with 33 to 64 tokens, bring at most 2.1e-6, and are up to 17% faster on that card.
+
+Against tr-infer's own Vulkan kernels for one and four tokens (`q8.comp`, `iq_q8.comp`, `bf16_f32.comp`) in place of the products: bfloat16, where both compute the same (5e-7 apart), takes 1.01 to 1.9 times as long there. For `Q8_0` and `Q4_K` it
+rounds activations to 8 bits and is off by 0.3 to 1.4%, once by 12% where a sum nearly cancels; it needs 0.99 to 1.7 times the block's time, except with four tokens of `Q4_K` in large blocks on the RTX 4070, where it is faster (0.75 and 0.78). For NVFP4 it needs 1.7 to 4.7 times
+as long. Its kernels for larger batches were not compared.
+
+Random cases on both GPUs, 400 with sizes, activations and gates of all kinds: those that missed the bound of `ffn` were 7 on the Radeon and 6 on the RTX 4070, all with acts 3 and 4, no norm and a small `limit`, as described under [Accuracy](#accuracy). One of
+`ffn_bf16` missed on the Radeon: a sum lay 2.391e-7 of the sizes of its terms from the middle between two bfloat16, was rounded to the other side, and the test allows that up to 2^-22 = 2.384e-7.
+
 ### On a CPU: for batches with AMX
 
 One core of a Xeon Max 9470, milliseconds, `cpu-fused` against the AVX-512 and AMX kernels of those primitives. Three placements of all buffers in memory, 4 rounds each.

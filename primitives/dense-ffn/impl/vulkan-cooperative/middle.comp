@@ -1,0 +1,34 @@
+#version 460
+// Between the products of a batch: adds up the splits of gate and up, divides by the norm, applies the activation, and splits the result for the
+// tiles of down (split.glsl). Also the gates of a shared expert. Dispatch (ceil(ffn / 256), m rounded up to a multiple of 16).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "split.glsl"
+#include "activation.glsl"
+layout(push_constant) uniform Push {
+    uvec2 gate, up;         // [splits][m][ffn]
+    uvec2 squares, dots, c;  // of split_x.comp, or null; the tokens' gates [m]
+    uvec2 parts, scales;
+    float last[2], eps, limit;
+    uint h, ffn, m, act, splits;
+} p;
+
+void main() {
+    const uint t = gl_WorkGroupID.y, j = gl_GlobalInvocationID.x, parts = (p.h + 255) / 256;
+    float v = 0.0;
+    if (t < p.m) {
+        const float by = given(p.squares) ? inversesqrt(row_sum(p.squares, t, parts) / float(p.h) + p.eps) : 1.0;
+        if (given(p.dots) && gl_WorkGroupID.x == 0 && gl_SubgroupID == 0) {
+            const float dot = row_sum(p.dots, t, parts) * by;
+            if (gl_SubgroupInvocationID == 0) ToFloats(p.c).v[t] = sigmoid(dot);
+        }
+        if (j < p.ffn) {
+            float g = add_up(p.gate, p.splits, p.m, p.ffn, t, j) * p.last[0] * by, u = add_up(p.up, p.splits, p.m, p.ffn, t, j) * p.last[1] * by;
+#ifdef ROUNDED
+            g = to_bf16(g), u = to_bf16(u);
+#endif
+            v = activate(p.act, p.limit, g, u);
+        }
+    }
+    split(v, t, p.ffn, p.parts, p.scales);
+}

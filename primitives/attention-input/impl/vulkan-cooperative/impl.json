@@ -1,0 +1,13 @@
+{
+  "name": "vulkan-cooperative",
+  "summary": "The whole step in one dispatch for one token, and up to eight of bfloat16, in float32; in three for a batch, on cooperative matrices: the activations are taken apart once for the three matrices. 1.06 to 2.6 times faster than separate steps on an RTX 4070 and a Radeon 8060S",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3, subgroups of 32 with shuffles and arithmetic, and buffer device addresses (NVIDIA, AMD from RDNA). For batches cooperative matrices are used if there are any",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The structure is that of attention-input/rocm-wmma in this repository (MIT, same author), written for Vulkan; tr-infer has no joined kernel for this step, but launches its parts one after another (crates/tr-model/src/vulkan at d73411b69), with activations rounded to 8 bits for Q8_0, Q4_K and NVFP4. Their products are from this repository (MIT, same author), from its files for Vulkan: quantized-matmul/vulkan-cooperative (tile_codes.comp, the splitting into digits, and the rows of Q8_0 and Q4_K), float-quant-matmul/vulkan-cooperative (tile_fp4.comp, for NVFP4 only) and dense-matmul/vulkan-tr-infer (tile_bf16.comp and the staging of activations in shared memory in rows.glsl; from tr-infer's mm_cm.comp and bf16_f32.comp, MIT). The files for the products are the same as in dense-ffn/vulkan-cooperative. Changed: the three products have no barrier between them; the activations are split once, together with the norm's weight, and the norm's division comes after the products; for a few tokens a workgroup computes whole heads and ends them itself; bfloat16 tiles begin their sums anew more often on NVIDIA's GPUs. A subgroup does bias, norm and rotation of a head (heads.glsl, after that ROCm implementation). Left out: writing to the cache, angles from positions and frequencies (a table does it). The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "prepare": {"type": {"values": [8, 12, 30, 100]}}
+  }
+}

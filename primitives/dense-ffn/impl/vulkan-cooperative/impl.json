@@ -1,0 +1,14 @@
+{
+  "name": "vulkan-cooperative",
+  "summary": "Two dispatches for one token, up to four in most cases and eight of bfloat16, in float32; four steps for a batch, on cooperative matrices, with gate and up side by side. 1.4 to 1.9 times faster than separate steps for a shared expert with one token, and 0.96 to 1.14 times for a large block",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3, subgroups of 32 with shuffles and arithmetic, and buffer device addresses (NVIDIA, AMD from RDNA). For batches cooperative matrices are used if there are any",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The structure is that of dense-ffn/rocm-fused in this repository (MIT, same author), written for Vulkan; tr-infer has no joined kernel for this block, but launches the steps one after another (crates/tr-model/src/vulkan at d73411b69), with activations rounded to 8 bits for Q8_0, Q4_K and NVFP4. Their products are from this repository (MIT, same author), from its files for Vulkan: quantized-matmul/vulkan-cooperative (tile_codes.comp, the splitting into digits, and the rows of Q8_0 and Q4_K), float-quant-matmul/vulkan-cooperative (tile_fp4.comp, for NVFP4 only) and dense-matmul/vulkan-tr-infer (tile_bf16.comp and the staging of activations in shared memory in rows.glsl; from tr-infer's mm_cm.comp and bf16_f32.comp, MIT). Changed: the products of gate and up have no barrier between them; the activations are split together with the norm's weight, and the norm's division comes after the products; for a few tokens a subgroup multiplies with rows of gate and its neighbour with those of up, and one of them applies the activation; bfloat16 tiles begin their sums anew more often on NVIDIA's GPUs, whose matrices add up less exactly than float32; NVFP4's codes become float16 numbers by moving bits in the kernels for few tokens too. New: the exponential and the normal distribution's tail, a polynomial fitted for this. The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "ffn": {"type": {"values": [8, 12, 30, 100]}},
+    "ffn_bf16": {"type": {"values": [30]}}
+  }
+}

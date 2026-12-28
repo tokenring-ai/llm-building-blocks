@@ -76,6 +76,8 @@ QWEN3_30B = (2048, 32, 4, 128)
 TESTS = (
     # the smallest sizes; widths and heads that are no multiple of a vector or of a tile
     [case(t, m, fit(t, h), *s) for t in TYPES for m in (1, 2, 3, 9, 40) for h, *s in ((32, 1, 1, 32), (300, 3, 1, 18), (800, 5, 5, 40), (1300, 6, 2, 96))]
+    # an odd number of channels: every second row of bfloat16 begins in the middle of a word
+    + [case(30, m, h, 3, 1, dim, n, n) for h, dim in ((33, 32), (1025, 64), (1301, 40)) for m in (1, 2, 5, 9, 40) for n in (0, 1)]
     # every choice of bias, norms and rotation
     + [case(t, m, 256, 4, 2, 64, b, n, rot, a) for t in TYPES for m in (1, 5, 33) for b in (0, 1) for n in (0, 1) for rot, a in ((64, 0), (64, 1), (0, 0), (48, 0), (22, 1))]
     # both sides of every switch between ways to multiply

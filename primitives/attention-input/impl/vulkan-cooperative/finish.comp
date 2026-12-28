@@ -1,0 +1,34 @@
+#version 460
+// The end of a batch, for one of the three matrices: adds up the splits, divides by the input's norm, and does the heads (heads.glsl), a subgroup
+// one of a token. Dispatch (ceil(heads / 8), m).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push {
+    uvec2 sums, squares;  // [splits][m][heads * dim]; [m][ceil(h / 256)] of split_x.comp, or null: it is divided already
+    uvec2 bias, norm, pos, rope, to;  // as in few.comp
+    float last, eps, head_eps;
+    uint h, m, heads, dim, rot, adjacent, splits;
+} p;
+uint own;
+float factor;
+float add_up(uint r) {
+    float s = 0.0;
+    for (uint i = 0; i < p.splits; ++i) s += Floats(p.sums).v[i * p.m * p.heads * p.dim + r];
+    return s;
+}
+#define PRODUCT(J) (add_up(own + (J)) * factor)
+#include "heads.glsl"
+
+void main() {
+    const uint head = gl_WorkGroupID.x * 8 + gl_SubgroupID, t = gl_WorkGroupID.y, parts = (p.h + 255) / 256;
+    if (head >= p.heads) return;
+    own = (t * p.heads + head) * p.dim;
+    factor = p.last;
+    if (given(p.squares)) {
+        float s = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < parts; i += 32) s += Floats(p.squares).v[t * parts + i];
+        factor *= inversesqrt(subgroupAdd(s) / float(p.h) + p.eps);
+    }
+    write_head(t, head);
+}

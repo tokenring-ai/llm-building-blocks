@@ -1,0 +1,23 @@
+#version 460
+// The end of a batch: adds up the splits of down, times the token gate, plus the residual. Dispatch (ceil(h / 256), m).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push {
+    uvec2 sums, c, r, y;  // [splits][m][h]; [m] or null; [m][h] or null; [m][h]
+    float last;
+    uint h, m, splits;
+} p;
+
+void main() {
+    const uint r = gl_GlobalInvocationID.x, at = gl_WorkGroupID.y * p.h + r;
+    if (r >= p.h) return;
+    float v = 0.0;
+    for (uint i = 0; i < p.splits; ++i) v += Floats(p.sums).v[i * p.m * p.h + at];
+    v *= p.last;
+#ifdef ROUNDED
+    v = to_bf16(v);
+#endif
+    if (given(p.c)) v *= Floats(p.c).v[gl_WorkGroupID.y];
+    ToFloats(p.y).v[at] = given(p.r) ? Floats(p.r).v[at] + v : v;
+}

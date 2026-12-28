@@ -163,6 +163,65 @@ These numbers are for weights that are in the L2 cache, as one layer timed again
 3.1 TB/s, more than the memory's 1.8. In a model that goes from layer to layer they come from memory, which takes 28 microseconds for these 50 MB and
 15 for the 27 MB of `Q8_0`; for one token that is the larger part of the time on both sides, and joining saves less than the table says.
 
+**Radeon 8060S** (a GPU in the processor), `rocm-wmma`, microseconds, **joined** / steps, measured in the same way. The last column goes through 300 MB of such layers in turn, as a model does, so
+that the weights come from memory (about 230 GB/s):
+
+| Weights | `h` | 1 token | 4 | 16 | 64 | 256 | 1,024 | 1, not cached |
+|---|---|---|---|---|---|---|---|---|
+| `Q8_0` | 4096 | **37.9** / 57.9 | **93.7** / 126.4 | **107.1** / 150.9 | **344.8** / 457.2 | **1,299** / 1,517 | **5,074** / 5,868 | **136.9** / 159.5 |
+| `Q4_K` | 4096 | **35.4** / 52.0 | **94.8** / 126.8 | **110.0** / 151.4 | **366.0** / 477.2 | **1,398** / 1,622 | **5,512** / 6,319 | **91.0** / 99.7 |
+| bfloat16 | 4096 | **237.3** / 253.8 | **240.1** / 260.8 | **334.2** / 391.6 | **531.6** / 548.3 | **1,123** / 1,297 | **3,750** / 4,593 | **239.1** / 254.1 |
+| NVFP4 | 4096 | **26.8** / 49.5 | **106.4** / 126.6 | **112.9** / 144.5 | **289.3** / 373.3 | **1,038** / 1,282 | **4,070** / 4,896 | **76.0** / 93.0 |
+| `Q8_0` | 2560 | **21.3** / 38.5 | **50.3** / 84.4 | **56.4** / 93.2 | **181.5** / 239.0 | **661.7** / 779.0 | **2,599** / 2,938 | **61.8** / 79.5 |
+| `Q4_K` | 2560 | **18.0** / 35.3 | **49.6** / 82.9 | **56.6** / 94.4 | **194.4** / 252.8 | **709.3** / 827.1 | **2,788** / 3,117 | **37.4** / 54.1 |
+| bfloat16 | 2560 | **28.0** / 45.3 | **32.2** / 54.5 | **50.4** / 81.5 | **138.2** / 178.1 | **480.7** / 563.2 | **1,930** / 2,253 | **107.6** / 120.6 |
+| NVFP4 | 2560 | **16.8** / 36.0 | **44.4** / 67.8 | **50.2** / 78.8 | **144.7** / 191.4 | **496.4** / 636.7 | **2,057** / 2,391 | **36.3** / 57.7 |
+
+Joining pays at every size here too: 1.2 to 2.1 times up to 16 tokens, 1.03 to 1.4 times from 64, and 1.07 to 1.6 times for one token whose weights are not in the cache. Only with the 50 MB of bfloat16 at `h = 4096`,
+which never fit in the 32 MB cache, is the gain for few tokens less than a tenth. From one token to four, `Q8_0`, `Q4_K` and NVFP4 take two to four times as long: four go to the matrix instructions, which want
+16 at a time.
+
+Accuracy on random cases: of 400 with heads of 2 to 300 channels, the 363 with 18 or more met the bound (1.9e-6 at most), and 12 of the 37 with heads of **two** channels did not (up to 2.2e-5, in 1 to 5 heads
+of a case, all with more than 8 tokens). With so few channels it happens that both products nearly cancel, and the bound is relative to what is left: the error was below 1e-7 of `|W| |u|` in all of them. 800 more
+cases with 8 channels or more all met it (2.0e-6).
+
+tr-infer's own steps on the same inputs round activations to 8 bits (`Q8_0`, `Q4_K`, NVFP4) or, from 16 tokens on, to bfloat16, and are off by 0.2 to 0.6%. They are 1.1 to 1.9 times slower than the block for one token,
+and take 0.65 to 0.8 of its time at 256 tokens with all but NVFP4: one product of rounded numbers instead of two that keep all digits.
+
+**Vulkan**, `vulkan-cooperative`, microseconds, **joined** / steps. All dispatches of the steps are in one command buffer with a barrier after each; each product there takes activations of its own, made beforehand. Radeon 8060S (driver RADV):
+
+| Weights | `h` | 1 token | 4 | 16 | 64 | 256 | 1,024 |
+|---|---|---|---|---|---|---|---|
+| `Q8_0` | 4096 | **39.0** / 55.6 | **116** / 165 | **127** / 192 | **374** / 624 | **1,441** / 1,990 | **5,589** / 6,328 |
+| `Q4_K` | 4096 | **31.9** / 48.9 | **81.0** / 183 | **146** / 221 | **407** / 658 | **1,526** / 2,402 | **6,171** / 7,418 |
+| bfloat16 | 4096 | **234** / 256 | **232** / 281 | **310** / 392 | **555** / 759 | **1,434** / 1,844 | **5,334** / 6,132 |
+| NVFP4 | 4096 | **38.7** / 55.0 | **81.7** / 215 | **169** / 232 | **317** / 468 | **1,099** / 1,443 | **4,399** / 5,039 |
+| `Q8_0` | 2560 | **20.7** / 39.4 | **67.2** / 83.6 | **84.5** / 118 | **251** / 331 | **754** / 1,277 | **3,108** / 3,976 |
+| `Q4_K` | 2560 | **19.2** / 34.4 | **50.1** / 90.1 | **87.8** / 120 | **255** / 336 | **752** / 1,368 | **3,414** / 4,158 |
+| bfloat16 | 2560 | **28.8** / 42.1 | **35.3** / 58.4 | **77.9** / 143 | **211** / 289 | **666** / 935 | **2,537** / 2,995 |
+| NVFP4 | 2560 | **21.6** / 36.9 | **49.6** / 104 | **88.2** / 122 | **170** / 270 | **561** / 768 | **2,193** / 2,551 |
+
+GeForce RTX 4070:
+
+| Weights | `h` | 1 token | 4 | 16 | 64 | 256 | 1,024 |
+|---|---|---|---|---|---|---|---|
+| `Q8_0` | 4096 | **39.3** / 46.5 | **71.2** / 100 | **72.0** / 103 | **150** / 262 | **523** / 625 | **1,844** / 2,195 |
+| `Q4_K` | 4096 | **37.8** / 40.4 | **66.3** / 86.1 | **67.9** / 88.3 | **146** / 209 | **533** / 620 | **1,872** / 2,259 |
+| bfloat16 | 4096 | **119** / 135 | **143** / 166 | **215** / 243 | **378** / 401 | **986** / 1,182 | **3,540** / 4,352 |
+| NVFP4 | 4096 | **32.5** / 50.8 | **115** / 127 | **116** / 130 | **210** / 286 | **719** / 903 | **2,704** / 3,301 |
+| `Q8_0` | 2560 | **21.6** / 33.5 | **39.1** / 63.5 | **40.6** / 66.0 | **71.8** / 116 | **261** / 346 | **908** / 1,100 |
+| `Q4_K` | 2560 | **21.1** / 30.8 | **36.7** / 60.6 | **38.2** / 62.6 | **73.7** / 115 | **277** / 345 | **940** / 1,128 |
+| bfloat16 | 2560 | **24.6** / 40.9 | **46.9** / 66.4 | **115** / 138 | **184** / 227 | **507** / 687 | **1,748** / 2,232 |
+| NVFP4 | 2560 | **21.3** / 40.0 | **54.8** / 93.6 | **68.8** / 96.7 | **125** / 157 | **393** / 504 | **1,408** / 1,685 |
+
+Joining pays at every size on both: 1.07 to 1.9 times for one token, 1.1 to 2.6 times for four, 1.06 to 1.8 times for batches. As with `ffn`, part of the gain with four tokens is from multiplying them in float32 for longer than the separate products do.
+
+Against tr-infer's own Vulkan kernels for one and four tokens in place of the products: bfloat16, where both compute the same (2.5e-7 apart), takes 1.05 to 1.5 times as long there, and NVFP4 2.4 to 4.2 times. For `Q8_0` and `Q4_K` it rounds activations to 8 bits and is off by
+0.5 to 0.9%; it needs 0.94 to 1.3 times the block's time, but on the RTX 4070 at `h = 4096` with `Q4_K` only 0.7 (one token) and 0.8 (four). Its kernels for larger batches were not compared.
+
+Accuracy on random cases: of 800 with heads of 8 channels or more (798 on the RTX 4070) all met the bound, and of 400 others all on the RTX 4070 and all but one on the Radeon: 4.2e-6 in one head of 18 channels whose products cancel to 0.4% of `|W| |u|`.
+Of 400 with heads of 2 to 300 channels, 4 did not, all with heads of two. Heads of fewer than 16 channels are multiplied in float32, which is slower for batches, because the matrices' sums are a little less exact.
+
 **One core of a Xeon Max 9470**, `cpu-amx`, milliseconds, **joined** / the same kernels, one matrix after the other / the fastest `mul`s of
 this repository. Other cores of the machine were busy, so memory was slower than it can be:
 

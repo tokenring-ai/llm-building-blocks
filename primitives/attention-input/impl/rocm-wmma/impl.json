@@ -1,0 +1,13 @@
+{
+  "name": "rocm-wmma",
+  "summary": "The whole step in one launch for one token, and up to four of bfloat16; in three for a batch, on the matrix instructions: the activations are taken apart once for the three matrices. 1.03 to 2.1 times faster than separate steps",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at d73411b69 (MIT), crates/tr-model/src/hip/kernels.hip: the sequence of steps (mtp_rmsnorm_m, the three products, enqueue_add_bias, attn_rmsnorm_rope_m), which it launches one after another, with activations rounded to 8 bits or bfloat16 for most products. The joined kernels are new here, and nothing is rounded. Their products are from this repository (MIT, same author), from its files for the same GPU: dense-matmul/rocm-wmma (bfloat16: rows for a few tokens, tiles; from kernels.hip and dense_wmma.hip), quantized-matmul/rocm-wmma (Q8_0, Q4_K; from wmma_gemm.hip) and float-quant-matmul/rocm-wmma (NVFP4), in the form of dense-ffn/rocm-fused, whose products.h is the same file. Changed: a launch multiplies with the rows of all three matrices; the activations are split together with the norm's weight, and the norm's division comes after the products; a wave, not a block, does norm and rotation of a head, without shared memory. New: for a few tokens a block computes whole heads and ends them itself. Left out: writing to the cache, angles from positions and frequencies (a table does it). The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "prepare": {"type": {"values": [8, 12, 30, 100]}}
+  }
+}
