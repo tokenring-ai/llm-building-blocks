@@ -1,0 +1,48 @@
+{
+  "name": "cuda-strips",
+  "summary": "GGUF formats and grouped integers of 2 to 8 bits (AWQ, GPTQ, compressed-tensors, MLX) from strips of 16 rows, made at load without rounding. A few picks each by itself in float32; more of them grouped by expert, in tiles on the integer tensor cores, with each activation as an integer of 24 bits in three digits. Against cuda-grouped, which reads the blocks of a GGUF file as they are: up to 1.3 times the time for a single token, as fast or faster from 16 tokens on (0.70 to 1.04 times the time). Against cuda-tr-infer with grouped integers: 1.2 to 2.7 times as fast from 64 tokens on; for fewer faster with 2 to 6 bits, within 12% with 8",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later, dependent launch from 9.0. Measured on 12.0 only",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "The layout is tr-infer's CodeStrips (crates/tr-kernels/src/code_strips.rs at 46d8ada9b, MIT, the same copyright holder; not public, contributed by its copyright holder), written anew in gguf_strips.cpp; strips.cpp for grouped integers, the plan of a batch, the sum over a token's picks and the launches are from this repository's moe-experts/cuda-tr-infer, whose kernels for single picks (strip_kernels.cuh, from tr-infer's projection_fp.cu) are the model of strip_few.cuh. Changed there: gate, up and SwiGLU are one kernel; scales of two parts, which the K formats have, Q6_K's scales for every 16 columns and the 16 values of IQ4_NL; zero points are taken off the codes. The tiles (strip_tiles.cuh, the same file as in cuda-strips-lossy) are new. Their arithmetic, activations as integers of 24 bits in three digits, is that of this repository's moe-experts/cuda-grouped. Copying the packed codes to shared memory as they are and unpacking them in registers is a technique of SlenderEngine by way of moe-experts/cuda-grouped-lossy (MIT, copyright 2026 Niko1221 and the Strata contributors and 2026 Rafid Ahsan, notice in LICENSE). The block layouts and the unpacking of the scales follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
+  "ops": {
+    "experts": {
+      "type": {
+        "values": [
+          2,
+          3,
+          6,
+          7,
+          8,
+          12,
+          13,
+          14,
+          20,
+          200,
+          201,
+          202,
+          203,
+          204
+        ]
+      },
+      "h": {
+        "multiple_of": 32
+      },
+      "ffn": {
+        "multiple_of": 32
+      },
+      "n": {
+        "max": 512
+      },
+      "act": {
+        "values": [
+          0
+        ]
+      }
+    }
+  }
+}

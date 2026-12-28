@@ -1,0 +1,17 @@
+{
+  "name": "cuda-tcgen05",
+  "summary": "Prompts on NVIDIA Thor: weights re-laid once into strips of 16 rows, decoded to float16 in shared memory and multiplied there by the 5th generation of tensor cores. Faster than cuda-tr-infer at every size measured, by 1.3 to 2 times for 16 tokens and 2.4 to 3.9 times for 256 at 4096 x 4096. Only mul_f16: for the other operations take cuda-tr-infer",
+  "backend": "cuda",
+  "requires": "NVIDIA Thor (compute capability 11.0); compiled for sm_110a, by CUDA 13.0 or later. Not built for other GPUs",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 46d8ada9b (MIT), crates/tr-model/src/cuda/gguf_tcgen05.cu: the tiles for weights in strips (ig8, ig4_fast, ig3_fast and the general one) with the rules that share out the work, and the activations' scaling (f16_rows). The strips and the code that writes them are those of this library's integer-matmul/cuda-tr-infer, from crates/tr-kernels/src/code_strips.rs. Changed: 16 warps decode, half of them every other stage, where the original has 8, and a thread takes 4 rows by 8 columns from one load, where the original has it take a row by 32; the tensor cores start a new sum every 256 columns, or 128 where there are few columns or rows, and the partial sums are added up in registers, where the original keeps one sum for all columns of a split and drifts beyond this operation's bound (with one sum this kernel gives the original's bits, but for float32 scales, which the original rounds to float16 first and this kernel does not); so tiles are at most 256 tokens high, where the original has 512: tensor memory and registers have no room for a second set of sums of those; the split of the columns follows a measured cost; codes are brought into the cache ahead. Left out: several matrices for one activation, joined feed-forward forms, other orders of the codes, table codes (NVFP4, MXFP4, NF4) and bfloat16 products. Instructions and descriptors as in this library's quantized-matmul/cuda-tcgen05. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul_f16": {
+      "k": {
+        "multiple_of": 32
+      }
+    }
+  }
+}

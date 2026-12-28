@@ -1,0 +1,235 @@
+#version 460
+// Tiles of tokens of one expert times one of its matrices packed by strips.h, on float16 cooperative matrices with float32 sums.
+//
+// PAIR, for experts: the weights are codes less the zero point, or FP8 numbers, which a float16 holds exactly, and an activation is a
+// sum of two float16 numbers. The products of the columns that share a scale, 32 at most, are added up and then multiplied with it in
+// float32. HALF, for experts_f16: the scale is in the weight, which is rounded to float16. prepare.comp makes the activations.
+//
+// A workgroup takes ROWS rows and a tile of TILE tokens. Its subgroups share the decoded rows; each multiplies 16 * HIGH rows by
+// 16 * ALONG tokens. Codes and activations pass through shared memory; while a step is multiplied, those of the next are on their way to
+// registers.
+//
+// Needs subgroups of exactly 32 and cooperative matrices of 16 x 16 by 16 x 16. Dispatch (ceil(rows / ROWS), tiles).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);  // DenormPreserve
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 16);  // RoundingModeRTE
+layout(local_size_x_id = 16) in;  // LANES
+#include "matrix.glsl"
+layout(constant_id = 11) const uint ALONG = 1;     // of 16 tokens a subgroup: 1, 2 or 4
+layout(constant_id = 12) const uint ACROSS = 1;    // subgroups side by side along the tokens: 1, 2 or 4
+layout(constant_id = 13) const uint HIGH = 2;      // times 16 rows a subgroup: 1, 2 or 4
+layout(constant_id = 14) const uint PAD = 4;       // words between rows, a multiple of 4: they spread the lanes over the banks of the memory
+layout(constant_id = 15) const uint STEP = 1;      // blocks of 32 columns decoded at a time: 1, 2 or 4
+layout(constant_id = 16) const uint LANES = 128;   // 128 or 256, at most ROWS * STEP * 2
+layout(constant_id = 17) const bool DOWN = false;  // a pick's activations are its own, not its token's
+layout(set = 0, binding = 1) readonly buffer Parts { uvec4 parts[]; };     // [tokens or slots][blocks][PARTS][4]
+layout(set = 0, binding = 2) readonly buffer Blocks { vec4 blocks[]; };    // [tokens or slots][blocks]
+layout(set = 0, binding = 3) readonly buffer Tiles { uvec4 tiles[]; };     // expert, first slot, tokens
+layout(set = 0, binding = 4) readonly buffer TokenOf { int token_of[]; };
+layout(set = 0, binding = 5) readonly buffer Power { float power_of[]; };  // [tokens or slots]: HALF, to multiply the results with
+layout(set = 0, binding = 6) writeonly buffer Y { float y[]; };            // [slots][stride]
+
+const uint ROWS = LANES / 32 / ACROSS * 16 * HIGH;
+const uint UNITS = ROWS * STEP * 2 / LANES;  // times 16 columns of a row that an invocation decodes
+const uint PITCH = STEP * 16 + PAD;          // words of a decoded row
+const uint PARTS = OP == PAIR ? 2 : 1;
+const uint WIDE = ALONG * ACROSS, XPITCH = 16 + PAD;                 // 16 tokens each; words of a token's 32 columns
+const uint PIECES = (STEP * WIDE * PARTS * 64 + LANES - 1) / LANES;  // of 16 bytes of activations that an invocation stages
+
+shared uint code[ROWS * PITCH], staged[STEP * WIDE * PARTS * 16 * XPITCH];
+shared float row_scale[STEP * PARTED * ROWS], row_bias[OFFSET >= BIASES && OP == PAIR ? STEP * PARTED * ROWS : 1];
+shared vec3 facts[OP == PAIR ? STEP * WIDE * 16 : 1];  // of a token's 32 columns: the power of two, and the sums of each 16
+shared float number[256];
+
+#define MATRIX(R, C, USE) coopmat<float16_t, gl_ScopeSubgroup, R, C, gl_MatrixUse##USE>
+#define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+const uint OWN = 8;  // elements of a 16 x 16 matrix an invocation of 32 holds
+
+// Of a decoded number: the largest, the smallest but zero
+const float MOST = KIND == FP8 ? 65536.0 : 256.0, LEAST = KIND == FP8 ? 0.25 : 1.0;
+// What the weights of HALF are multiplied with, so that none of them is a subnormal float16, which a Radeon loses here.
+float raised(const Group g) { return abs(g.scale) * MOST + abs(g.bias) < 1.0 ? 16384.0 : 1.0; }
+
+void decode(const Raw raw, const Group g, uint to) {  // 16 columns
+    const float up = raised(g), scale = g.scale * up, bias = g.bias * up;
+    // Below 2^-14 a float16 is a multiple of 2^-24. That must be done by hand, and takes time, so only where such weights count: without a
+    // bias none is smaller than the least number's, and with one few are much smaller.
+    const bool small = up != 1.0 && abs(g.scale) * LEAST < (HAS_BIAS ? 1.0 / 2048.0 : 1.0 / 16384.0);
+    const float16_t less = float16_t(1024.0 + g.zero);
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const uint q = bytes_of(raw, i);
+        f16vec2 w[2];
+        if (KIND == FP8) {
+            w[0] = f16vec2(fp8_number(q & 255), fp8_number(q >> 8 & 255));
+            w[1] = f16vec2(fp8_number(q >> 16 & 255), fp8_number(q >> 24));
+        } else {
+            w[0] = unpackFloat2x16((q & 255) | (q & 0xff00) << 8 | 0x64006400u) - less;  // the bits of 1024 + code
+            w[1] = unpackFloat2x16((q >> 16 & 255) | (q >> 24) << 16 | 0x64006400u) - less;
+        }
+        if (OP == HALF)
+            [[unroll]] for (uint j = 0; j < 2; ++j) {
+                precise vec2 v = HAS_BIAS ? fma(vec2(w[j]), vec2(scale), vec2(bias)) : vec2(w[j]) * scale;
+                if (small) v = mix(v, roundEven(v * 1024.0) * (1.0 / 1024.0), lessThan(abs(v), vec2(1.0)));
+                // Rounded to float32 first. Without the min, which changes nothing, Mesa's compiler for AMD rounds only once, `precise` or not.
+                w[j] = f16vec2(NUMBER == F32 || HAS_BIAS || LARGE != 0 ? min(v, vec2(1e30)) : v);
+            }
+        code[to + 2 * i] = packFloat2x16(w[0]);
+        code[to + 2 * i + 1] = packFloat2x16(w[1]);
+    }
+}
+
+uint row_of(uvec4 tile, uint t) {
+    const uint slot = tile.y + min(t, tile.z - 1);
+    return DOWN ? slot : uint(token_of[slot]);
+}
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, sg = gl_SubgroupID, blocks_ = (p.columns + 31) / 32;
+    const uvec4 tile = tiles[gl_WorkGroupID.y];
+    const uint from = tile.x * p.expert;
+    // Which elements of a matrix an invocation holds is not specified: ask, with a matrix of the elements' numbers.
+    number[id] = float(id);
+    if (LANES == 128) number[128 + id] = float(128 + id);
+    barrier();
+    SUMS numbers;
+    coopMatLoad(numbers, number, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    uint er[OWN], ec[OWN];
+    [[unroll]] for (uint e = 0; e < OWN; ++e) {
+        er[e] = uint(numbers[e]) / 16;
+        ec[e] = uint(numbers[e]) % 16;
+    }
+
+    const uint r0 = gl_WorkGroupID.x * ROWS;
+    uint mine[UNITS], part[UNITS], row[UNITS];  // what it decodes of a step: 16 columns, number `part` of row `mine`
+    [[unroll]] for (uint u = 0; u < UNITS; ++u) {
+        mine[u] = (u * LANES + id) % ROWS;
+        part[u] = (u * LANES + id) / ROWS;
+        row[u] = min(r0 + mine[u], p.rows - 1);
+    }
+    const uint rows = sg / ACROSS * 16 * HIGH, own = sg % ACROSS * ALONG, groups = (tile.z + 15) / 16;  // of 16 tokens
+    const uint steps = (blocks_ + STEP - 1) / STEP;
+
+    float sum[HIGH][ALONG][OWN];
+    [[unroll]] for (uint h = 0; h < HIGH; ++h)
+        [[unroll]] for (uint g = 0; g < ALONG; ++g)
+            [[unroll]] for (uint e = 0; e < OWN; ++e) sum[h][g][e] = 0.0;
+
+    // Columns past the last are read as the last ones; blocks past the last are not multiplied, and activations are zero.
+#define LOAD(S)                                                                                                             \
+    [[unroll]] for (uint u = 0; u < UNITS; ++u) {                                                                           \
+        const uint c = min((S) * STEP * 32 + part[u] * 16, p.columns - 16);                                                 \
+        raw[u] = load(from, row[u], c);                                                                                     \
+        group[u] = group_of(from, row[u], c);                                                                               \
+    }
+    // The activations likewise, and what else there is of a slot's 32 columns
+#define LOAD_X(S)                                                                                                           \
+    [[unroll]] for (uint j = 0; j < PIECES; ++j) {                                                                          \
+        const uint n = min(id + LANES * j, STEP * WIDE * PARTS * 64 - 1);                                                   \
+        ahead[j] = parts[((from_row[j] * blocks_ + min((S) * STEP + n / 64 / PARTS / WIDE, blocks_ - 1)) * PARTS + n / 64 % PARTS) * 4 + n % 4];  \
+    }                                                                                                                       \
+    if (OP == PAIR) with = blocks[facts_row * blocks_ + min((S) * STEP + id / 16 / WIDE, blocks_ - 1)].xyz;
+    // To shared memory
+#define STAGE                                                                                                               \
+    [[unroll]] for (uint u = 0; u < UNITS; ++u) {                                                                           \
+        decode(raw[u], group[u], mine[u] * PITCH + part[u] * 8);                                                            \
+        if (PARTED == 2 || part[u] % 2 == 0) {                                                                              \
+            const uint at = part[u] * PARTED / 2 * ROWS + mine[u];                                                          \
+            row_scale[at] = OP == HALF ? 1.0 / raised(group[u]) : group[u].scale;                                           \
+            if (HAS_BIAS && OP == PAIR) row_bias[at] = group[u].bias;                                                       \
+        }                                                                                                                   \
+    }                                                                                                                       \
+    [[unroll]] for (uint j = 0; j < PIECES; ++j) {                                                                          \
+        const uint n = id + LANES * j;                                                                                      \
+        if (n < STEP * WIDE * PARTS * 64)                                                                                   \
+            [[unroll]] for (uint c = 0; c < 4; ++c) staged[n / 4 * XPITCH + n % 4 * 4 + c] = ahead[j][c];                   \
+    }                                                                                                                       \
+    if (OP == PAIR && id < STEP * WIDE * 16) facts[id] = with;
+    // Workgroups that read the same columns would wait for the same memory: each begins at another step. The tiles of an expert do not,
+    // or a result would depend on the tile that group.comp has put the pick in, which is not the same every time.
+    const uint start = (gl_WorkGroupID.x * 5 + tile.x * 3) % steps;
+    Raw raw[UNITS];
+    Group group[UNITS];
+    uvec4 ahead[PIECES];
+    vec3 with;
+    uint from_row[PIECES], facts_row;  // of the activations
+    [[unroll]] for (uint j = 0; j < PIECES; ++j) {
+        const uint n = min(id + LANES * j, STEP * WIDE * PARTS * 64 - 1);
+        from_row[j] = row_of(tile, n / 64 / PARTS % WIDE * 16 + n / 4 % 16);
+    }
+    facts_row = row_of(tile, id % (WIDE * 16));
+    LOAD(start)
+    LOAD_X(start)
+    for (uint i = 0; i < steps; ++i) {
+        const uint s = (start + i) % steps, after = (start + i + 1) % steps;
+        STAGE
+        barrier();
+        LOAD(after)
+        LOAD_X(after)
+        [[unroll]] for (uint q = 0; q < STEP; ++q) {
+            if (s * STEP + q >= blocks_) break;
+            SUMS c[PARTED][HIGH][ALONG][PARTS];
+            [[unroll]] for (uint n = 0; n < PARTED; ++n)
+                [[unroll]] for (uint h = 0; h < HIGH; ++h)
+                    [[unroll]] for (uint g = 0; g < ALONG; ++g)
+                        [[unroll]] for (uint d = 0; d < PARTS; ++d) c[n][h][g][d] = SUMS(0.0);
+            [[unroll]] for (uint i = 0; i < 2; ++i) {  // 16 columns each
+                const uint n = i * PARTED / 2;
+                MATRIX(16, 16, A) w[HIGH];
+                [[unroll]] for (uint h = 0; h < HIGH; ++h)
+                    coopMatLoad(w[h], code, (rows + 16 * h) * PITCH + q * 16 + i * 8, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint g = 0; g < ALONG; ++g) {
+                    if (own + g >= groups) break;
+                    const uint at = (q * WIDE + own + g) * PARTS;
+                    [[unroll]] for (uint d = 0; d < PARTS; ++d) {
+                        MATRIX(16, 16, B) x;
+                        coopMatLoad(x, staged, (at + d) * 16 * XPITCH + i * 8, XPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                        [[unroll]] for (uint h = 0; h < HIGH; ++h) c[n][h][g][d] = coopMatMulAdd(w[h], x, c[n][h][g][d]);
+                    }
+                }
+            }
+            float scale[PARTED][HIGH][OWN], bias[PARTED][HIGH][OWN];  // read once for all groups of tokens: much faster on a Radeon
+            [[unroll]] for (uint n = 0; n < PARTED; ++n)
+                [[unroll]] for (uint h = 0; h < HIGH; ++h)
+                    [[unroll]] for (uint e = 0; e < OWN; ++e) {
+                        const uint at = (q * PARTED + n) * ROWS + rows + 16 * h + er[e];
+                        scale[n][h][e] = row_scale[at];
+                        if (HAS_BIAS && OP == PAIR) bias[n][h][e] = row_bias[at];
+                    }
+            [[unroll]] for (uint g = 0; g < ALONG; ++g) {
+                if (own + g >= groups) break;
+                [[unroll]] for (uint e = 0; e < OWN; ++e) {
+                    if (OP == HALF) {
+                        [[unroll]] for (uint n = 0; n < PARTED; ++n)
+                            [[unroll]] for (uint h = 0; h < HIGH; ++h) sum[h][g][e] = fma(c[n][h][g][0][e], scale[n][h][e], sum[h][g][e]);
+                        continue;
+                    }
+                    const vec3 by = facts[(q * WIDE + own + g) * 16 + ec[e]];
+                    [[unroll]] for (uint n = 0; n < PARTED; ++n)
+                        [[unroll]] for (uint h = 0; h < HIGH; ++h) {
+                            const float v = fma(c[n][h][g][PARTS - 1][e], 1.0 / 2048.0, c[n][h][g][0][e]) * by.x * scale[n][h][e];
+                            sum[h][g][e] += HAS_BIAS ? fma(bias[n][h][e], PARTED == 2 ? by[1 + n] : by.y + by.z, v) : v;
+                        }
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint g = 0; g < ALONG; ++g) {
+        if (own + g >= groups) break;
+        [[unroll]] for (uint e = 0; e < OWN; ++e) {
+            const uint t = (own + g) * 16 + ec[e];
+            if (t >= tile.z) continue;
+            const float by = OP == HALF ? power_of[row_of(tile, t)] : 1.0;
+            [[unroll]] for (uint h = 0; h < HIGH; ++h) {
+                const uint r = r0 + rows + 16 * h + er[e];
+                if (r < p.rows) y[(tile.y + t) * p.stride + p.offset + r] = sum[h][g][e] * by;
+            }
+        }
+    }
+}

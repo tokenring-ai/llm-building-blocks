@@ -1,0 +1,16 @@
+{
+  "name": "cpu-strips",
+  "summary": "One thread, 12 GGUF formats, the weights re-laid once into strips of 16 rows of the same size: 8-bit digits of the activations with VNNI, on AMX tiles for batches. The fastest on x86 but for mul of Q6_K from 16 tokens on, where cpu-vnni-rows is as fast or up to 7% faster; without AMX some large batches are slower too, see SPEC.md",
+  "backend": "cpu",
+  "requires": "x86-64 Linux with AVX-512F, BW, DQ, VL and VNNI (Intel from Ice Lake, AMD from Zen 4); AMX-INT8 is used where there is one",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer, crates/tr-kernels/src/code_strips.rs, code_strips_gemm.rs and quant.rs and crates/tr-format/src/intq.rs at 46d8ada9b (MIT), from Rust to C++: the strips, the products by registers of two or four strips at a time for a few tokens and by AMX tiles for batches, the 6-bit scales sixteen at a time, prefetching. The order of the codes is that of this repository's integer-matmul/cpu-tr-infer. Changed: each strip has its scales behind its codes, tiles take 32 columns and up to 64 lines of digits against two strips, activations are laid out by blocks of 32 columns, a new float32 sum begins every 1024 columns, one kernel serves all formats and any number of digits, the sums of Q4_1, Q5_1, Q4_K and Q5_K are taken about the middle code, the second digit of mul_q8x2 has a 256th of the first one's scale as SPEC.md says (tr-infer gives it one of its own). New here: mul, with four digits; mul_q8; Q3_K's scales multiplied into its codes as bytes; Q6_K on tiles as two planes of 7 bits. The rounding of mul_q8 and the block layouts follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23]}, "k": {"multiple_of": 32}},
+    "mul_q8": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23]}, "k": {"multiple_of": 32}},
+    "mul_q8x1": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23]}, "k": {"multiple_of": 32}},
+    "mul_q8x2": {"type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23]}, "k": {"multiple_of": 32}}
+  }
+}

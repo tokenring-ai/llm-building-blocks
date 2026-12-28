@@ -349,19 +349,25 @@ come before another, or be chosen over it, whose `s + bias` is larger by more th
 For `step`, `idx` and `weight` are given as the relative error of a logit's sum, of a score and of what follows, one number for all,
 that would explain them (see [`step`](#step-router-bias-x-gate-up-down-shared-shared_gate---idx-weight-y)). In plain float32, with numpy, the test cases have 1.1e-8, 1.7e-7 and, for `y`, 2.8e-6.
 
-### Four lossy implementations of `experts`
+### Five lossy implementations of `experts`
 
-`cuda-strata-kq`, `cuda-strata-fp4`, `cuda-grouped-lossy` and `rocm-grouped-lossy` **do not meet the bound** (3e-6) and are marked as lossy. Those for CUDA round `x`, and the gated
+`cuda-strata-kq`, `cuda-strata-fp4`, `cuda-grouped-lossy`, `cuda-strips-lossy` and `rocm-grouped-lossy` **do not meet the bound** (3e-6) and are marked as lossy. Those for CUDA round `x`, and the gated
 activations before `down`, by the largest magnitude of each few columns; nothing is calibrated. The weights are exact.
 Relative error of `y` on the benchmark cases, and time against the fastest exact implementation of the same back end, on an RTX PRO 6000:
 
 | | Activations | Median token | Worst token | 1 token | 16 tokens | 256 tokens |
 |---|---|---|---|---|---|---|
-| `cuda-strata-kq`, `Q4_K` | 8 bits, a scale for 32 columns | 1.2 to 1.7% | 3.0% | 1.5 times the time | 0.59 | 0.62 |
-| `cuda-strata-kq`, `Q6_K` | the same | 1.3 to 1.9% | 2.8% | 1.1 | 0.64 | 0.23 |
-| `cuda-grouped-lossy`, `Q4_K` | 8 bits, a scale for 32 columns | 1.2 to 1.7% | 3.0% | 1.5 | 0.67 | 0.59 |
-| `cuda-grouped-lossy`, `Q8_0` | the same | 1.2 to 1.4% | 2.7% | 1.5 | 0.86 | 0.68 |
-| `cuda-grouped-lossy`, `Q4_0` | the same | 1.0 to 1.2% | 2.1% | 1.7 | 0.73 | 0.18 |
+| `cuda-strata-kq`, `Q4_K` | 8 bits, a scale for 32 columns | 1.2 to 1.7% | 3.0% | 1.5 times the time | 0.61 | 0.67 |
+| `cuda-strata-kq`, `Q6_K` | the same | 1.3 to 1.9% | 2.8% | 1.3 | 0.74 | 0.72 |
+| `cuda-grouped-lossy`, `Q4_K` | the same | 1.2 to 1.7% | 3.0% | 1.5 | 0.71 | 0.61 |
+| `cuda-grouped-lossy`, `Q8_0` | the same | 1.2 to 1.4% | 2.7% | 1.6 | 0.88 | 0.69 |
+| `cuda-grouped-lossy`, `Q4_0` | the same | 1.0 to 1.2% | 2.1% | 1.7 | 0.84 | 0.67 |
+| `cuda-strips-lossy`, `Q4_K` | the same | 1.2 to 1.7% | 3.0% | 1.9 | 0.71 | 0.61 |
+| `cuda-strips-lossy`, `Q8_0` | the same | 1.2 to 1.4% | 2.7% | 1.9 | 0.87 | 0.68 |
+| `cuda-strips-lossy`, `Q4_0` | the same | 1.0 to 1.2% | 2.1% | 1.8 | 0.68 | 0.59 |
+| `cuda-strips-lossy`, `Q6_K` | the same | 1.3 to 1.9% | 2.8% | 1.6 | 0.78 | 0.64 |
+| `cuda-strips-lossy`, AWQ of 4 bits | the same | 1.1 to 1.4% | 3.5% | 1.9 | 0.72 | 0.64 |
+| `cuda-strips-lossy`, MLX of 4 bits | the same | 1.3% | 3.7% | 1.6 | 0.63 | 0.57 |
 | `cuda-strata-fp4`, NVFP4 | NVFP4 | 12 to 14% | 32% | 2.7 | 0.77 | 0.37 |
 
 (`n=128 k=8 h=2048 ffn=768`.) On the small test cases single tokens are off by up to 7% and 120%: those whose exact `y` is a small
@@ -370,7 +376,13 @@ specified exactly, tested against that, and faster than `cuda-strata-fp4` (299 a
 
 `cuda-grouped-lossy` rounds as `cuda-strata-kq` does and has the same errors. With `Q4_K` and `Q5_K` it is up to 12% slower than that up
 to 64 tokens, 5 to 10% faster at 256 and 1.4 to 1.5 times as fast from 1,024 on. It also takes `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1` and
-`IQ4_NL`; for the last there is no exact implementation on CUDA. On other random inputs of the same size single tokens were off by up to 5.4%.
+`IQ4_NL`. From 64 tokens on it takes 0.46 to 0.85 times the time of `cuda-grouped`, which is exact and has the same formats. On other random inputs of the same size single tokens were off by up to 5.4%.
+
+`cuda-strips-lossy` rounds alike and has the same errors with the GGUF formats that both have. What a weight has as an offset (a minimum, a bias, a zero point)
+must be multiplied by the sum of the *rounded* activations, the same as the codes: then the rounding errors of the two terms cancel for the most part. A sum of the
+activations as they are, or with a second digit, looks better and is worse for codes of 2 to 6 bits: in the test cases it put single tokens off by up to 56%,
+where the sum of the same digits stays within 7.6%. Only codes of 8 bits gain by the finer sum
+(GPTQ's largest error in the tests is 4.1% with it and 5.1% without), and there it is kept.
 
 `rocm-grouped-lossy` rounds four things to bfloat16, each number by itself, to nearest with halves to even: `x`, the weights, the gated
 activations times the pick's `weight` (for `IQ4_NL` `weight` is applied in the last sum instead), and the output of `down` for each pick.
@@ -410,6 +422,71 @@ layers in between, so for a single token its time is that of reading from memory
 hardware's narrowest products as they are, 4-bit on some GPUs' tensor cores and 8-bit on a CPU's. `experts_fp4x2` does twice those
 products and needs no calibration.
 
+### Blocks or strips
+
+`cuda-grouped` and `cuda-grouped-lossy` read the blocks of a GGUF file as they are. `cuda-strips` and `cuda-strips-lossy` have the same weights
+rearranged at load into strips of 16 rows, the layout that `cuda-tr-infer` has for grouped integers. Microseconds on an RTX PRO 6000 (Max-Q) with
+`n=128 k=8 h=2048 ffn=768`; what is compared ran in turn in one process, and every number is a median. Exact:
+
+| | m=1 | m=4 | m=16 | m=64 | m=256 | m=1024 | m=2048 |
+|---|---|---|---|---|---|---|---|
+| `Q8_0`, `cuda-grouped` / `cuda-strips` | 17.8 / 18.9 | 66.7 / 70.1 | 286 / 279 | 481 / 476 | 724 / 738 | 1590 / 1646 | 2816 / 2883 |
+| `Q4_K`, `cuda-grouped` / `cuda-strips` | 18.7 / 22.3 | 63.2 / 71.3 | 254 / 248 | 369 / 363 | 621 / 568 | 1402 / 1257 | 2609 / 2244 |
+| `Q5_K`, `cuda-grouped` / `cuda-strips` | 21.7 / 28.3 | 74.5 / 87.4 | 220 / 213 | 438 / 413 | 666 / 619 | 1513 / 1362 | 2770 / 2420 |
+| `Q6_K`, `cuda-grouped` / `cuda-strips` | 22.4 / 23.4 | 77.3 / 69.4 | 317 / 240 | 583 / 446 | 963 / 738 | 2341 / 1719 | 4310 / 3082 |
+| `Q4_0`, `cuda-grouped` / `cuda-strips` | 17.3 / 17.6 | 49.6 / 47.8 | 223 / 213 | 374 / 326 | 630 / 533 | 1393 / 1193 | 2587 / 2117 |
+| `IQ4_NL`, `cuda-grouped` / `cuda-strips` | 18.9 / 20.2 | 54.7 / 53.8 | 243 / 228 | 396 / 375 | 647 / 574 | 1431 / 1259 | 2655 / 2245 |
+
+Grouped integers, for which there are no blocks, exact, `cuda-tr-infer` / `cuda-strips`:
+
+| | m=1 | m=4 | m=16 | m=64 | m=256 | m=1024 | m=2048 |
+|---|---|---|---|---|---|---|---|
+| AWQ, 4 bits, a scale for 128 columns, zero points | 27.6 / 21.0 | 80.1 / 59.5 | 261 / 228 | 627 / 366 | 1250 / 563 | 2550 / 1241 | 4267 / 2187 |
+| MLX, 4 bits, a scale for 64 | 26.5 / 20.5 | 77.6 / 59.2 | 415 / 215 | 735 / 375 | 1342 / 578 | 2756 / 1305 | 4620 / 2334 |
+| compressed-tensors, 5 bits, 128, zero points | 29.7 / 27.7 | 94.1 / 79.3 | 448 / 193 | 755 / 409 | 1423 / 612 | 2874 / 1315 | 4726 / 2336 |
+| GPTQ, 3 bits, 128, zero points | 30.0 / 25.2 | 88.3 / 73.0 | 395 / 167 | 726 / 366 | 1472 / 551 | 2704 / 1254 | 4561 / 2242 |
+| compressed-tensors, 8 bits, a scale a row | 20.5 / 19.6 | 74.3 / 66.1 | 278 / 310 | 666 / 532 | 1239 / 751 | 2535 / 1639 | 4269 / 2909 |
+| MLX, 8 bits, 64 | 25.4 / 26.8 | 93.7 / 105 | 354 / 364 | 871 / 570 | 1505 / 876 | 2978 / 1866 | 4896 / 3260 |
+
+Activations rounded to 8 bits, with tr-infer's own kernels for both layouts beside them (its tiles for strips begin at 17 picks):
+
+| | m=1 | m=4 | m=16 | m=64 | m=256 | m=1024 | m=2048 |
+|---|---|---|---|---|---|---|---|
+| `Q8_0`, `cuda-grouped-lossy` / `cuda-strips-lossy` | 29.0 / 33.6 | 82.4 / 81.4 | 231 / 219 | 392 / 387 | 510 / 500 | 903 / 860 | 1536 / 1465 |
+| `Q8_0`, tr-infer, blocks / strips | 29.0 / - | 86.6 / 87.9 | 230 / 236 | 391 / 392 | 516 / 513 | 911 / 894 | 1563 / 1541 |
+| `Q4_K`, `cuda-grouped-lossy` / `cuda-strips-lossy` | 27.4 / 35.3 | 54.8 / 60.0 | 171 / 180 | 257 / 262 | 374 / 366 | 792 / 735 | 1400 / 1303 |
+| `Q4_K`, tr-infer, blocks / strips | 27.6 / - | 77.6 / 105 | 172 / 280 | 261 / 429 | 381 / 596 | 815 / 1212 | 1453 / 2071 |
+| `Q5_K`, `cuda-grouped-lossy` / `cuda-strips-lossy` | 28.9 / 38.4 | 55.6 / 56.3 | 160 / 163 | 302 / 310 | 412 / 406 | 875 / 810 | 1515 / 1411 |
+| `Q5_K`, tr-infer, blocks / strips | 29.4 / - | 56.7 / 209 | 158 / 507 | 305 / 878 | 416 / 1020 | 887 / 1869 | 1564 / 2989 |
+| `Q4_0`, `cuda-grouped-lossy` / `cuda-strips-lossy` | 29.2 / 31.2 | 54.3 / 47.4 | 194 / 148 | 283 / 234 | 377 / 330 | 700 / 655 | 1211 / 1159 |
+| `Q4_0`, tr-infer, blocks / strips | 29.1 / - | 54.3 / 105 | 193 / 262 | 280 / 410 | 383 / 541 | 719 / 1042 | 1262 / 1747 |
+
+Grouped integers with activations rounded to 8 bits, tr-infer's tiles / `cuda-strips-lossy`:
+
+| | m=1 | m=4 | m=16 | m=64 | m=256 | m=1024 | m=2048 |
+|---|---|---|---|---|---|---|---|
+| AWQ, 4 bits, a scale for 128 columns, zero points | - / 40.4 | 117 / 56.1 | 250 / 170 | 405 / 274 | 592 / 354 | 1240 / 717 | 2119 / 1245 |
+| MLX, 4 bits, a scale for 64 | - / 34.3 | 97.5 / 51.9 | 231 / 151 | 379 / 250 | 536 / 336 | 1134 / 717 | 1958 / 1273 |
+| compressed-tensors, 5 bits, 128, zero points | - / 43.1 | 156 / 53.6 | 408 / 171 | 662 / 313 | 867 / 414 | 1625 / 793 | 2668 / 1357 |
+| GPTQ, 3 bits, 128, zero points | - / 42.0 | 159 / 58.5 | 345 / 112 | 652 / 257 | 804 / 353 | 1536 / 715 | 2567 / 1262 |
+| compressed-tensors, 8 bits, a scale a row | - / 34.0 | - / 75.0 | - / 237 | - / 388 | - / 482 | - / 812 | - / 1399 |
+| MLX, 8 bits, 64 | - / 58.2 | - / 83.3 | - / 263 | - / 409 | - / 550 | - / 971 | - / 1645 |
+
+- **For batches strips cost no time.** From 16 tokens on, `cuda-strips` takes 0.70 to 1.04 times the time of `cuda-grouped`, and `cuda-strips-lossy` 0.76 to
+  1.05 times that of `cuda-grouped-lossy`. What makes strips as fast: steps of 64 or 128 columns, not 32; scales read a step ahead, once for a group; and the packed codes copied to
+  shared memory as they are.
+- **For a single token blocks are faster**, by up to 1.3 times with `Q5_K` and by a few percent with `Q4_0`. 32 columns of a row lie together in a block. In a strip they
+  are in two steps, as words of 4 columns, and a fifth bit is in a third place, so a thread makes more loads for the same bytes.
+- **Grouped integers**: `cuda-strips` is faster than `cuda-tr-infer`, by 1.2 to 2.7 times from 64 tokens on, except with 8 bits up to 16 tokens, where
+  it is up to 12% slower.
+
+**On ROCm and Vulkan**, `rocm-strips` and `vulkan-strips` do `experts` and `experts_f16` from such strips, laid once at load on the CPU (0.01 to 0.5 s for
+each 100 to 200 MiB, at most 0.2% more memory). For `experts` they have every type here but bfloat16, among them grouped integers, FP8 and MXFP4. Where a type
+needs no laying out, look at the others first. On a Radeon 8060S, `experts` in `rocm-grouped` is up to 15% faster for `Q8_0`, and for `Q4_K` but for 4 tokens.
+`experts_f16` with `Q4_K` at 256 tokens is 13% faster in `rocm-slender`. From 256 tokens on, `experts` in `vulkan-grouped` is faster than `vulkan-strips` for
+`Q4_K` and `IQ4_NL` by up to 40%, and for `Q8_0` by up to 18% (equal at 256 tokens on an RTX 4070). For 1,024 tokens take `experts_f16` if its rounding is
+acceptable: it takes 50 to 75% of the time of `experts`.
+
 ### Joined or one after another
 
 `step` in one call against its parts one after another. Each cell has two times: the joined kernels (`cuda-fused`, `cpu-fused`), then the
@@ -437,6 +514,8 @@ of the Xeon MAX 9470 likewise, softmax scores, other programs running on its oth
 - **On the GPU joining mostly pays**: 2 to 9% for one token, 8 to 18% for 4 and 8 (`Q8_0`: 1 to 3%). It saves two to four launches, a kernel that
   only groups the tokens, and passes over numbers that the kernel before had at hand. For `Q8_0` and 256 tokens it lost 5%.
   With DeepSeek-V3's sizes (`n=32 h=7168 ffn=2048`) one token took 2% longer with `Q4_K` and 5% less with NVFP4, 32 tokens 24% and 12% less.
+- The table is from before `cuda-grouped` had `Q6_K` tiles. For 256 tokens these take 967 microseconds where the fastest single kernel took 2300,
+  so one after another now comes to about 1110, less than joined.
 - The larger gains for 16 tokens and more are not from joining alone. NVFP4 at 16 tokens, and `Q6_K` and NVFP4 at 256, run here on other
   kernels than the single ones have: rows by picks, and the float16 tensor cores.
 - **On one CPU thread it does not pay**: the joined times are from 3% lower to 3% higher, which is no more than they scatter. The router's product and the choice are at most 2%

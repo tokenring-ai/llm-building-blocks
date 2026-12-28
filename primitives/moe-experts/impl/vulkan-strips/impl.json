@@ -1,0 +1,20 @@
+{
+  "name": "vulkan-strips",
+  "summary": "From strips of 16 rows, into which the weights are laid once, at load, on the CPU: nothing is rounded and they stay as large as they were. 21 types of weights. One token, or up to 4 tokens to an expert, in float32; else picks grouped by expert on the GPU and tiles of 16, 32 or 64 tokens on float16 cooperative matrices. Slower than vulkan-grouped, which needs no laying out: `experts` with Q8_0, Q4_K and IQ4_NL from 256 tokens on, by up to 40%, and with Q4_K on a Radeon 8060S mostly for fewer too.",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3 and subgroups of 32 (NVIDIA, AMD from RDNA). Float16 cooperative matrices of 16 x 16 by 16 x 16 with float32 results (VK_KHR_cooperative_matrix) are used if there are any; without them all experts run in float32, which is slow for many tokens. experts_f16 needs float16 arithmetic that keeps subnormal numbers and rounds to the nearest",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 46d8ada9b (MIT), a Vulkan port of its own strips: crates/tr-model/src/vulkan/int_groups_few.comp (one token, and few tokens to an expert, in float32, a lane a row and every 16th block of 32 columns; reading and decoding the strips; `down` adds up a token's experts itself where there is one token) and mm_cm.comp there, its kernel for grouped integers (tiles on cooperative matrices, whose decoded rows and activations the subgroups share in shared memory, codes read ahead into registers). strips.h and strips.cpp are those of rocm-strips beside this. Changed: the original's tiles take activations rounded to one float16 with the scale in the weight only, have one running sum over a whole row, of float16 numbers on an NVIDIA GPU, and are not exact enough for either operation here. Here sums begin anew every 32 columns, in float32. New: `experts` for many tokens, on codes less their zero points and activations as sums of two float16 numbers, with the scales after the product; rounded weights for `experts_f16`, subnormal ones too; blocks of codes that do not fill 32 columns; scales of two parts, tables of codes, FP8, MXFP4 and NVFP4. Left out: gate, up and SwiGLU in one pass, which the original has for 8 bits. Grouping, the sum over a token's experts and the exponential are from vulkan-grouped beside this (MIT, same author). The block layouts, the unpacking of the scales of Q4_K and Q5_K and IQ4_NL's 16 values follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "experts": {
+      "type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 100, 101, 102, 103, 104, 200, 201, 202, 203, 204]},
+      "n": {"max": 1024}, "h": {"multiple_of": 16}, "ffn": {"multiple_of": 16}
+    },
+    "experts_f16": {
+      "type": {"values": [8, 12, 13, 14, 101, 102, 103, 104, 200, 201, 202, 203, 204]},
+      "n": {"max": 1024}, "h": {"multiple_of": 32}, "ffn": {"multiple_of": 32}
+    }
+  }
+}

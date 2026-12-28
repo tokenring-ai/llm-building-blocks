@@ -22,7 +22,8 @@ int moe_experts_cuda_route(const float* logits, const float* bias, int m, int n,
 size_t moe_experts_cuda_scratch_bytes(int type, int n, int k, int h, int ffn, int m);
 
 // y[t] = sum over j of weight[t][j] * down(silu(gate x[t]) * (up x[t])) of expert idx[t][j].
-// `type` is ggml's number: 8 for Q8_0 (h and ffn multiples of 32), 12 for Q4_K (of 256).
+// `type` is ggml's number: 2 Q4_0, 3 Q4_1, 6 Q5_0, 7 Q5_1, 8 Q8_0, 20 IQ4_NL (h and ffn multiples of 32);
+// 10 Q2_K, 11 Q3_K, 12 Q4_K, 13 Q5_K, 14 Q6_K (of 256).
 // gate, up: [n][ffn][row bytes of h]; down: [n][h][row bytes of ffn]; x, y: [m][h]. n: at most 1024.
 //
 // A few tokens multiply in float32. A batch runs on the integer tensor cores (compute capability 8.0 and

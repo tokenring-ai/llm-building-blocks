@@ -1,6 +1,8 @@
 #include "moe_experts_cuda.h"
 #include "plugin.h"
 
+#include <map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -74,8 +76,13 @@ struct State {
             weight.alloc(picks);
         } else {
             h = int(lbb::param(c, "h")), ffn = int(lbb::param(c, "ffn")), type = int(lbb::param(c, "type"));
-            if (type != 8 && type != 12) throw lbb::Unsupported("type 8 (Q8_0) or 12 (Q4_K)");
-            const int block = type == 8 ? 32 : 256, size = type == 8 ? 34 : 144;
+            const std::map<int, std::pair<int, int>> types = {  // columns and bytes of a block
+                {2, {32, 18}}, {3, {32, 20}}, {6, {32, 22}}, {7, {32, 24}}, {8, {32, 34}}, {20, {32, 18}},
+                {10, {256, 84}}, {11, {256, 110}}, {12, {256, 144}}, {13, {256, 176}}, {14, {256, 210}}};
+            if (!types.count(type)) throw lbb::Unsupported("type 2, 3, 6 to 8, 10 to 14 or 20 (GGUF)");
+            for (int i = 0; i < c.n_params; ++i)
+                if (!std::strcmp(c.params[i].name, "act") && c.params[i].value != 0) throw lbb::Unsupported("act 0 only");
+            const auto [block, size] = types.at(type);
             if (h < 1 || ffn < 1 || h % block || ffn % block) throw lbb::Unsupported("h or ffn is not a whole number of blocks");
             const size_t bytes = size_t(n) * h * ffn / block * size;
             gate.load(lbb::input<uint8_t>(c, "gate", int64_t(bytes)), bytes);

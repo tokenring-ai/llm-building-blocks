@@ -230,6 +230,29 @@ The recorded times are for one matrix multiplied again and again. The largest on
 of the hardware measured, so **these are times for a matrix in cache**. A model walks through all of its matrices for every
 token; there, a call with one token or a few takes as long as reading the matrix from memory, if that is more.
 
+**On NVIDIA Thor**, `cuda-tcgen05` computes `mul_f16` with that GPU's own tensor core instructions, from the strips of `cuda-tr-infer`.
+Microseconds for 4096 x 4096, both timed in turn in one session:
+
+| Weights | Tokens | `cuda-tcgen05` | `cuda-tr-infer` |
+|---|---|---|---|
+| 4 bits, `group` 32, bfloat16 scales | 1 | 82 | 124 |
+| | 16 | 83 | 127 |
+| | 256 | 137 | 438 |
+| | 2048 | 1043 | 2983 |
+| 8 bits, a float32 scale a row | 1 | 82 | 102 |
+| | 16 | 83 | 106 |
+| | 256 | 160 | 384 |
+| | 2048 | 1096 | 2578 |
+| 4 bits, `group` 64, MLX | 1 | 69 | 127 |
+| | 16 | 70 | 131 |
+| | 256 | 131 | 453 |
+| | 2048 | 1009 | 3118 |
+
+It was the faster of the two at every size tried, down to 64 x 256 weights. It has no other operation.
+
+Tensor cores of that generation cut off digits towards zero where they add up, so one sum over thousands of columns drifts. `cuda-tcgen05`
+starts a new one every 256 columns. That leaves no room for tiles of 512 tokens, which would be faster from 512 tokens on.
+
 ## How the reference was checked
 
 Against code its author did not write, on the CPU, in float64 unless said otherwise, for every layout of the test cases up to 1200

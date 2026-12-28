@@ -1,0 +1,20 @@
+{
+  "name": "rocm-strips",
+  "summary": "From strips of 16 rows, into which the weights are laid once, at load, on the CPU: nothing is rounded and they stay as large as they were. 21 types of weights. One token, or few tokens to an expert, in float32; else picks grouped by expert on the GPU and tiles of up to 64 tokens on the float16 matrix instructions, gate and up in one pass. Slower than what needs no laying out: `experts` with Q8_0 and, but for 4 tokens, Q4_K, where rocm-grouped is up to 15% faster, more for one token of small experts; `experts_f16` with Q4_K at 256 tokens, where rocm-slender is 13% faster.",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 46d8ada9b (MIT), by way of this repository's integer-matmul/rocm-wmma (MIT, same author), which is based on it. From crates/tr-model/src/hip/int_groups_wmma.hip: the tiles of ig_routed_tile_kernel, whose operands are decoded from the strips in registers, the activations as float16 numbers times a power of two in shared memory (ig_prepare_rows_f16), blocks that begin at different columns. From gemv_int_groups_f32 in kernels.hip beside it: a few tokens in float32, a lane a row. strips.h and strips.cpp are those of integer-matmul/cuda-tr-infer here, from crates/tr-kernels/src/code_strips.rs and crates/tr-format/src/intq.rs, extended to all experts of a layer and, as tr-infer has them, to tables of codes and scales of two parts. Changed: the original multiplies the routing weight into the activations before they are rounded, and has one running float32 sum of the matrix instruction, which cuts digits off: 1e-4 to 3e-4 of a token away from experts_f16. Here the weight comes after `down` and sums begin anew every 32 columns. New: `experts` for more than a few tokens, on codes less their zero points and activations as sums of two float16 numbers, with the scales after the product (the original has float16 only); gate and up in one pass, for which the waves have one strip of each; tiles of 16 tokens where experts have few; scales read once for all that share them; several waves share a strip's columns for one token; FP8. The idea of gate and up in one pass over activations in shared memory is from rocm-slender beside this (from SlenderEngine, MIT); no code is. Grouping and the sum over a token's experts are from rocm-grouped beside this (MIT, same author). Left out: tables of other codes, column orders, tiered experts. The block layouts, the unpacking of the scales of Q4_K and Q5_K and IQ4_NL's 16 values follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-common.h, ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "experts": {
+      "type": {"values": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 100, 101, 102, 103, 104, 200, 201, 202, 203, 204]},
+      "n": {"max": 1024}, "h": {"multiple_of": 16}, "ffn": {"multiple_of": 16}
+    },
+    "experts_f16": {
+      "type": {"values": [8, 12, 13, 14, 101, 102, 103, 104, 200, 201, 202, 203, 204]},
+      "n": {"max": 1024}, "h": {"multiple_of": 32}, "ffn": {"multiple_of": 32}
+    }
+  }
+}

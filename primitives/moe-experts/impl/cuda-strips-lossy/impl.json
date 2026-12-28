@@ -1,0 +1,57 @@
+{
+  "name": "cuda-strips-lossy",
+  "summary": "LOSSY, for speed: activations rounded to 8 bits, each 32 columns by their largest magnitude; GGUF formats and grouped integers (AWQ, GPTQ, compressed-tensors, MLX) from strips of 16 rows made at load; picks grouped by expert, tiles of up to 64 tokens by 128 rows and up to 128 columns a step on the integer tensor cores. For several tokens at once: a single one is faster with cuda-strips, which is exact, and up to 4 the two are close. As fast as cuda-grouped-lossy, which reads the blocks of a GGUF file as they are (0.76 to 1.05 times its time from 16 tokens on); this one also has Q6_K and the grouped integers",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later, dependent launch from 9.0. Measured on 12.0 only",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer (crates/tr-model/src/cuda at 46d8ada9b, MIT, the same copyright holder; not public, contributed by its copyright holder), its path for experts from CodeStrips with activations of one int8 (tr_fp_experts_ex and ig_tile_i8_grouped in projection_fp.cu, q8_store_block in q8_act.cuh), and the strips' layout (crates/tr-kernels/src/code_strips.rs). The tiles (strip_tiles.cuh) are written anew: 128 or 64 columns a step where tr-infer has 32, the scales loaded a step ahead and four rows a lane, activations stored in the order in which a word of codes has its columns. With tr-infer's sum of the activations for the offsets every result was bit-equal to its tiles in the 478 test, benchmark and random cases that those take. Copying the packed codes to shared memory as they are and unpacking them in registers is a technique of SlenderEngine by way of this repository's moe-experts/cuda-grouped-lossy (MIT, copyright 2026 Niko1221 and the Strata contributors and 2026 Rafid Ahsan, notice in LICENSE). The plan of a batch, the sum over a token's picks, the launches and strips.cpp are from this repository's moe-experts/cuda-tr-infer, gguf_strips.cpp from cuda-strips (MIT, copyright Mark Dierolf). Changed: an offset is multiplied by the sum of the same rounded activations as the codes, where tr-infer sums them with a second digit (only codes of 8 bits still have that), and zero points of 2 to 6 bits are taken off the codes; SwiGLU and the second rounding are one kernel, not two; tiles for every number of tokens, where tr-infer takes fewer than 17 picks to products of single rows; tiles for IQ4_NL, Q6_K with its scale for every 16 columns, and 8-bit integers with a zero point, with groups other than 32 or with scales other than float16, all of which tr-infer takes to its float16 tiles; a NaN in the activations stays one; 32 activations that are all below 4e-37 are rounded like others; no environment switches. The block layouts follow ggml (MIT, notice in LICENSE).",
+  "ops": {
+    "experts": {
+      "type": {
+        "values": [
+          2,
+          3,
+          6,
+          7,
+          8,
+          12,
+          13,
+          14,
+          20,
+          200,
+          201,
+          202,
+          203,
+          204
+        ]
+      },
+      "h": {
+        "multiple_of": 32
+      },
+      "ffn": {
+        "multiple_of": 32
+      },
+      "n": {
+        "max": 512
+      },
+      "act": {
+        "values": [
+          0
+        ]
+      }
+    }
+  },
+  "lossy": {
+    "experts": {
+      "why": "x and the gated activations are rounded to 8 bits, each 32 columns by their largest magnitude",
+      "limit": {
+        "y": 0.085
+      },
+      "median_limit": 0.085
+    }
+  }
+}

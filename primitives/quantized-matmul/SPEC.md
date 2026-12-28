@@ -290,8 +290,8 @@ with the activations as they are. An implementation computes with about float32 
 order the sums as it likes.
 
 It may also hold the activations in another form of that precision. `cuda-tensor-core` does for two
-or more tokens, `cuda-tables` always, and `cpu-avx512-tables` for a few tokens: each 32 of them become
-integers of 24 bits or more relative to the largest of the 32. Their headers say what that means for
+or more tokens, `cuda-tables` and `cpu-strips` always, and `cpu-avx512-tables` for a few tokens: each 32 of
+them become integers of 24 bits or more relative to the largest of the 32. Their headers say what that means for
 outputs which that largest activation has no part in.
 
 ### `mul_q8`: `W, x` -> `y`
@@ -399,3 +399,63 @@ The recorded times are for one matrix multiplied again and again. The largest on
 which fits in the last-level cache of the hardware measured (128 MB on the RTX PRO 6000), so **these
 are times for a matrix in cache**. A model walks through all of its matrices for every token; there,
 a call with one token or a few takes as long as reading the matrix from memory, if that is more.
+
+### Strips on x86 CPUs
+
+`cpu-strips` does not multiply the file's bytes. At load it writes the matrix once more, as strips of 16 rows whose codes
+lie side by side, and the original is then not needed. The strips are as large as the original (each is rounded up to 64
+bytes, and the last one filled up to 16 rows) and hold the same numbers. For 4096 x 4096 weights that takes one thread of a
+Xeon Max 9470 2 to 4 ms, as long as 4 to 12 products with one token, and 17 ms, or about 50 products, for `Q5_0` and
+`Q5_1`. For a matrix that is used only a few times, take one of the others.
+
+After that it was the fastest implementation there (one thread, 4096 x 4096, 1 to 512 tokens, against the fastest of the others at
+each size), with one exception:
+
+| | 1 token | 4 tokens | 16 to 512 tokens |
+|---|---|---|---|
+| `mul`, `Q8_0`, `Q4_K`, `IQ4_XS` | 2.0 to 3.5 times as fast | 1.8 to 2.5 | 1.2 to 2.2 |
+| `mul`, `Q6_K` | 2.8 | 1.2 | **0.98 to 1.0, and 0.93 with 1536 x 3840: take `cpu-vnni-rows`** |
+| `mul`, the other eight | 2.9 to 5.7 | 2.1 to 2.4 | 1.9 to 2.0 |
+| `mul_q8` | 1.6 to 2.4 | 1.6 to 4.1 | 1.1 to 4.0 |
+
+No other implementation for x86 has `mul_q8x1` and `mul_q8x2` for these formats. `mul_q8x2` takes about as long as `mul_q8x1` with one token, up to 1.4 times
+as long, and 1.2 to 1.9 times with 16 or more.
+
+On a CPU without AMX the results are the same bits, but batches take longer. Measured on the same CPU with the tiles switched off
+(2048 x 4096, 16 and 256 tokens), these are slower than another implementation, and all else is faster:
+
+| `mul` without AMX | Tokens | Time against the other's | Take instead |
+|---|---|---|---|
+| `Q6_K` | 16, 256 | 1.37, 1.44 | `cpu-vnni-rows` |
+| `Q3_K` | 16, 256 | 1.13, 1.19 | `cpu-vnni-rows` |
+| `Q4_K` | 256 | 1.34 | `cpu-avx512` |
+| `Q8_0` | 256 | 1.21 | `cpu-avx512` |
+| `IQ4_XS` | 256 | 1.19 | `cpu-avx512-tables` |
+
+`mul_q8` of `IQ4_XS` with 256 tokens takes 1.34 times as long as in `cpu-avx512-tables` there.
+
+### Strips on NVIDIA Thor
+
+`cuda-tcgen05-strips` computes `mul_f16` from strips of 16 rows, laid out once from the file's blocks at the same size, and
+`cuda-tcgen05` from the blocks as they are. Microseconds for 4096 x 4096, timed in turn in one session:
+
+| Weights | Tokens | `cuda-tcgen05-strips` | `cuda-tcgen05` | `cuda-codes` |
+|---|---|---|---|---|
+| `Q8_0` | 1 | 64 | 129 | 152 |
+| | 16 | 67 | 131 | 162 |
+| | 256 | 147 | 216 | 676 |
+| | 2048 | 1006 | 1452 | 4582 |
+| `Q4_K` | 1 | 73 | 111 | 124 |
+| | 16 | 74 | 112 | 129 |
+| | 256 | 144 | 173 | 532 |
+| | 2048 | 1097 | 1285 | 3509 |
+| `Q2_K` | 16 | 70 | - | 157 |
+| | 256 | 138 | - | 381 |
+| | 2048 | 1060 | - | 3443 |
+
+The strips were the fastest at every size tried. Take `cuda-tcgen05` to keep the blocks as they are, or for `IQ3_XXS` and
+`IQ3_S`, which the strips do not have.
+
+Tensor cores of that generation cut off digits towards zero where they add up, so one sum over thousands of columns drifts.
+`cuda-tcgen05-strips` starts a new one every 256 columns, or every 128 where there are few columns or rows. That leaves no room
+for tiles of 512 tokens, which would be faster for some formats from 512 tokens on.

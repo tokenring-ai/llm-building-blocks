@@ -1,0 +1,48 @@
+#version 460
+// Activations before they are multiplied, a workgroup a row. DOWN: silu(gate) * up, or with a limit the clamped squared ReLU of up.
+// ROUNDED, for experts_f16: times the power of two that brings the largest to 2^13 .. 2^14, then rounded to float16.
+// Dispatch (rows). Needs subgroups of exactly 32.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+#include "math.glsl"
+layout(constant_id = 0) const bool DOWN = false;
+layout(constant_id = 1) const bool ROUNDED = false;
+layout(push_constant) uniform Push { uint columns; float limit; } p;       // limit: 0 for SwiGLU
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };             // [rows][columns]; DOWN: [rows][gate, up][columns]
+layout(set = 0, binding = 1) writeonly buffer F { float f[]; };            // [rows][columns]
+layout(set = 0, binding = 2) writeonly buffer Power { float power_of[]; };  // [rows]
+shared float largest[8];
+
+float value(uint j) {
+    const uint row = gl_WorkGroupID.x;
+    if (!DOWN) return x[row * p.columns + j];
+    const float up = x[(2 * row + 1) * p.columns + j];
+    if (p.limit == 0.0) return silu(x[2 * row * p.columns + j]) * up;
+    const float v = p.limit * tanh_exact(min(max(up, 0.0) / p.limit, 20.0));
+    return v * v;
+}
+// The nearest float16, halves to the even one
+float half_of(float v) {
+    const int unit = max(exponent(v), -14) - 10;
+    precise const float r = roundEven(v * power(-unit)) * power(unit);
+    return r;
+}
+
+void main() {
+    const uint id = gl_LocalInvocationIndex;
+    int e = 0;
+    if (ROUNDED) {
+        float most = 0.0;
+        for (uint j = id; j < p.columns; j += 256) most = max(most, abs(value(j)));
+        most = subgroupMax(most);
+        if (gl_SubgroupInvocationID == 0) largest[gl_SubgroupID] = most;
+        barrier();
+        most = 0.0;
+        for (uint i = 0; i < 8; ++i) most = max(most, largest[i]);
+        if (most > 0.0) e = max(exponent(most) - 13, -126);
+        if (id == 0) power_of[gl_WorkGroupID.x] = power(e);
+    }
+    for (uint j = id; j < p.columns; j += 256) f[gl_WorkGroupID.x * p.columns + j] = ROUNDED ? half_of(value(j) * power(-e)) : value(j);
+}
