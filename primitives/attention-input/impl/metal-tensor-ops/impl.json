@@ -1,0 +1,24 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "The whole step in one dispatch for a few tokens, in two if heads have a norm: threadgroups share out the rows of all three matrices, and rows half a head apart are rotated where they are summed. Two or three dispatches for a batch, on the M5's tensor operations. One token is 1.6 to 4.5 times faster than the steps one after another, a batch 1.2 to 5.5 times. Q8_0, Q4_K and NVFP4 weights are rearranged at load, without rounding.",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at d73411b69 (MIT), crates/tr-model/src/metal/legacy.metal, kernels.metal and runtime.mm. From there: one dispatch for a few tokens whose threadgroups share out the rows of all three matrices (gemv_q80k_multi for Q8_0, gemv_cs_multi for strips of 16 rows, with the norm of x in the same dispatch as in gemv_cs_multi_rms_1), and the norm of a head joined to its rotation (rmsnorm_rope). Changed: the norm's factor comes after the products, so that nothing waits for the sum of squares; two groups of rows a threadgroup, half a head apart, so that without norms of heads it does the rotation too and no second dispatch is needed; strips are read four rows and 16 bytes a lane; Q8_0's scales lie apart from its codes; a table of angles that positions point into; biases. New here, for tr-infer has no such kernel: bfloat16 with all three matrices in one dispatch, and the batch, where tr-infer runs the norm and then one matrix after the other (cs_tile, cs_tile_f16, dm_tile_bf16_3). The batch's tile is that of moe-experts/metal-strips in this repository (MIT, same author), as dense-ffn/metal-fused has it, with a split of the activations into two float16 that serves bfloat16 weights too; products.h and strips.h are from there, changed to take rows of one matrix at two places, matrices whose rows do not fill a strip, and any width for bfloat16. Left out: writing to the cache, attention's gate on the queries, sparse and shared keys and values. The block layouts and the unpacking of Q4_K's scales follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "prepare": {
+      "type": {
+        "values": [
+          8,
+          12,
+          30,
+          100
+        ]
+      }
+    }
+  }
+}

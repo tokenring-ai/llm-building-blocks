@@ -85,6 +85,8 @@ TESTS = (
     # flat activations and wild ones; huge and tiny ones; epsilons that matter; cos and sin with a factor
     + [case(t, m, 1024, 8, 2, 128, 0, 1, spread=s, peak=v, gain=g, eps=e, head_eps=2 * e, turn=c)
        for t in TYPES for m in (1, 6, 70) for s, v, g, e, c in ((0.0, 1.0, 1.0, 1e-5, 1.0), (0.5, 1e4, 1e-3, 1e-6, 1.0), (2.0, 100.0, 1e6, 1e-6, 1.3), (1.0, 300.0, 1e-3, 1e-2, 1.0), (1.0, 300.0, 1e-9, 1e-12, 0.7))]
+    # odd widths: rows of bfloat16 that begin at no multiple of 4 bytes, and a last register that is not full
+    + [case(BF16, m, h, 3, 2, 34, m % 2, m // 4 % 2) for h in (43, 271, 1027) for m in (1, 2, 5, 8, 9, 40)]
     # one query head for all, as many key heads as query heads
     + [case(t, m, 1024, 16, k, 64, 1) for t in TYPES for m in (1, 17) for k in (1, 16)]
     # sizes of real models

@@ -15,7 +15,7 @@ WEIGHTS = runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1] / "moe-
 BOUNDS = {"ffn": {"y": 3e-6}, "ffn_bf16": {"y": 3e-7}}
 BENCH_PARAMS = ("m", "h", "ffn", "type", "act", "norm", "gated", "add")  # what tells the benchmark's rows apart
 
-RANDOM, NEGATIVE = 0, 1  # `data`. NEGATIVE: gates far below 0, where the activations are small
+RANDOM, NEGATIVE, FAR = 0, 1, 2  # `data`. NEGATIVE: gates below 0, about -2.4; FAR: about -3, where 1 + erf has lost most of its digits
 
 TINY = float(np.finfo(np.float32).tiny)
 SUM = 2.0**-22  # the error a float32 sum may have, relative to the sum of its terms' sizes
@@ -36,10 +36,10 @@ def tensors(op, p, rng):
     t = {}
     for name, rows, cols in (("gate", ffn, h), ("up", ffn, h), ("down", h, ffn)):
         t.update(WEIGHTS(type, name, 1, rows, cols, spread, rng))
-    if p["data"] == NEGATIVE:
+    if p["data"] in (NEGATIVE, FAR):
         assert type == BF16
         x = abs(rng.normal(0, 1, (m, h))) + 0.5
-        t["gate"] = (abs(rng.normal(0, 3 / h, ffn * h)).astype("<f4").view("<u4") >> 16 | 0x8000).astype(np.uint16)
+        t["gate"] = (abs(rng.normal(0, (4 if p["data"] == FAR else 3) / h, ffn * h)).astype("<f4").view("<u4") >> 16 | 0x8000).astype(np.uint16)
     t["x"] = x
     if p["norm"]:
         t["norm_weight"] = rng.uniform(0.2, 2.0, h)
@@ -116,6 +116,7 @@ TESTS = (
     + [ffn(t, m, 512, 1024) for t in TYPES for m in (2, 4, 6, 7, 8, 9, 12, 14, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200, 256, 257, 300, 513)]
     + [ffn(t, m, 768, 512, gated=1, spread=s, peak=k) for t in TYPES for m in (1, 6, 40) for s, k in ((0.0, 1.0), (0.5, 1e4), (2.0, 100.0))]
     + [ffn(BF16, m, 512, 640, a, data=NEGATIVE) for a in ACTS for m in (1, 9, 40)]
+    + [ffn(BF16, m, 512, 640, a, add=0, data=FAR) for a in (GELU, GELU_TANH) for m in (1, 9, 40)]  # a residual would hide it
     # sizes of real models, and one that is no power of two
     + [ffn(t, m, 2560, 6912, gated=1) for t in TYPES for m in (1, 8, 40)]
     + [ffn(t, m, 4096, 11008) for t in (BF16, Q8_0, Q4_K, NVFP4) for m in (1, 17) if t != Q4_K]

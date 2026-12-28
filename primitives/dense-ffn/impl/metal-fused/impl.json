@@ -1,0 +1,31 @@
+{
+  "name": "metal-fused",
+  "summary": "Two dispatches for a few tokens: norm, gate, up and activation in the first, down in the second. Four or five for a batch, on the M5's tensor operations, with gate and up side by side in one. One token is up to 2.7 times faster than the steps one after another, most in small blocks and shared experts; with bfloat16 in large ones only 2 to 8%, and large batches of Q8_0 and Q4_K gain 2 to 14%. Q8_0, Q4_K and NVFP4 weights are rearranged at load, without rounding.",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at d73411b69 (MIT), crates/tr-model/src/metal/legacy.metal and runtime.mm. From there: the first dispatch for a few tokens, gate, up and SiLU in one pass over x, four simdgroups sharing the columns (gemv_q80k_swiglu, gemv_q80k_swiglu_rms_1, gemv_q80k_1_r4 for Q8_0; gemv_cs_swiglu, gemv_cs_swiglu_rms_1 for strips of 16 rows), the residual joined to down (epi_apply), and the order of the steps (encode_ffn). Changed: the norm's factor comes after the products, so that nothing waits for the sum of squares and no copy of x is made; strips are read four rows and 16 bytes a lane; what follows the products is spread over the lanes; Q8_0's scales lie apart from its codes. New here, for tr-infer has no such kernel: the other five activations and the shared expert's gate in these dispatches, the norm for more than one token, bfloat16 with gate and up in one, and the batch, where tr-infer runs norm, gate, up and down one after another with activations rounded to one float16 (cs_tile_f16), or split in two for other callers (cs_tile). The batch's tile is that of moe-experts/metal-strips in this repository (MIT, same author), with a split of the activations that serves bfloat16 weights too; exponential and strips' packing are from there as well, the polynomial for GELU from dense-ffn/cpu-fused. The block layouts and the unpacking of Q4_K's scales follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "ffn": {
+      "type": {
+        "values": [
+          8,
+          12,
+          30,
+          100
+        ]
+      }
+    },
+    "ffn_bf16": {
+      "type": {
+        "values": [
+          30
+        ]
+      }
+    }
+  }
+}

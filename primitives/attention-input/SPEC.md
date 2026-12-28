@@ -182,6 +182,43 @@ are a thousandth of the time. It saves 1 to 4% at 16 tokens and 4 to 8% at 256, 
 times. The larger gains over the last number are not from joining. They come from better kernels: AMX tiles for `Q8_0` and `Q4_K` with activations
 that are not rounded, and rows of bfloat16 read with prefetching.
 
+### On an Apple GPU: yes, at every size measured
+
+**M5 Ultra with 80 GPU cores**, `metal-tensor-ops`, microseconds, **joined** / steps (quotient). The steps are plain kernels for the norm and for heads and
+rotation and the fastest `mul` of those primitives on Metal, for `Q8_0` and `Q4_K` the faster of `metal-strips` and `metal-tensor-ops`. All
+dispatches are in one encoder with a barrier after each, though the three products could do without barriers between them, which was not measured; the median of
+5 rounds. `h = 1024` has 16 and 4 heads of 64 channels with a norm of heads, `h = 576` has 9 and 3 of 64 without:
+
+| Weights | `h` | 1 token | 4 | 16 | 64 | 256 | 1,024 |
+|---|---|---|---|---|---|---|---|
+| `Q8_0` | 4096 | **17.2** / 32.0 (1.9) | **26.0** / 48.6 (1.9) | **61.1** / 86.1 (1.4) | **88.2** / 170 (1.9) | **277** / 422 (1.5) | **1,109** / 1,408 (1.3) |
+| `Q4_K` | 4096 | **17.5** / 37.5 (2.1) | **31.5** / 50.4 (1.6) | **56.8** / 99.2 (1.7) | **96.4** / 178 (1.8) | **294** / 444 (1.5) | **1,216** / 1,431 (1.2) |
+| bfloat16 | 4096 | **27.9** / 44.3 (1.6) | **38.5** / 58.0 (1.5) | **56.7** / 76.9 (1.4) | **96.1** / 152 (1.6) | **285** / 460 (1.6) | **1,149** / 1,661 (1.4) |
+| NVFP4 | 4096 | **15.6** / 44.9 (2.9) | **26.6** / 106 (4.0) | **45.7** / 102 (2.2) | **83.8** / 239 (2.9) | **262** / 694 (2.6) | **1,068** / 2,356 (2.2) |
+| `Q8_0` | 2560 | **15.7** / 26.9 (1.7) | **21.9** / 34.4 (1.6) | **39.5** / 85.5 (2.2) | **58.6** / 128 (2.2) | **164** / 239 (1.5) | **563** / 748 (1.3) |
+| `Q4_K` | 2560 | **15.8** / 29.0 (1.8) | **25.3** / 35.1 (1.4) | **39.6** / 93.2 (2.4) | **64.9** / 138 (2.1) | **178** / 252 (1.4) | **642** / 772 (1.2) |
+| bfloat16 | 2560 | **20.3** / 31.9 (1.6) | **28.1** / 41.2 (1.5) | **41.4** / 55.4 (1.3) | **62.0** / 103 (1.7) | **161** / 278 (1.7) | **557** / 776 (1.4) |
+| NVFP4 | 2560 | **14.4** / 38.7 (2.7) | **22.2** / 89.7 (4.0) | **36.3** / 85.4 (2.4) | **57.1** / 149 (2.6) | **151** / 402 (2.7) | **549** / 1,211 (2.2) |
+| `Q8_0` | 1024 | **8.9** / 20.1 (2.3) | **9.9** / 24.0 (2.4) | **25.6** / 51.7 (2.0) | **24.2** / 67.1 (2.8) | **39.3** / 90.5 (2.3) | **101** / 194 (1.9) |
+| `Q4_K` | 1024 | **9.7** / 21.1 (2.2) | **14.3** / 25.4 (1.8) | **26.4** / 59.6 (2.3) | **25.3** / 76.7 (3.0) | **41.7** / 103 (2.5) | **120** / 205 (1.7) |
+| bfloat16 | 1024 | **10.2** / 21.5 (2.1) | **13.3** / 25.0 (1.9) | **25.8** / 36.9 (1.4) | **24.1** / 58.0 (2.4) | **38.6** / 81.1 (2.1) | **98.8** / 175 (1.8) |
+| NVFP4 | 1024 | **9.5** / 29.0 (3.1) | **12.9** / 62.8 (4.9) | **25.0** / 58.5 (2.3) | **23.7** / 79.9 (3.4) | **37.0** / 105 (2.8) | **96.4** / 240 (2.5) |
+| `Q8_0` | 576 | **5.8** / 19.7 (3.4) | **6.5** / 22.0 (3.4) | **17.8** / 80.0 (4.5) | **18.9** / 104 (5.5) | **25.0** / 106 (4.2) | **60.1** / 143 (2.4) |
+| `Q4_K` | 576 | **6.5** / 20.2 (3.1) | **9.3** / 23.9 (2.6) | **19.0** / 91.1 (4.8) | **20.7** / 113 (5.5) | **30.4** / 114 (3.7) | **80.1** / 164 (2.1) |
+| bfloat16 | 576 | **6.1** / 20.6 (3.4) | **10.1** / 23.6 (2.3) | **17.1** / 40.5 (2.4) | **18.2** / 67.7 (3.7) | **24.5** / 74.2 (3.0) | **58.5** / 117 (2.0) |
+| NVFP4 | 576 | **6.4** / 28.5 (4.5) | **8.4** / 64.9 (7.7) | **17.0** / 58.6 (3.4) | **18.3** / 72.9 (4.0) | **23.8** / 78.8 (3.3) | **59.5** / 134 (2.3) |
+
+- **One token: 1.6 to 4.5 times.** One dispatch where the steps take five, or two with norms of heads. Its threadgroups share out the rows of all three matrices, and
+  the norm's factor comes after the products, so that they need not wait for the sum of squares. Each barrier less is worth 2 to 3.5 microseconds, whatever the
+  size of the model: at `h = 576` as much as a third to a half of the joined step, at `h = 4096` a tenth to a fifth.
+- To rotate in the same dispatch, a threadgroup takes rows half a head apart, whose sums it needs together. That second dispatch saved is worth 2.5 to 3 microseconds: `Q8_0` with
+  `h = 4096` takes 17.2 instead of 20.2. A norm of heads needs the whole head first, and so the second dispatch.
+- With more than 2 to 5 tokens the norm has a dispatch of its own after all: each group of rows would norm all tokens again.
+- **Batches: 1.2 to 5.5 times, not all of it from joining.** `Q8_0` and `Q4_K` show what joining is worth, for their steps use the same rearranged weights: 1.2 to 1.5
+  times with large matrices from 256 tokens on, 1.7 to 4.2 times with small ones, which do not fill the GPU one after the other. bfloat16 also gains because activations become two
+  float16 numbers, where `dense-matmul/metal-tensor-ops` makes three bfloat16 numbers, and NVFP4 because its weights are rearranged at load, which no Metal kernel of `float-quant-matmul` does.
+- The matrices are read again and again here, and the smaller ones stay in the GPU's cache.
+
 ## Sources
 
 Compared in float64 with Hugging Face Transformers 5.27.1 (Apache-2.0; no code was taken): the decoder layers of `llama` and `qwen2` (norm of the

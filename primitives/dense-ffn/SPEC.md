@@ -169,6 +169,43 @@ one stream, nothing waits in between, after half a second of warming up; 11 roun
 For `ffn_bf16` with 4 to 8 tokens, tensor cores beat a kernel that keeps `x` in shared memory by 1.2 to 3.7 times, more with more tokens. With one token there is no difference
 to speak of, and with two it depends on the size (level at `2 h ffn` = 2^24).
 
+### On an Apple GPU: yes, for one token by up to 2.7 times
+
+M5 Ultra with 80 GPU cores, microseconds, `metal-fused` / the steps (quotient). The steps are plain kernels for norm, activation and addition and
+the fastest `mul` of those primitives on Metal, for `Q8_0` and `Q4_K` the faster of `metal-strips` and `metal-tensor-ops`. All dispatches are in
+one encoder with a barrier after each; the median of 5 rounds. SiLU, norm and residual, but 2560 x 640 and 2560 x 768 are shared experts, without the norm:
+
+| `h` x `ffn` | Weights | 1 token | 4 tokens | 16 tokens | 64 tokens | 256 tokens | 1,024 tokens |
+|---|---|---|---|---|---|---|---|
+| 4096 x 14336 | bfloat16 | 327 / 334 (1.02) | 352 / 358 (1.01) | 480 / 506 (1.05) | 730 / 869 (1.19) | 2,125 / 2,814 (1.32) | 8,055 / 10,869 (1.35) |
+| 4096 x 14336 | `Q8_0` | 167 / 185 (1.11) | 177 / 226 (1.28) | 318 / 320 (1.01) | 587 / 651 (1.11) | 2,032 / 2,249 (1.11) | 7,389 / 7,686 (1.04) |
+| 4096 x 14336 | `Q4_K` | 89.1 / 122 (1.37) | 162 / 183 (1.13) | 266 / 430 (1.62) | 615 / 808 (1.31) | 2,158 / 2,315 (1.07) | 7,886 / 8,005 (1.02) |
+| 4096 x 14336 | NVFP4 | 87.6 / 112 (1.28) | 139 / 381 (2.74) | 224 / 376 (1.68) | 523 / 1,159 (2.22) | 1,883 / 3,896 (2.07) | 6,832 / 14,179 (2.08) |
+| 2560 x 9728 | bfloat16 | 128 / 138 (1.08) | 136 / 148 (1.09) | 210 / 225 (1.07) | 322 / 361 (1.12) | 898 / 1,333 (1.48) | 3,326 / 4,778 (1.44) |
+| 2560 x 9728 | `Q8_0` | 44.2 / 56.8 (1.29) | 61.7 / 83.6 (1.35) | 153 / 171 (1.12) | 268 / 328 (1.22) | 871 / 994 (1.14) | 3,240 / 3,496 (1.08) |
+| 2560 x 9728 | `Q4_K` | 40.0 / 61.2 (1.53) | 70.2 / 83.8 (1.19) | 129 / 186 (1.44) | 290 / 342 (1.18) | 964 / 1,012 (1.05) | 3,488 / 3,615 (1.04) |
+| 2560 x 9728 | NVFP4 | 37.8 / 66.1 (1.75) | 72.9 / 227 (3.12) | 110 / 213 (1.93) | 245 / 537 (2.19) | 833 / 1,937 (2.32) | 3,004 / 6,222 (2.07) |
+| 768 x 2560 | bfloat16 | 13.7 / 22.3 (1.63) | 18.8 / 28.7 (1.53) | 39.9 / 42.4 (1.06) | 48.9 / 78.4 (1.60) | 108 / 170 (1.58) | 318 / 446 (1.40) |
+| 768 x 2560 | `Q8_0` | 10.2 / 20.7 (2.03) | 13.8 / 24.8 (1.80) | 40.5 / 78.5 (1.94) | 49.4 / 112 (2.26) | 114 / 159 (1.40) | 327 / 394 (1.21) |
+| 768 x 2560 | `Q4_K` | 11.1 / 21.7 (1.95) | 14.8 / 25.1 (1.70) | 44.9 / 86.8 (1.93) | 53.9 / 119 (2.20) | 122 / 170 (1.39) | 374 / 409 (1.09) |
+| 768 x 2560 | NVFP4 | 10.7 / 28.7 (2.68) | 14.0 / 72.7 (5.19) | 39.1 / 67.7 (1.73) | 47.8 / 103 (2.16) | 107 / 219 (2.05) | 307 / 611 (1.99) |
+| 2560 x 640 | bfloat16 | 11.6 / 19.4 (1.67) | 18.9 / 25.9 (1.37) | 39.1 / 40.9 (1.05) | 46.3 / 76.3 (1.65) | 106 / 141 (1.33) | 290 / 379 (1.31) |
+| 2560 x 640 | `Q8_0` | 9.4 / 17.3 (1.84) | 12.0 / 23.0 (1.92) | 40.1 / 75.5 (1.88) | 47.6 / 113 (2.38) | 116 / 149 (1.28) | 308 / 370 (1.20) |
+| 2560 x 768 | `Q4_K` | 11.3 / 19.2 (1.70) | 14.1 / 25.1 (1.78) | 44.6 / 84.9 (1.90) | 56.2 / 121 (2.15) | 136 / 169 (1.24) | 375 / 430 (1.15) |
+| 2560 x 640 | NVFP4 | 10.3 / 27.5 (2.67) | 11.9 / 72.5 (6.09) | 38.6 / 67.1 (1.74) | 45.2 / 100 (2.21) | 106 / 199 (1.87) | 289 / 595 (2.06) |
+
+- **One token: 2 dispatches where the steps take 6** (shared expert: 5). In the small blocks, where dispatches and barriers cost as much as the arithmetic, this
+  makes it 1.6 to 2.7 times faster. In the large ones part of the gain is that `x` is read once for two matrices, and part that the lanes share the weights in
+  another way. **With bfloat16 there is hardly any**, 2 to 8%: reading the weights takes nearly all the time.
+- **The norm need not wait for its sum of squares**: its factor comes after the products. That saves a dispatch, 1 to 3 microseconds at one token. But each group of rows then norms `x` again,
+  and with large matrices and 3 to 7 tokens a dispatch before the products is faster after all, for `Q4_K` by up to 18%. The kernel chooses.
+- **4 and 16 tokens: from nothing to 2 times**, more for NVFP4, whose kernel in `float-quant-matmul` goes over to tiles early. The least with
+  4096 x 14336: 1% for bfloat16 with 4 tokens and for `Q8_0` with 16.
+- **Batches: 1.0 to 2.4 times, but with large matrices little of it is from joining.** bfloat16 gains 1.3 to 1.6 times from 256 tokens on, because activations become two float16 numbers,
+  which the M5 multiplies with bfloat16 weights, where `dense-matmul/metal-tensor-ops` makes three bfloat16 numbers. NVFP4 gains 2 times, because its weights are
+  rearranged at load, which no Metal kernel of `float-quant-matmul` does. `Q8_0` and `Q4_K`, whose steps use such weights already, show what joining as such is worth:
+  2 to 14% from 256 tokens on with large matrices, 1.1 to 1.4 times with small ones.
+
 ### On a CPU: for batches with AMX
 
 One core of a Xeon Max 9470, milliseconds, `cpu-fused` against the AVX-512 and AMX kernels of those primitives. Three placements of all buffers in memory, 4 rounds each.
