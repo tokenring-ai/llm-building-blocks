@@ -38,6 +38,9 @@ All tensors are row-major and contiguous. `m` is the number of tokens, `h` the h
 There is no padding. Weights are finite; NVFP4's scale codes are `0` to `0x7e`, its global scales positive and finite with finite reciprocals.
 Nothing else is changed in place, but `y` may be the same memory as `r` or `x`.
 
+`x` should be finite. A token with a NaN or an infinity in `x` gets results that are not finite where the formulas give such, and changes no other token: the clamps of `act` 3 to 5
+must hand a NaN on, which many functions for a minimum do not.
+
 Parameters: `m`, `h`, `ffn`, `type`, `act`, `limit` (for `act` 3 to 5, positive), `norm`, `eps` (for `norm` 1), `gated`, `add`.
 (`spread`, `peak` and `data` only shape the test data.)
 

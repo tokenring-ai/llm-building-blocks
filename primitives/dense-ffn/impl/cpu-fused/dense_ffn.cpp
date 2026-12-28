@@ -84,8 +84,8 @@ struct Activation {
     float limit;
 };
 AVX512 INLINE __m512 activate(const Activation& a, __m512 g, __m512 u) {
-    const __m512 limit = set(a.limit);
-    if (a.act >= SILU_CLAMPED) u = _mm512_min_ps(_mm512_max_ps(u, negative(limit)), limit);
+    const __m512 limit = set(a.limit);  // first in min and max: they return their second operand if one is a NaN
+    if (a.act >= SILU_CLAMPED) u = _mm512_min_ps(limit, _mm512_max_ps(negative(limit), u));
     switch (a.act) {
         case SILU: return _mm512_mul_ps(_mm512_mul_ps(g, sigmoid(g)), u);
         case GELU: return _mm512_mul_ps(_mm512_mul_ps(g, normal_cdf(g)), u);
@@ -93,9 +93,9 @@ AVX512 INLINE __m512 activate(const Activation& a, __m512 g, __m512 u) {
             const __m512 cube = _mm512_mul_ps(_mm512_mul_ps(g, g), _mm512_mul_ps(g, set(0.044715f)));
             return _mm512_mul_ps(_mm512_mul_ps(g, sigmoid(_mm512_mul_ps(_mm512_add_ps(g, cube), set(1.59576912f)))), u);
         }
-        case SILU_CLAMPED: g = _mm512_min_ps(g, limit); return _mm512_mul_ps(_mm512_mul_ps(g, sigmoid(g)), u);
-        case SILU_CLAMPED_AFTER: return _mm512_mul_ps(_mm512_min_ps(_mm512_mul_ps(g, sigmoid(g)), limit), u);
-        default: g = _mm512_min_ps(g, limit); return _mm512_mul_ps(_mm512_mul_ps(g, sigmoid(_mm512_mul_ps(g, set(1.702f)))), _mm512_add_ps(u, set(1.f)));
+        case SILU_CLAMPED: g = _mm512_min_ps(limit, g); return _mm512_mul_ps(_mm512_mul_ps(g, sigmoid(g)), u);
+        case SILU_CLAMPED_AFTER: return _mm512_mul_ps(_mm512_min_ps(limit, _mm512_mul_ps(g, sigmoid(g))), u);
+        default: g = _mm512_min_ps(limit, g); return _mm512_mul_ps(_mm512_mul_ps(g, sigmoid(_mm512_mul_ps(g, set(1.702f)))), _mm512_add_ps(u, set(1.f)));
     }
 }
 

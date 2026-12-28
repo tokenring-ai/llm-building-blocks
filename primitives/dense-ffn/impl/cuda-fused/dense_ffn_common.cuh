@@ -64,16 +64,20 @@ struct Activation {
 
 __device__ __forceinline__ float sigmoid(float v) { return 1.f / (1.f + expf(-v)); }
 
+// min and max that keep a NaN, where fminf and fmaxf return the other number.
+__device__ __forceinline__ float at_most(float v, float limit) { return v > limit ? limit : v; }
+__device__ __forceinline__ float at_least(float v, float limit) { return v < limit ? limit : v; }
+
 // No form of the GELU as 1 + something: that would lose the digits of a gate far below 0.
 __device__ __forceinline__ float activate(const Activation& a, float g, float u) {
-    if (a.act >= DFF_SILU_CLAMPED) u = fminf(fmaxf(u, -a.limit), a.limit);
+    if (a.act >= DFF_SILU_CLAMPED) u = at_most(at_least(u, -a.limit), a.limit);
     switch (a.act) {
         case DFF_SILU: return g * sigmoid(g) * u;
         case DFF_GELU: return g * normcdff(g) * u;
         case DFF_GELU_TANH: return g * sigmoid(1.5957691216057308f * (g + 0.044715f * g * g * g)) * u;
-        case DFF_SILU_CLAMPED: g = fminf(g, a.limit); return g * sigmoid(g) * u;
-        case DFF_SILU_CLAMPED_AFTER: return fminf(g * sigmoid(g), a.limit) * u;
-        default: g = fminf(g, a.limit); return g * sigmoid(1.702f * g) * (u + 1.f);
+        case DFF_SILU_CLAMPED: g = at_most(g, a.limit); return g * sigmoid(g) * u;
+        case DFF_SILU_CLAMPED_AFTER: return at_most(g * sigmoid(g), a.limit) * u;
+        default: g = at_most(g, a.limit); return g * sigmoid(1.702f * g) * (u + 1.f);
     }
 }
 
