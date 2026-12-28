@@ -5,7 +5,9 @@
 //   of the instruction; the block has the activations of up to 64 tokens in its shared memory (LDS).
 //     mul: float16 operands. 64 columns of a row are brought into float16's range by a power of two, and so are 64 activations
 //          of a token. An activation is the sum of two float16 numbers, high + low / 2^11, and so is a float32 weight. A float16
-//          or bfloat16 weight is one.
+//          or bfloat16 weight is one. An activation far below the largest of its 64 loses digits then, which counts if the
+//          largest one meets only zeros. Where that concerns most of the 64, `prepare` makes them NaN, and `tile` computes every
+//          result that is not finite again, in float32.
 //     mul_bf16, mul_bf16x2: bfloat16 operands, the weights as they are.
 //
 // The instruction rounds its float32 sums, up to 16 times, which adds up where one column is far larger than the others.
@@ -149,6 +151,12 @@ __device__ __forceinline__ Pair split(float v) {
     return {high, _Float16((v - float(high)) * 2048.f)};
 }
 
+// The square of what split(a) is off by because float16 has no steps finer than 2^-24
+__device__ __forceinline__ float loss(float a, Pair p) {
+    const float steps = (a - float(p.high)) * 0x1p35f, off = (steps - rintf(steps)) * 0x1p-35f;  // exact
+    return off * off;
+}
+
 __device__ __forceinline__ uint32_t two(_Float16 a, _Float16 b) { return __builtin_bit_cast(uint32_t, Half2{a, b}); }
 
 // ---- A few tokens ----
@@ -253,9 +261,10 @@ __global__ void __launch_bounds__(THREADS) prepare(const float* __restrict__ x, 
     float v[2] = {c < k ? from[0] : 0.f, c + 1 < k ? from[1] : 0.f};
     const size_t group = size_t(t / 16) * segments + seg;
     uint32_t bits[2] = {0, 0};
+    int up = 0;
     if (A == EXACT) {
         const uint32_t mine = max(__float_as_uint(fabsf(v[0])), __float_as_uint(fabsf(v[1])));
-        const int up = lift(over_lanes(mine, [](uint32_t a, uint32_t b) { return max(a, b); }));
+        up = lift(over_lanes(mine, [](uint32_t a, uint32_t b) { return max(a, b); }));
         const Pair a = split(__builtin_ldexpf(v[0], up)), b = split(__builtin_ldexpf(v[1], up));
         bits[0] = two(a.high, b.high), bits[1] = two(a.low, b.low);
         if (lane == 0) out.up[group * 16 + token % 2 * 8 + token / 2] = up;
@@ -270,6 +279,18 @@ __global__ void __launch_bounds__(THREADS) prepare(const float* __restrict__ x, 
     }
 #pragma unroll
     for (int p = 0; p < PARTS; ++p) reinterpret_cast<uint32_t*>(out.part + group * group_numbers(PARTS) + (p * 16 + token) * SEG)[lane] = bits[p];
+    if (A == EXACT) {
+        // Numbers below 2^-15, but not zero, may lose digits. NaN if more than half of all are smaller than 2^21 times the root of the
+        // mean square of what they are off by
+        const uint32_t least = min(__float_as_uint(fabsf(v[0])) - 1u, __float_as_uint(fabsf(v[1])) - 1u);
+        if (__builtin_expect(!__builtin_amdgcn_ballot_w32(least < uint32_t(max(112 - up, 0)) << 23), 1)) return;
+        const auto count = [](bool yes) { return __builtin_popcount(__builtin_amdgcn_ballot_w32(yes)); };
+        const float a = __builtin_ldexpf(v[0], up), b = __builtin_ldexpf(v[1], up);
+        const int some = count(v[0] != 0.f) + count(v[1] != 0.f);
+        const float limit = over_lanes(loss(a, split(a)) + loss(b, split(b)), [](float a, float b) { return a + b; }) * 0x1p42f / some;
+        if (2 * (count(v[0] != 0.f && a * a <= limit) + count(v[1] != 0.f && b * b <= limit)) > some)
+            reinterpret_cast<uint32_t*>(out.part + group * group_numbers(PARTS) + token * SEG)[lane] = 0x7e007e00u;
+    }
 }
 
 // ---- Tiles ----
@@ -330,11 +351,32 @@ __device__ __forceinline__ int operands(const Raw<T, SEG / 2>& raw, uint32_t (&o
     }
 }
 
+// The products of a row, half of whose segments a lane has, with four tokens, in float32
+template <int T, bool WHOLE>
+__device__ float4 again(const dmr_matrix& w, const float* const (&x)[4], int row, int odd, int first, int last) {
+    float sum[4] = {};
+    for (int s = first; s < last; ++s) {
+        const int c = s * SEG + odd * (SEG / 2);
+        Raw<T, SEG / 2> raw;
+        raw.template load<WHOLE>(w.W, row, c, w.k);
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            float part = 0.f;
+#pragma unroll
+            for (int i = 0; i < SEG / 2; ++i) part = fmaf(raw.number(i), WHOLE || c + i < w.k ? x[t][c + i] : 0.f, part);
+            sum[t] += part;
+        }
+    }
+#pragma unroll
+    for (float& s : sum) s += across<16>(s);
+    return {sum[0], sum[1], sum[2], sum[3]};
+}
+
 // 128 rows by 16 G tokens and the columns of split blockIdx.x. A wave takes 16 rows; lanes l and l + 16 hold row l, a half of the
 // segment each, which they exchange, and the outputs of that row for the even and the odd tokens. While a segment is multiplied,
 // the next is on its way into registers. WHOLE: k is a multiple of 64.
 template <int T, Activations A, int G, bool WHOLE>
-__global__ void __launch_bounds__(THREADS) tile(dmr_matrix w, Input x, int m, int splits, float* __restrict__ y, size_t ldy) {
+__global__ void __launch_bounds__(THREADS) tile(dmr_matrix w, const float* __restrict__ given, Input x, int m, int splits, float* __restrict__ y, size_t ldy) {
     constexpr int XP = parts_of(A), WP = T == F32 ? 2 : 1, TOKENS = 16 * G;
     constexpr int STAGED = XP * TOKENS * (SEG / 8), EACH = divide_up(STAGED, THREADS);  // in 16 bytes
     // The gaps keep the lanes off each other's banks.
@@ -419,16 +461,34 @@ __global__ void __launch_bounds__(THREADS) tile(dmr_matrix w, Input x, int m, in
             if (A == EXACT) loaded(sum[g]);
         }
     }
-    if (row >= n) return;
     float* out = y + (splits > 1 ? size_t(blockIdx.x) * m * n : 0);
     const size_t ld = splits > 1 ? size_t(n) : ldy;
+    uint64_t bad = 0;  // by token: digits lost, NaN and infinities, or numbers too large for the tile
 #pragma unroll
     for (int g = 0; g < G; ++g)
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             const int t = (g0 + g) * 16 + 2 * e + odd;
-            if (t < m) out[size_t(t) * ld + row] = sum[g][e];
+            if (row >= n || t >= m) continue;
+            out[size_t(t) * ld + row] = sum[g][e];
+            if (A == EXACT && !isfinite(sum[g][e])) bad |= 1ull << (16 * g + 2 * e + odd);
         }
+    if (A != EXACT || !__builtin_amdgcn_ballot_w32(bad != 0)) return;
+    const auto either = [](uint32_t a, uint32_t b) { return a | b; };
+    for (uint64_t left = over_lanes(uint32_t(bad), either) | uint64_t(over_lanes(uint32_t(bad >> 32), either)) << 32; left;) {
+        int i[4];
+        const float* x4[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            i[q] = left ? __builtin_ctzll(left) : i[0];  // the first one again if there are no more
+            x4[q] = given + size_t(g0 * 16 + i[q]) * k;
+            left &= left - 1;
+        }
+        const float4 s = again<T, WHOLE>(w, x4, from_row, odd, first, last);
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+            if (bad >> i[q] & 1) out[size_t(g0 * 16 + i[q]) * ld + row] = (&s.x)[q];
+    }
 }
 
 __global__ void __launch_bounds__(THREADS) add_splits(const float* __restrict__ part, int splits, int n, int m, float* __restrict__ y, size_t ldy) {
@@ -486,7 +546,7 @@ void run_tiles(const Call& c) {
     float* part = reinterpret_cast<float*>(static_cast<uint8_t*>(c.scratch) + input_bytes(k, m, parts_of(A)));
     prepare<A><<<dim3(divide_up(k, SEG * WAVES), m), THREADS, 0, c.s>>>(c.x, k, in);
     const auto launch = [&](auto kernel) {
-        kernel<<<dim3(p.splits, divide_up(m, 16 * p.groups), divide_up(n, TILE_ROWS)), THREADS, 0, c.s>>>(c.w, in, m, p.splits, p.splits > 1 ? part : c.y, c.ldy);
+        kernel<<<dim3(p.splits, divide_up(m, 16 * p.groups), divide_up(n, TILE_ROWS)), THREADS, 0, c.s>>>(c.w, c.x, in, m, p.splits, p.splits > 1 ? part : c.y, c.ldy);
     };
     if (p.groups == 1) launch(tile<T, A, 1, WHOLE>);
     else if (p.groups == 2) launch(tile<T, A, 2, WHOLE>);

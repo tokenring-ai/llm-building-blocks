@@ -8,6 +8,9 @@ namespace {
 SHADER(rows)
 #include "rows.spv.inc"
     ;
+SHADER(again)
+#include "again.spv.inc"
+    ;
 SHADER(floats)
 #include "floats.spv.inc"
     ;
@@ -64,8 +67,10 @@ struct State {
     lbb::vk::Device device;
     const uint32_t type, n, k, m;
     uint32_t high = 0, wide = 0, splits = 1;  // rows and tokens of a workgroup of the product
-    Buffer W, x, y, parts, scales, part;
-    std::unique_ptr<Pipeline> prepare, multiply, add;
+    Buffer W, x, y, parts, scales, part, flags;
+    std::unique_ptr<Pipeline> prepare, multiply, add, redo;
+    uint32_t call = 0, redo_groups = 0;
+    bool indirect = false;
 
     template <size_t N>
     void make(std::unique_ptr<Pipeline>& p, const uint32_t (&code)[N], const std::vector<const Buffer*>& buffers, uint32_t push,
@@ -120,36 +125,62 @@ struct State {
         } else {
             struct { uint32_t lanes, across, groups, up; } t{256, 4, 2, nvidia ? 4u : 2u};
             if (m <= 16) t = {128, 1, 1, 1};
-            else if (m <= 32) t = {256, 2, 1, 2};
+            else if (m <= 32) t = {nvidia ? 256u : 128u, 2, 1, 2};
             else if (m <= 64) t = {256, nvidia ? 2u : 4u, nvidia ? 2u : 1u, 2};
+            if (!nvidia && m > 32 && m <= 64) {
+                // With those, 14336 x 4096 takes a Radeon more than three times as long in some runs; why was not found. Smaller tiles are
+                // up to 35% faster besides, but `mul` was slower with 128, 152 and 160 of them, and not with 120 and 170.
+                const uint32_t tiles = divide_up(n, 64);
+                if (rounded ? size_t(n) * k >= 1 << 24 : size_t(n) * k >= 1 << 20 && (tiles <= 120 || tiles >= 170)) t = {128, 2, 2, 2};
+            }
+            // Times 16 columns. NVIDIA's matrices add up less exactly than float32 does, so there short sums are better, where they are
+            // not slower: for `mul` they are 7 to 15% faster from 65 tokens on. On a Radeon they are slower.
+            const uint32_t sum = nvidia && (rounded ? m <= 64 : m <= 32 || m > 64) ? 1 : 4;
             const uint32_t pad = nvidia ? 0 : 4, step = 2;
             high = t.lanes / 32 / t.across * 16 * t.up, wide = 16 * t.groups * t.across;
             split(nvidia ? 128 : m <= 16 ? 32 : 64);
             const size_t segments = size_t(divide_up(m, 16)) * divide_up(k, 128);
+            // Tokens that lose digits are computed again. If there are none, no workgroups are started, as `prepare` writes their number;
+            // but waiting for that number costs an NVIDIA GPU 5 to 10 microseconds, so there a few start and find out.
+            indirect = !nvidia;
+            const uint32_t rows = n > 1000000 ? 8 : 4, all = divide_up(n, 8 * rows), passes = divide_up(all, std::max(1u, 256 / divide_up(m, 8))), shared_x = 4096;
+            redo_groups = divide_up(all, passes);
+            std::vector<uint32_t> none(3 + M);
+            none[0] = redo_groups, none[2] = 1;
+            flags.load(device, none.data(), none.size() * 4);
+            make(redo, again_code, {&W, &x, &y, &flags}, 16, {type, k & 1, k % 16 != 0, rounded, 8, rows, shared_x, nvidia, passes}, shared_x * 4);
             parts.alloc(device, segments * 4096 * (rounded ? 1 : 2));
             scales.alloc(device, segments * 64);
-            if (rounded) make(prepare, prepare1_code, {&x, &parts, &scales}, 8, {}, 32);
-            else make(prepare, prepare2_code, {&x, &parts, &scales}, 8, {}, 32);
+            if (rounded) make(prepare, prepare1_code, {&x, &parts, &scales, &flags}, 12, {}, 32);
+            else make(prepare, prepare2_code, {&x, &parts, &scales, &flags}, 12, {}, 32);
             const std::vector<const Buffer*> buffers{&W, &parts, &scales, splits > 1 ? &part : &y};
-            const std::vector<uint32_t> constants{type, k & 1, k % 32 != 0, t.groups, t.across, t.up, pad, step, t.lanes};
+            const std::vector<uint32_t> constants{type, k & 1, k % 32 != 0, t.groups, t.across, t.up, pad, step, t.lanes, sum};
             const uint32_t shared = 2 * high * (step * 16 + pad) * 4 + 2 * high * 4 + 256 * 4;
             if (rounded) make(multiply, tile1_code, buffers, 12, constants, shared);
             else make(multiply, tile2_code, buffers, 12, constants, shared);
         }
-        if (splits > 1) make(add, add_code, {&part, &y}, 12, {}, 0);
+        if (splits > 1) make(add, add_code, {&part, &y, redo ? &flags : &y}, 16, {bool(redo)}, 0);
     }
 
     void run(int reps) {
         lbb::vk::run(device, reps, [&](VkCommandBuffer cb) {
             if (prepare) {
-                const uint32_t push[2] = {k, m};
+                const uint32_t push[3] = {k, m, ++call};
                 prepare->dispatch(cb, push, sizeof push, divide_up(k, 256), divide_up(m, 16) * 16);
-                lbb::vk::barrier(cb);
+                VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+                VkPipelineStageFlags next = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                if (indirect) b.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT, next |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, next, 0, 1, &b, 0, nullptr, 0, nullptr);
             }
-            const uint32_t push[3] = {n, k, m};
-            multiply->dispatch(cb, push, sizeof push, divide_up(n, high), divide_up(m, wide), splits);
+            const uint32_t push[4] = {n, k, m, call};
+            multiply->dispatch(cb, push, 12, divide_up(n, high), divide_up(m, wide), splits);
+            if (redo) {
+                if (!add) lbb::vk::barrier(cb);  // else `add` leaves these tokens out
+                if (indirect) redo->dispatch_indirect(cb, push, sizeof push, flags, 0);
+                else redo->dispatch(cb, push, sizeof push, redo_groups, divide_up(m, 8));
+            }
             if (add) {
-                const uint32_t sizes[3] = {n, m, splits};
+                const uint32_t sizes[4] = {n, m, splits, call};
                 lbb::vk::barrier(cb);
                 add->dispatch(cb, sizes, sizeof sizes, divide_up(n, 256), m);
             }

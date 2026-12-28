@@ -47,6 +47,12 @@ def tensors(op, p, rng):
     w[kind >> 7 == 3] *= 1e-6  # subnormal as float16
     if few:
         w = abs(w)
+    w *= np.float32(p.get("lift", 1))
+    if p.get("idle"):
+        w[:, k // 3] = 0
+    if p.get("idle") == 2:  # more such columns, whose activations are far larger only in some tokens, and there by different powers
+        columns = np.unique(np.linspace(0, k - 1, 6).astype(int))
+        w[:, columns] = 0
     if type == F16:
         w = np.clip(w, -65504, 65504).astype("<f2")
     else:
@@ -65,6 +71,9 @@ def tensors(op, p, rng):
         x = abs(x)
     if spread and k >= 64:
         x[:, k // 3] *= p["peak"]
+        if p.get("idle") == 2:
+            some = rng.random((m, 1)) < 0.6
+            x[:, columns] *= np.where(some, p["peak"] ** rng.uniform(0.4, 1, (m, len(columns))), 1)
     x = (x * p["gain"]).astype(np.float32)
     if p["ties"]:  # halfway between two bfloat16, or with a remainder halfway between two
         low = np.where(rng.integers(0, 2, (m, k)) == 0, 0x8000, rng.integers(128, 256, (m, k)) << 7 | 64)
@@ -106,6 +115,11 @@ TESTS = (
     + [case(op, t, 200, k, m, 0.5, 1e5) for op, t in KINDS for k in (256, 4096) for m in (1, 6, 20, 130)]
     # activations beyond float16's range, and very small and very large ones
     + [case(op, t, 100, 1280, m, gain=g) for op, t in KINDS for m in (1, 5, 20, 130) for g in (1e-25, 1e6, 1e25)]
+    # one that is larger still, and meets nothing but zeros, so that the others have to keep their digits
+    + [(op, {**p, "idle": 1}) for op, t in KINDS for m in (1, 6, 20, 130) for v in (1e7, 1e12) for op, p in [case(op, t, 200, 1280, m, 0.5, v)]]
+    + [(op, {**p, "idle": 2}) for op, t in KINDS for n, k, m in ((90, 701, 19), (200, 1280, 40), (4100, 1030, 130)) for op, p in [case(op, t, n, k, m, 0.5, 1e12)]]
+    # weights and activations far from 1 whose products are not
+    + [(op, {**p, "lift": 1e32}) for op, t in KINDS if t != F16 for m in (1, 5, 20, 130) for op, p in [case(op, t, 100, 1280, m, gain=1e-30)]]
     # activations halfway between two bfloat16
     + [case(op, BF16, 100, k, m, ties=1) for op in ROUNDED for k in (1280, 701) for m in (1, 5, 20, 130)]
     # NaN and infinities among the weights and the activations

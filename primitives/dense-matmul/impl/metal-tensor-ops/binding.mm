@@ -7,7 +7,7 @@ struct State {
     lbb::mtl::Device device;
     int type, rounded = 0;
     DmArgs args;
-    id<MTLBuffer> W, x, y, codes, parts;
+    id<MTLBuffer> W, x, y, codes, parts, scales;
     id<MTLComputePipelineState> prepare, product, last, add;
 
     // The library needs macOS 26.2, so look at the machine before loading it.
@@ -37,8 +37,9 @@ struct State {
         y = device.alloc(m * n * 4);
         codes = device.alloc(args.digits * m * k * 2);
         parts = device.alloc(args.pieces > 1 ? args.pieces * m * n * 4 : 4);
+        scales = device.alloc(args.way == DM_HALVES ? m * dm_scales(args.k) * 4 : 4);
         const std::string kind = type == 0 ? "f32" : type == 1 ? "f16" : "bf16";
-        if (args.few) {
+        if (args.way == DM_ROWS) {
             MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
             [constants setConstantValue:&rounded type:MTLDataTypeInt atIndex:0];
             const auto rows = [&](int tokens) { return device.pipeline(("dm_rows_" + kind + "_" + std::to_string(tokens)).c_str(), constants); };
@@ -46,8 +47,10 @@ struct State {
             if (args.m % 8) last = rows(args.m % 8);
             if (!product) product = last;
         } else {
-            product = device.pipeline(("dm_tile_" + kind + "_" + std::to_string(args.digits)).c_str());
-            if (args.digits) prepare = device.pipeline("dm_split");
+            const std::string name = args.way == DM_HALVES ? "dm_halves_" + kind + "_" + std::to_string(args.tokens)
+                                     : args.digits ? "dm_rounded_" + std::to_string(args.digits) : "dm_tile_" + kind;
+            product = device.pipeline(name.c_str());
+            if (args.digits) prepare = device.pipeline(args.way == DM_HALVES ? "dm_split_halves" : "dm_split");
             if (args.pieces > 1) add = device.pipeline("dm_add");
         }
         if (product.staticThreadgroupMemoryLength > device.device.maxThreadgroupMemoryLength)
@@ -62,11 +65,13 @@ struct State {
             [enc setBytes:&args length:sizeof args atIndex:0];
             NSUInteger at = 1;
             for (id<MTLBuffer> b : {W, x, add ? parts : y, codes, parts}) [enc setBuffer:b offset:0 atIndex:at++];
+            if (args.way == DM_HALVES) [enc setBuffer:scales offset:0 atIndex:6];
             if (prepare) {
                 [enc setComputePipelineState:prepare];
-                [enc dispatchThreads:MTLSizeMake(args.k, m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (args.way == DM_HALVES) [enc dispatchThreadgroups:MTLSizeMake(up(args.k, 4 * DM_SUM), m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                else [enc dispatchThreads:MTLSizeMake(args.k, m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            if (args.few) {
+            if (args.way == DM_ROWS) {
                 for (size_t t = 0; t < m; t += 8) {
                     [enc setComputePipelineState:m - t >= 8 ? product : last];
                     [enc setBuffer:x offset:t * args.k * 4 atIndex:2];

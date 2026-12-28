@@ -5,7 +5,7 @@
 // A float16 has the digits of a bfloat16 but not its range, so each row's weights are multiplied by a power of two, chosen
 // anew for every STEP * 32 columns: the largest becomes 2^14 or more, and what is lost is below 2^-39 of it. Float16 weights
 // too: a Radeon's matrices lose digits where a row has none but subnormal numbers. A sum goes over
-// those columns; then the parts' sums are put together and scaled in float32. Longer sums cost digits: NVIDIA's matrices add
+// LONG * 16 of those columns; then the parts' sums are put together and scaled in float32. Longer sums cost digits: NVIDIA's matrices add
 // up less exactly than float32 does.
 //
 // A workgroup is a tile of ROWS rows by TOKENS tokens. Its subgroups, four or eight, share the converted rows; each multiplies 16 * HIGH
@@ -30,6 +30,7 @@ layout(constant_id = 5) const uint HIGH = 2;     // times 16 rows a subgroup: 1,
 layout(constant_id = 6) const uint PAD = 4;      // words between rows: 4 spreads the lanes over an AMD GPU's memory banks
 layout(constant_id = 7) const uint STEP = 2;     // groups of 32 columns converted at a time: 1 or 2; ROWS * STEP is at most 2 * LANES
 layout(constant_id = 8) const uint LANES = 128;  // 128 or 256
+layout(constant_id = 9) const uint LONG = 4;     // times 16 columns that a sum of the matrices goes over: 1, 2 or 4, at most 2 * STEP
 layout(push_constant) uniform Push { uint n, k, m; } p;
 #include "weights.glsl"
 layout(set = 0, binding = 1) readonly buffer Parts { uint parts[]; };
@@ -102,6 +103,20 @@ void main() {
                 code[((STAGE) * ROWS + mine[u]) * PITCH + part[u] * 16 + i] = bad ? 0 : packHalf2x16(v[u][i] * by);                     \
         if (part[0] == 0) row_scale[(STAGE) * ROWS + mine[0]] = uintBitsToFloat(bad ? 0x7fc00000u : uint(127 - up) << 23);              \
     }
+#define CLEAR                                        \
+    [[unroll]] for (uint h = 0; h < HIGH; ++h)       \
+        [[unroll]] for (uint g = 0; g < GROUPS; ++g) \
+            [[unroll]] for (uint d = 0; d < PARTS; ++d) c[h][g][d] = SUMS(0.0);
+    // One scale after the other: their product may be too small or too large for a float32.
+#define ADD_UP                                                                                                        \
+    [[unroll]] for (uint g = 0; g < GROUPS; ++g)                                                                      \
+        [[unroll]] for (uint e = 0; e < OWN; ++e) {                                                                   \
+            const float scale = scales[(min(g0 + g, groups - 1) * segments + s) * 16 + ec[e]];                        \
+            [[unroll]] for (uint h = 0; h < HIGH; ++h) {                                                              \
+                const float v = PARTS == 2 ? fma(c[h][g][PARTS - 1][e], 1.0 / 2048.0, c[h][g][0][e]) : c[h][g][0][e]; \
+                sum[h][g][e] = fma(v * scale, row_scale[now * ROWS + rows + 16 * h + er[e]], sum[h][g][e]);           \
+            }                                                                                                         \
+        }
     // Rows are often a power of two apart, so tiles that read the same columns would all wait for one memory channel: each
     // begins at another segment.
     const uint count = last - first, start = gl_WorkGroupID.x % count;
@@ -116,9 +131,7 @@ void main() {
             LOAD(next)
             barrier();
             SUMS c[HIGH][GROUPS][PARTS];
-            [[unroll]] for (uint h = 0; h < HIGH; ++h)
-                [[unroll]] for (uint g = 0; g < GROUPS; ++g)
-                    [[unroll]] for (uint d = 0; d < PARTS; ++d) c[h][g][d] = SUMS(0.0);
+            CLEAR
             [[unroll]] for (uint i = 0; i < 2 * STEP; ++i) {  // 16 columns each
                 MATRIX(16, 16, A) w[HIGH];
                 [[unroll]] for (uint h = 0; h < HIGH; ++h)
@@ -131,16 +144,12 @@ void main() {
                         [[unroll]] for (uint h = 0; h < HIGH; ++h) c[h][g][d] = coopMatMulAdd(w[h], x, c[h][g][d]);
                     }
                 }
-            }
-            [[unroll]] for (uint g = 0; g < GROUPS; ++g)
-                [[unroll]] for (uint e = 0; e < OWN; ++e) {
-                    const float scale = scales[(min(g0 + g, groups - 1) * segments + s) * 16 + ec[e]];
-                    [[unroll]] for (uint h = 0; h < HIGH; ++h) {
-                        const float v = PARTS == 2 ? fma(c[h][g][PARTS - 1][e], 1.0 / 2048.0, c[h][g][0][e]) : c[h][g][0][e];
-                        // One scale after the other: their product may be too small or too large for a float32.
-                        sum[h][g][e] = fma(v * scale, row_scale[now * ROWS + rows + 16 * h + er[e]], sum[h][g][e]);
-                    }
+                if (LONG < 2 * STEP && i % LONG == LONG - 1 && i + 1 < 2 * STEP) {
+                    ADD_UP
+                    CLEAR
                 }
+            }
+            ADD_UP
             now ^= 1;
             CONVERT(now)
         }

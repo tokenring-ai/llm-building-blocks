@@ -1,13 +1,16 @@
 #version 460
-// Adds up the splits of tile.comp or floats.comp. Dispatch (ceil(n / 256), m).
+// Adds up the splits of tile.comp or floats.comp. With FLAGGED, leaves out the tokens that prepare.comp has flagged:
+// rows.comp does those. Dispatch (ceil(n / 256), m).
 layout(local_size_x = 256) in;
-layout(push_constant) uniform Push { uint n, m, splits; } p;
+layout(constant_id = 0) const bool FLAGGED = false;
+layout(push_constant) uniform Push { uint n, m, splits, call; } p;
 layout(set = 0, binding = 0) readonly buffer Part { float part[]; };  // [splits][m][n]
 layout(set = 0, binding = 1) writeonly buffer Y { float y[]; };       // [m][n]
+layout(set = 0, binding = 2) readonly buffer Flags { uint groups[3], flags[]; };  // see prepare.comp
 
 void main() {
     const uint r = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
-    if (r >= p.n) return;
+    if (r >= p.n || (FLAGGED && flags[t] == p.call)) return;
     float s = 0.0;
     for (uint i = 0; i < p.splits; ++i) s += part[(i * p.m + t) * p.n + r];
     y[t * p.n + r] = s;

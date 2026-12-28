@@ -1,6 +1,7 @@
 if(LBB_VULKAN)
   lbb_implementation(binding.cpp)
   lbb_vulkan_shader(rows rows.comp)
+  lbb_vulkan_shader(again rows.comp -DFLAGGED)
   lbb_vulkan_shader(floats floats.comp)
   lbb_vulkan_shader(prepare1 prepare.comp -DPARTS=1)
   lbb_vulkan_shader(prepare2 prepare.comp -DPARTS=2)
