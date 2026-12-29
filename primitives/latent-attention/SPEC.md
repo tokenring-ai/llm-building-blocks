@@ -111,6 +111,10 @@ a logit of size 50 moves its weight by 50 times as much as rounding one of size 
 in units of `1 + the size of the largest logit` of that head; `steepness()` in [`cases.py`](cases.py) says
 what the size of a logit is. The bounds are there too.
 
+A channel of the query that is far larger than the others and meets only zeros in the cache takes digits of the others where a kernel holds a query relative to its largest channel. With one such
+channel the error is above the bound from a ratio of 10^6 on with `cuda-tensor-core`, if the cache is float16 and the tokens are many, and from 10^7 on with `rocm-wmma` and `vulkan-cooperative`. With
+`cpu-avx512`, `cpu-amx` and `metal-tensor-ops` it is not, up to 10^12.
+
 ## Speed
 
 - One row serves all heads, so with 128 of them even a single token is a product of two large

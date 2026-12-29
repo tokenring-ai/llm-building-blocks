@@ -115,6 +115,9 @@ def tensors(op, p, rng):
     if n >= 8:  # keys that differ by almost nothing: near-ties, at the top for some query
         i = rng.integers(max(0, n - m - (p["window"] or n) + 1), n, (2, max(1, n // 16)))
         k[i[0]] = k[i[1]] * np.float32(1 + 2.0**-9)
+    if p.get("huge"):  # channels of the query that meet only zeros: they must not take the digits of the others
+        k[:, :, [5, 6, dim - 5]] = 0
+        q[:, :, [5, 6, dim - 5]] = np.float32(unit * p["huge"]) * np.array([1, 0.03, -0.3], np.float32)
     if p["trend"]:
         q[:, :, a] = 1 / p["scale"]
         k[:, :, a] = (p["trend"] * (np.arange(cap) / n - 0.5))[:, None]
@@ -173,6 +176,7 @@ TESTS = (
     + [case(256, 2048, 16, 4, 128, t) for t in (F16, Q8_0)]
     + [case(m, 3000, 8, 4, 256, BF16, window=1024, cap=3000) for m in (1, 100)]
 )  # fmt: skip
+TESTS += [("attend", {**case(m, 300, 8, 2, d, t)[1], "huge": 1e5}) for d in (64, 128, 256) for t in TYPES for m in (1, 3, 40)]
 TESTS += (
     [fp8(m, n) for m, n in ((1, 1), (2, 2), (3, 7), (1, 63), (1, 65), (5, 300), (17, 130), (64, 64), (100, 1000))]
     + [fp8(m, n, dim=d) for d in (1, 8, 20, 33, 48, 80) for m, n in ((1, 100), (33, 200))]

@@ -224,6 +224,9 @@ def tensors(op, p, rng):
     if n >= 8:  # keys that differ by almost nothing: near-ties, at the top for some query
         i = rng.integers(0, n, (2, max(1, n // 16)))
         k[i[0]] = k[i[1]] * np.float32(1 + 2.0**-9)
+    if p.get("huge"):  # channels of the query that meet only zeros: they must not take the digits of the others
+        k[:, :, [5, 6, dim - 5]] = 0
+        q[:, :, [5, 6, dim - 5]] = np.float32(unit * p["huge"]) * np.array([1, 0.03, -0.3], np.float32)
     if p["trend"]:
         q[:, :, 0] = 1 / p["scale"]
         k[:, :, 0] = (p["trend"] * (np.arange(cap) / n - 0.5))[:, None]
@@ -351,6 +354,7 @@ TESTS = (
     + [choose(m, b, data=d, fill=f) for f in (0, 1) for m, b in ((6, 8192), (2, 32768), (1, 70000)) for d in range(9)]
     + [choose(m, 5000, 2048, r, f) for f in (0, 1) for m, r in ((1, 1), (2, 1), (3, 2), (300, 4))] + [choose(1, b) for b in (513, 514, 767, 1024)]
 )  # fmt: skip
+TESTS += tuple(("attend", {**read(m, 500, 150, 8, 2, d, t)[1], "huge": 1e5}) for d in (64, 128, 256) for t in TYPES for m in (1, 3, 40))
 
 # Qwen3.8-Flash-Next's sizes: one token, a few (speculative decoding), and pieces of a prompt.
 BENCH = (

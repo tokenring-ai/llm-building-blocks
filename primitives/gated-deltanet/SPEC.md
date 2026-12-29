@@ -136,6 +136,10 @@ one side there: with it the same tokens gave 1.7e-5 to 2.0e-5, in chunks and one
 or a series about 0, does not. With ordinary
 random inputs the error does not grow: over 1,500 tokens it stays below 1e-6 for both.
 
+**A query with one entry far larger than the others.** Where it meets a row of zeros in the state, `y` is what the other entries bring. `kind` HUGE in the test cases has a ratio of 10^4. The kernels with pairs of
+float16 numbers hold a query relative to its size, and their error passes the bound at a ratio of 10^5 (`cuda-chunked`) or 3 * 10^5 (`cuda-strata`, `cuda-tcgen05`). The others compute in float32
+and lose nothing up to 10^12.
+
 **`step`.** Its bounds are those of `delta`. The same formulas token by token in plain float32 have errors of up to 9.4e-7 (`out`) and 1.2e-6 (`state`)
 in the test cases; the two implementations have 9.8e-7 and 1.1e-6. The norm at the end hides nothing: where a query is
 nearly at right angles to what is stored, `y` is the small remainder of a sum, and `out` has its relative error. In 6 of 450 random cases, most of them with narrow

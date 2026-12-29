@@ -10,6 +10,8 @@
 //             -128 .. 127: 24 bits for the largest number of 32 channels of a query, 23 for that of a step's weights. The scale of a value
 //             differs from position to position, so it is multiplied into the weight first, which gives each block of 32 channels
 //             weights of its own. The integer products are exact.
+//             A channel that is far larger than most of its 32 would take the others' digits, which counts where the keys have zeros
+//             there. Up to 8 such channels of a query are taken out first and multiplied in float32.
 //
 // A tensor core that adds to a float32 number cuts off what does not fit. Over a long list that would add up, so every step
 // starts from zero and is added to the sums outside.
@@ -155,6 +157,8 @@ __device__ __forceinline__ void split(float x, float y, uint32_t& high, uint32_t
     low = half_bits(x - half_at(a)) | half_bits(y - half_at(b)) << 16;
 }
 
+constexpr int OUTS = 8;         // channels of a query that may be taken out of the digits
+constexpr float FAR = 1 / 512.f;  // what the others are smaller than, relative to such a channel
 constexpr int DIGITS = 3, MOST = 0x7f7f7f;  // the largest number of three digits from -128 to 127
 constexpr int MOST_WEIGHT = 0x3ffffe;      // so that the float32 sum with 1.5 * 2^23 converts it to an integer
 constexpr int BIAS = 0x4b400000;            // the bits of 1.5 * 2^23
@@ -205,6 +209,11 @@ struct Shared {
     Rows<K, W> k;
     Rows<V, W> v;
     float q_unit[K == F16 ? 1 : 2 * W][R];
+    struct {
+        float value;
+        int channel;
+    } out[K == F16 ? 1 : R][OUTS];
+    int outs[K == F16 ? 1 : R];
     Weights<V, W, R> p;
     alignas(16) float s[R][STEP + 4];  // logits
     int32_t at[2][STEP];               // positions
@@ -296,16 +305,62 @@ __global__ void __launch_bounds__(PARTS * SHARES * 32) walk(Job job) {
         for (int i = 0; i < GROUPS * 2; ++i) split(x[i / 2][i % 2][0] * up, x[i / 2][i % 2][1] * up, q[i / 2][0][i % 2], q[i / 2][1][i % 2]);
     } else {
         float top[GROUPS];
+        const auto find_top = [&](int b) {  // and the least of the lane's four pairs, by the larger of each
+            float m = 0.f, least = __int_as_float(0x7f800000);
+#pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                const float pair = fmaxf(fabsf(x[b][i / 4][i % 4]), fabsf(x[b][i / 4][i % 4 + 1]));
+                m = fmaxf(m, pair), least = fminf(least, pair);
+            }
+            m = fmaxf(m, __shfl_xor_sync(ALL, m, 1));
+            top[b] = fmaxf(m, __shfl_xor_sync(ALL, m, 2));
+            return least;
+        };
+        // How many of a group's numbers are far smaller than its largest, less the others that are not zero
+        const auto far = [&](int b) {
+            int more = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float size = fabsf(x[b][i / 4][i % 4]);
+                more += size == 0.f ? 0 : size < top[b] * FAR ? 1 : -1;
+            }
+            more += __shfl_xor_sync(ALL, more, 1);
+            return more + __shfl_xor_sync(ALL, more, 2);
+        };
+        int outs = 0;
+        // If most of a group are far smaller than its largest, both numbers of some pair are. With ordinary queries that is rare, and
+        // nothing is counted.
+        bool any = false;
 #pragma unroll
         for (int b = 0; b < GROUPS; ++b) {
-            top[b] = 0.f;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) top[b] = fmaxf(top[b], fabsf(x[b][i / 4][i % 4]));
+            const float least = find_top(b);
+            any |= least < top[b] * FAR;
         }
+        if (__any_sync(ALL, any)) {
 #pragma unroll
-        for (int i = 1; i <= 2; ++i)
+            for (int b = 0; b < GROUPS; ++b) {
+                while (true) {  // while most are far smaller than the largest, it is taken out
+                    const bool take = far(b) > 0 && outs < OUTS;
+                    if (!__any_sync(ALL, take)) break;
+                    int at = 32;  // the first place of the largest
 #pragma unroll
-            for (int b = 0; b < GROUPS; ++b) top[b] = fmaxf(top[b], __shfl_xor_sync(ALL, top[b], i));
+                    for (int i = 7; i >= 0; --i)
+                        if (fabsf(x[b][i / 4][i % 4]) == top[b]) at = i / 4 * 16 + 4 * t + i % 4;
+                    at = min(at, __shfl_xor_sync(ALL, at, 1));
+                    at = min(at, __shfl_xor_sync(ALL, at, 2));
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {  // no index that is not a constant: x would leave the registers
+                        if (take && at == i / 4 * 16 + 4 * t + i % 4) {
+                            S.out[mine_of_q][outs] = {x[b][i / 4][i % 4] * unit, b * 32 + at};
+                            x[b][i / 4][i % 4] = 0.f;
+                        }
+                    }
+                    outs += take;
+                    find_top(b);
+                }
+            }
+        }
+        if (t == 0) S.outs[mine_of_q] = outs;
 #pragma unroll
         for (int b = 0; b < GROUPS; ++b) {
             const float up = top[b] < 0x1p-100f ? 0.f : __fdividef(float(MOST), top[b]);
@@ -322,6 +377,8 @@ __global__ void __launch_bounds__(PARTS * SHARES * 32) walk(Job job) {
         }
     }
 
+    int outs[2] = {0, 0};  // of the lane's two queries, the channels that were taken out
+
     // The lane's sums: 2 queries of each part by CHANNELS channels.
     constexpr int BLOCKS = V == F16 ? divide_up(4 * W, SHARES) : divide_up(2 * W, SHARES);  // of 16 channels, or of 32
     constexpr int CHANNELS = V == F16 ? 2 * BLOCKS : 4 * BLOCKS;
@@ -337,6 +394,9 @@ __global__ void __launch_bounds__(PARTS * SHARES * 32) walk(Job job) {
         if (S.at[now][0] < 0) break;
         const bool more = S.at[now ^ 1][0] >= 0;
         const int ahead = place(c + 2 * STEP);  // asked for now, stored at the end
+
+        if constexpr (K != F16)
+            if (c == first) outs[0] = S.outs[part * 8 + 2 * t], outs[1] = S.outs[part * 8 + 2 * t + 1];
 
         // Logits of 8 queries at 16 positions
         {
@@ -367,6 +427,15 @@ __global__ void __launch_bounds__(PARTS * SHARES * 32) walk(Job job) {
                 }
             }
             const bool here[2] = {S.at[now][cell[0]] >= 0, S.at[now][cell[1]] >= 0};
+            if (K != F16 && outs[0] + outs[1]) {  // the channels that were taken out
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const auto& out = S.out[part * 8 + 2 * t + i % 2];
+#pragma unroll 1
+                    for (int o = 0; o < outs[i % 2]; ++o)
+                        s[1][i] = fmaf(out[o].value, S.k.scale(cell[i / 2], out[o].channel / 32) * float(int8_t(*S.k.number(cell[i / 2], out[o].channel))), s[1][i]);
+                }
+            }
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int h = part * 8 + 2 * t + i % 2;

@@ -9,7 +9,7 @@ import numpy as np
 # `step`: the same formulas token by token in float32 gave 9.4e-7 and 1.2e-6 over the tests. The history is a copy.
 BOUNDS = {"delta": {"y": 2e-6, "state": 2.5e-6}, "step": {"out": 2e-6, "state": 2.5e-6, "history": 0.0}}
 
-PLAIN, RESET, ALIGNED, LONG, SCALES, FADING, LEAVING = range(7)  # what is hard about a case's inputs
+PLAIN, RESET, ALIGNED, LONG, SCALES, FADING, LEAVING, HUGE = range(8)  # what is hard about a case's inputs
 
 
 def step_tensors(p, rng):
@@ -81,6 +81,8 @@ def tensors(op, p, rng):
         state, g = state * 1e-30, g - 3
     elif kind == LEAVING:  # every token forgets much and adds almost nothing: what is left of the old state is the result
         g, beta = -rng.uniform(1, 4, (m, nv)), 1e-9 * beta
+    elif kind == HUGE:  # an entry of the query that meets only zeros must not take the digits of the others
+        k[:, :, 5], q[:, :, 5], state[:, 5] = 0, 1e4, 0
     if not p["l2norm"] and kind != SCALES:
         q, k = (x / np.linalg.norm(x, axis=-1, keepdims=True) for x in (q, k))
     if p["fresh"]:
@@ -116,6 +118,7 @@ TESTS = (
     + [case(600, nk=1, nv=2, kind=ALIGNED, piece=n) for n in (0, 1)]  # an exp that errs to one side adds up
     + [case(m, dk=dk, dv=dv) for m in (1, 2, 3, 6, 21) for dk, dv in ((1, 1), (4, 16), (7, 5), (64, 96), (33, 130), (96, 64))]
     + [case(m, kind=LEAVING, l2norm=n) for n in (0, 1) for m in (1, 2, 7, 8, 9, 16, 17)]
+    + [case(m, kind=HUGE, l2norm=n) for n in (0, 1) for m in (1, 7, 16, 64, 130)]
     # the joined step
     + [step(m, n) for m, n in ((1, 1), (1, 2), (1, 3), (1, 5), (1, 16), (2, 1), (3, 2), (4, 1), (5, 3), (8, 1), (17, 2), (33, 1))]
     + [step(m, n, piece=c) for m, n, c in ((5, 1, 1), (4, 3, 1), (9, 2, 4), (40, 1, 17))]

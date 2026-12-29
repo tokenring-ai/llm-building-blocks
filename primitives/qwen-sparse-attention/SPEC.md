@@ -181,6 +181,8 @@ about float32 precision. No `|q'|` may reach 65,520, where float16 ends.
   take any order.
 - `attend`: as in `kv-attention`: each head of each token by `|got - want| / (|want| (1 + a))`, where `a` is
   `|scale| * sum over c of |q[c] k[j][c]|` averaged over the positions with their weights.
+  Channels of a query that are far larger than the others and meet only zeros are a hard case (`huge` in `cases.py`, 10^5 times as large). `cuda-walk` multiplies up
+  to 8 of them apart where the keys are `Q8_0`; the [section on them in `kv-attention`](../kv-attention/SPEC.md#accuracy) says how far kernels like these go.
 - `attend_f16`: the same, with one allowance. A weight `p[j]` within `2^-21 (1 + a[j])` of itself of the middle between
   two float16 numbers may round either way in float32 arithmetic. The reference takes the exact one, and an
   output may differ by what the other would change, and by no more.

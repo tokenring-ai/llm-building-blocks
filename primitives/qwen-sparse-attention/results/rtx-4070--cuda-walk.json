@@ -1,14 +1,14 @@
 {
  "implementation": "cuda-walk",
- "source_sha256": "2ab853f7f093ae5a05e6b83a52d8bf174a5fc1c969bc8576c40dc2565980b78d",
- "date": "2026-12-26",
+ "source_sha256": "892f95b586547d56cad52d48d4f5fd8f5027a8e0733269c993670772f91d8287",
+ "date": "2026-12-29",
  "hardware": {
   "gpu": "NVIDIA GeForce RTX 4070",
   "driver": "615.71.10"
  },
  "largest_error": {
   "attend": {
-   "y": 4.024573033795755e-07
+   "y": 4.2481093046882113e-07
   }
  },
  "timings": [
@@ -25,9 +25,9 @@
     "v_type": 1
    },
    "calls_per_batch": 2048,
-   "median_us": 11.85,
-   "min_us": 11.268,
-   "max_us": 103.44
+   "median_us": 11.766,
+   "min_us": 11.174,
+   "max_us": 12.35
   },
   {
    "op": "attend",
@@ -42,9 +42,9 @@
     "v_type": 8
    },
    "calls_per_batch": 2048,
-   "median_us": 12.429,
-   "min_us": 11.85,
-   "max_us": 99.827
+   "median_us": 12.601,
+   "min_us": 12.022,
+   "max_us": 128.502
   },
   {
    "op": "attend",
@@ -59,9 +59,9 @@
     "v_type": 1
    },
    "calls_per_batch": 1024,
-   "median_us": 35.543,
-   "min_us": 35.484,
-   "max_us": 35.549
+   "median_us": 35.335,
+   "min_us": 35.328,
+   "max_us": 35.435
   },
   {
    "op": "attend",
@@ -76,9 +76,9 @@
     "v_type": 1
    },
    "calls_per_batch": 256,
-   "median_us": 154.872,
-   "min_us": 154.81,
-   "max_us": 155.119
+   "median_us": 153.897,
+   "min_us": 153.867,
+   "max_us": 153.924
   },
   {
    "op": "attend",
@@ -93,9 +93,9 @@
     "v_type": 8
    },
    "calls_per_batch": 1024,
-   "median_us": 38.149,
-   "min_us": 38.051,
-   "max_us": 38.16
+   "median_us": 38.798,
+   "min_us": 38.708,
+   "max_us": 38.806
   },
   {
    "op": "attend",
@@ -110,9 +110,9 @@
     "v_type": 1
    },
    "calls_per_batch": 256,
-   "median_us": 155.509,
-   "min_us": 155.179,
-   "max_us": 155.569
+   "median_us": 155.037,
+   "min_us": 154.981,
+   "max_us": 155.068
   },
   {
    "op": "attend",
@@ -127,9 +127,9 @@
     "v_type": 8
    },
    "calls_per_batch": 256,
-   "median_us": 143.0,
-   "min_us": 142.982,
-   "max_us": 143.026
+   "median_us": 145.142,
+   "min_us": 145.119,
+   "max_us": 145.151
   },
   {
    "op": "attend",
@@ -144,9 +144,9 @@
     "v_type": 1
    },
    "calls_per_batch": 32,
-   "median_us": 906.575,
-   "min_us": 901.501,
-   "max_us": 907.975
+   "median_us": 901.623,
+   "min_us": 897.62,
+   "max_us": 902.033
   },
   {
    "op": "attend",
@@ -161,9 +161,9 @@
     "v_type": 8
    },
    "calls_per_batch": 32,
-   "median_us": 936.25,
-   "min_us": 936.102,
-   "max_us": 936.71
+   "median_us": 950.227,
+   "min_us": 948.336,
+   "max_us": 954.866
   }
  ]
 }

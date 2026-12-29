@@ -145,5 +145,21 @@ one after another is not accurate enough; logits that range over hundreds, so th
 keeps changing; and pairs of nearly equal keys at the top. `attend_fp8` adds scales that differ by factors of thousands, so that a position with
 a tiny weight may bring the largest values, heads that are all zeros, and scales far beyond float16's range.
 
+**A channel of the query that is far larger than the others.** Where it meets keys that are zero in that channel, the logit consists of what the
+other channels bring, and a kernel that holds a query relative to its largest channel has fewer digits for them. The test cases with `huge` have a channel 10^5 times
+as large as the others. Measured with one such channel that all keys have zeros for, the first of these ratios at which the error is above the bound:
+
+| | Ratio |
+|---|---|
+| `cuda-walk`, `Q8_0` | none up to 10^12: up to 8 such channels of a query are multiplied apart, in float32 |
+| `cuda-tcgen05` | 3 * 10^6 |
+| `cuda-tensor-core` for many queries, `cuda-walk` with float16 | 3 * 10^8 |
+| `rocm-wmma`, `vulkan-cooperative` | 10^9 |
+| `cpu-avx512`, `metal-tensor-ops` | none up to 10^12 |
+
+With `cpu-neon` one result at 10^12 was not finite; below that it has no loss. With `cuda-tensor-core`, `rocm-wmma` and `vulkan-cooperative` a channel of the keys, or a position's values with a tiny weight, that is 10^9 times as large as the rest
+has the same effect if the cache's type can hold it. In `cuda-walk` the search for such channels takes up to 3% of the time on an RTX PRO 6000 Blackwell Max-Q and an RTX 4070, and up to 7%
+on NVIDIA Thor; a query that has some takes up to 40% longer.
+
 The reference of `attend_fp8` was compared with PyTorch, its type `float8_e4m3fn` and its `scaled_dot_product_attention` in float64: all codes are equal,
 and the results of the test cases with up to 20,000 positions to 1.5e-15. The same in float32 is off by at most 5.2e-7.

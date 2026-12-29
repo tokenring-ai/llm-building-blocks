@@ -13,7 +13,8 @@
 //   S^T with K^T and Q^T, then U^T, then P U and the state's change. The state stays in registers.
 //
 // Each operand is a pair of float16 numbers, hi + lo, about 23 bits: lo hi + hi lo + hi hi, the small products first. float16 has the
-// significand for that but not the range, so powers of two bring every operand to numbers up to about 2^8: q and k by row, T as a
+// significand for that but not the range, so powers of two bring every operand to numbers up to 2^15, near float16's largest, so that
+// numbers far smaller than the largest keep their digits: q and k by row, T as a
 // whole, and the state, the right side and U by lane. The tensor cores cut their sums off instead of rounding them, so that what
 // lasts, the state and the output, is added up outside. The decays are multiplied up: as differences of running sums of g they
 // would lose the small ones that follow a large one.
@@ -48,8 +49,8 @@ constexpr int THREADS = 256;   // of a block of either kernel
 // writes is still in the L2 cache for `chain`. Otherwise each start of the chain costs more than that saves.
 constexpr int PART = 32, SMALL_PART = 5;
 constexpr unsigned ALL = 0xffffffffu;
-constexpr float ONE = 128.f;   // what rows of q and k of size 1 are stored as
-constexpr float P_ONE = 256.f;
+constexpr float ONE = 16384.f;   // what rows of q and k of size 1 are stored as
+constexpr float P_ONE = 8192.f;  // P is below 4
 
 // A matrix for the tensor cores: a pair of float16 matrices in tiles of 8 x 8.
 template <int R, int W>
@@ -91,10 +92,10 @@ __device__ __forceinline__ uint32_t shared_address(const void* p) { return uint3
 // nothing they add up.
 __device__ __forceinline__ float decay_of(float g) { return g > -0.5f ? 1.f + expm1f(g) : expf(g); }
 
-// The power of two that brings a number into [2^8, 2^9), 1 for a zero.
-__device__ __forceinline__ float to_256(float largest) {
+// The power of two that brings a number into [2^14, 2^15), 1 for a zero.
+__device__ __forceinline__ float to_float16(float largest) {
     const int e = __float_as_int(largest) >> 23 & 255;
-    return largest > 0.f ? __int_as_float(min(max(127 + 8 + 127 - e, 1), 254) << 23) : 1.f;
+    return largest > 0.f ? __int_as_float(min(max(127 + 14 + 127 - e, 1), 254) << 23) : 1.f;
 }
 // The power of two s with sqrt(x) / s in [1, 2), 1 for a zero.
 __device__ __forceinline__ float root_power(float x) {
@@ -339,7 +340,7 @@ __global__ void __launch_bounds__(THREADS) prepare(const Args args) {
         if (lane == 0) s.largest[warp] = top;
         __syncthreads();
         UNROLL for (int w = 0; w < THREADS / 32; ++w) top = fmaxf(top, s.largest[w]);
-        const float near = to_256(top);
+        const float near = to_float16(top);
         UNROLL for (int e = 0; e < 2; ++e) {
             UNROLL for (int j = 0; j < 8; ++j) x[e][j] *= near;
             if (tj + e * 8 >> 3 <= ti >> 3) put(to.t, ti, tj + e * 8, x[e]);
@@ -475,7 +476,8 @@ struct alignas(128) ChainShared {
 // Two blocks of 128 change places from chunk to chunk: one for K S and Q S, and U in the place of the first; the other for the state's change.
 constexpr uint32_t BLOCK = 128, QS = 64, PU = 256;
 // The first matrices, pairs with two numbers to a column: the state (transposed); then the right side, and after it U and E(63, i) U.
-constexpr uint32_t STATE = 320, STATE_LOW = 64, RIGHT = 320, FADED = 384, RIGHT_LOW = 32;
+// P U may still be under way when the next chunk's state is stored, so U has columns of its own. E(63, i) U has not: its product is waited for.
+constexpr uint32_t STATE = 320, STATE_LOW = 64, RIGHT = 448, FADED = 384, RIGHT_LOW = 32;
 
 // Grid (nv), in an order in which heads that read the same rows run side by side and find them in the L2 cache. 8 warps compute and a 9th has a thread that starts the products, so that work that they do not wait for goes on
 // beside them: the output of the chunk before and the next chunk's rows.
@@ -560,13 +562,13 @@ __global__ void __launch_bounds__(THREADS + 32, 1) chain(const Args args) {
             phase ^= 1;
             tmem_after_sync();
         };
-        // The power of two for the lane that brings its largest number near 2^8.
+        // The power of two for the lane that brings its largest number near float16's largest.
         const auto lane_scale = [&](float mine) {
             s.half[half][value] = mine;
             sync();
             const float other = s.half[half ^ 1][value];
             sync();
-            return to_256(fmaxf(mine, other));
+            return to_float16(fmaxf(mine, other));
         };
         const auto bring_values = [&](int chunk) {
             if (chunk < chunks)
