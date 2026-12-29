@@ -19,6 +19,14 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Few
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FourFloats { float v[4]; };
 uint64_t at(uvec2 address, uint words) { return packUint2x32(address) + uint64_t(words) * 4; }
 
+// What split.glsl takes out of its groups: a word [m / 16][1 + k / 256], which is the call's number if anything was taken out, of these tokens and of
+// 256 columns of theirs; bits of columns [m / 16][k / 256][8][16 tokens]; the numbers [m / 16][k / 256][256][16 tokens], only where a bit is set.
+uint taken_marks(uint k, uint group) { return group * (1 + (k + 255) / 256); }
+uint taken_bits(uint k, uint m, uint group) { const uint c = (k + 255) / 256, g = (m + 15) / 16; return (g * (1 + c) + 15) / 16 * 16 + group * c * 128; }
+uint taken_numbers(uint k, uint m, uint group) { const uint c = (k + 255) / 256, g = (m + 15) / 16; return taken_bits(k, m, g) + group * c * 4096; }
+// The splits of the products of token t: one more, from taken.comp, if anything was taken out.
+uint splits_of(uvec2 taken, uint k, uint t, uint call, uint splits) { return splits + (Words(taken).v[taken_marks(k, t / 16)] == call ? 1 : 0); }
+
 bool given(uvec2 address) { return (address.x | address.y) != 0; }
 
 float from_half(uint h) {  // by hand: the built-in conversion may take subnormal numbers for zero

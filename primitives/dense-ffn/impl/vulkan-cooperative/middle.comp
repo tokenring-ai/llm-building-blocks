@@ -8,9 +8,9 @@
 layout(push_constant) uniform Push {
     uvec2 gate, up;         // [splits][m][ffn]
     uvec2 squares, dots, c;  // of split_x.comp, or null; the tokens' gates [m]
-    uvec2 parts, scales;
+    uvec2 parts, scales, taken, taken_x;  // taken_x: of split_x.comp
     float last[2], eps, limit;
-    uint h, ffn, m, act, splits;
+    uint h, ffn, m, act, splits, call;
 } p;
 
 void main() {
@@ -23,12 +23,14 @@ void main() {
             if (gl_SubgroupInvocationID == 0) ToFloats(p.c).v[t] = sigmoid(dot);
         }
         if (j < p.ffn) {
-            float g = add_up(p.gate, p.splits, p.m, p.ffn, t, j) * p.last[0] * by, u = add_up(p.up, p.splits, p.m, p.ffn, t, j) * p.last[1] * by;
+            const uint splits = splits_of(p.taken_x, p.h, t, p.call, p.splits);
+            float g = add_up(p.gate, splits, p.m, p.ffn, t, j) * p.last[0] * by, u = add_up(p.up, splits, p.m, p.ffn, t, j) * p.last[1] * by;
 #ifdef ROUNDED
             g = to_bf16(g), u = to_bf16(u);
 #endif
             v = activate(p.act, p.limit, g, u);
         }
     }
-    split(v, t, p.ffn, p.parts, p.scales);
+    // Products of a gate and a value differ by much more than hidden states do: with 256 a batch of Q4_K took up to 44% longer.
+    split(v, t, p.ffn, p.m, p.parts, p.scales, p.taken, p.call, 512.0);
 }

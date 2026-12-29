@@ -7,7 +7,8 @@
 layout(push_constant) uniform Push {
     uvec2 x, weight, gate;  // [m][k], [k] or null, [k] or null
     uvec2 parts, scales, squares, dots;  // the last two [m][ceil(k / 256)]
-    uint k, m;
+    uvec2 taken;                         // see common.glsl
+    uint k, m, call;
 } p;
 shared vec2 sums[8];
 
@@ -33,5 +34,5 @@ void main() {
             if (given(p.gate)) ToFloats(p.dots).v[at] = s.y;
         }
     }
-    split(v, t, p.k, p.parts, p.scales);
+    split(v, t, p.k, p.m, p.parts, p.scales, p.taken, p.call, 32.0);
 }

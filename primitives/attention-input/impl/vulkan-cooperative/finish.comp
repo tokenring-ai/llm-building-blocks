@@ -7,14 +7,15 @@ layout(local_size_x = 256) in;
 layout(push_constant) uniform Push {
     uvec2 sums, squares;  // [splits][m][heads * dim]; [m][ceil(h / 256)] of split_x.comp, or null: it is divided already
     uvec2 bias, norm, pos, rope, to;  // as in few.comp
+    uvec2 taken;  // see common.glsl
     float last, eps, head_eps;
-    uint h, m, heads, dim, rot, adjacent, splits;
+    uint h, m, heads, dim, rot, adjacent, splits, call;
 } p;
-uint own;
+uint own, splits;
 float factor;
 float add_up(uint r) {
     float s = 0.0;
-    for (uint i = 0; i < p.splits; ++i) s += Floats(p.sums).v[i * p.m * p.heads * p.dim + r];
+    for (uint i = 0; i < splits; ++i) s += Floats(p.sums).v[i * p.m * p.heads * p.dim + r];
     return s;
 }
 #define PRODUCT(J) (add_up(own + (J)) * factor)
@@ -25,6 +26,7 @@ void main() {
     if (head >= p.heads) return;
     own = (t * p.heads + head) * p.dim;
     factor = p.last;
+    splits = given(p.taken) ? splits_of(p.taken, p.h, t, p.call, p.splits) : p.splits;
     if (given(p.squares)) {
         float s = 0.0;
         for (uint i = gl_SubgroupInvocationID; i < parts; i += 32) s += Floats(p.squares).v[t * parts + i];

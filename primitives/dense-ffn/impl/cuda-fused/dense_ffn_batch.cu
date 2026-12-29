@@ -28,39 +28,108 @@ constexpr int SEG = 128;  // columns of a segment, NVFP4
 // Q8_0, Q4_K: by 8 tokens and 32 columns three digits of 256 bytes, in the order the lanes of a warp take them for mma.m16n8k32; and [8]
 // scales followed by [8] sums over the 32 columns. NVFP4: by 8 tokens and segment the fragments for mma.m16n8k16, 16 bytes for each lane and
 // product; and 8 scales of 16 words. Bfloat16: [part][tokens][k].
+// The few activations of a group of columns beside which the others would lose digits, all of them if the difference is large enough (it
+// shows where a huge activation meets only zeros): they are taken out, `v` is 0 then, and the tiles add their products in float32.
+struct Large {
+    float* value;    // [group][8 tokens][columns]; only what was taken out is written
+    uint32_t* mask;  // [group][8 tokens][columns / 32], which ones
+};
+// A scale below 0: some of the group's numbers were taken out.
 struct Pieces {
     uint8_t* number;
     float* scale;
+    Large large;
 };
 
+// Groups of 8 tokens and of 32 columns, or of a segment.
 template <int F>
-size_t number_bytes(int k, int m, int parts) {
-    return F == BF16 ? size_t(parts) * m * k * 2 : F == NVFP4 ? size_t(up(m, 8)) * up(k, SEG) * 4096 : size_t(up(m, 8)) * (k / 32) * 768;
-}
+size_t groups_of(int k, int m) { return F == BF16 ? 0 : size_t(up(m, 8)) * (F == NVFP4 ? up(k, SEG) : k / 32); }
+template <int F>
+size_t number_bytes(int k, int m, int parts) { return F == BF16 ? size_t(parts) * m * k * 2 : groups_of<F>(k, m) * (F == NVFP4 ? 4096 : 768); }
 template <int F>
 size_t pieces_bytes(int k, int m, int parts) {
-    const size_t scales = F == BF16 ? 0 : size_t(up(m, 8)) * (F == NVFP4 ? up(k, SEG) : k / 32) * 64;
-    return (number_bytes<F>(k, m, parts) + scales + 255) & ~size_t(255);
+    const size_t large = 8 * (F == NVFP4 ? 4 : 1) * (32 * 4 + 4);
+    return (number_bytes<F>(k, m, parts) + groups_of<F>(k, m) * (64 + large) + 255) & ~size_t(255);
 }
 template <int F>
 Pieces carve(uint8_t* p, int k, int m, int parts) {
-    return {p, reinterpret_cast<float*>(p + number_bytes<F>(k, m, parts))};
+    const size_t n = groups_of<F>(k, m);
+    float* scale = reinterpret_cast<float*>(p + number_bytes<F>(k, m, parts));
+    float* value = scale + n * 16;
+    return {p, scale, {value, reinterpret_cast<uint32_t*>(value + n * 8 * (F == NVFP4 ? SEG : 32))}};
 }
 
-// Over each 128 threads of a block of 256.
-__device__ __forceinline__ float segment_max(float v) {
-    __shared__ float most[8];
-    v = warp_max(v);
-    if ((threadIdx.x & 31) == 0) most[threadIdx.x >> 5] = v;
+// Over each SEG = 128 threads of a block of 256.
+template <class Op>
+__device__ __forceinline__ float segment_reduce(float v, Op op) {
+    __shared__ float part[8];
+    UNROLL for (int o = 16; o; o /= 2) v = op(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
     __syncthreads();
-    const float* s = most + (threadIdx.x >> 7) * 4;
-    v = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3]));
+    const float* s = part + (threadIdx.x >> 7) * 4;
+    v = op(op(s[0], s[1]), op(s[2], s[3]));
     __syncthreads();
     return v;
 }
+__device__ __forceinline__ float segment_max(float v) { return segment_reduce(v, [](float a, float b) { return fmaxf(a, b); }); }
+__device__ __forceinline__ float segment_sum(float v) { return segment_reduce(v, [](float a, float b) { return a + b; }); }
 
-// A block's 256 threads have the columns j of token t. PARTS: of bfloat16.
-template <int F, int PARTS>
+// The steps, one bit each, that any of a tile's 128 threads has.
+__device__ __forceinline__ uint32_t any_step(uint32_t steps) {
+    __shared__ uint32_t part[4];
+    if (!__syncthreads_or(steps)) return 0;
+    UNROLL for (int o = 16; o; o /= 2) steps |= __shfl_xor_sync(0xffffffffu, steps, o);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = steps;
+    __syncthreads();
+    return part[0] | part[1] | part[2] | part[3];
+}
+// A warp has 32 columns. While the largest number is more than TIMES times as large as more than half of those that are not 0, it is taken out
+// with what is close to it, and after that 16 times is enough: the group costs its time already. Returns whether there was any.
+template <int TIMES>
+__device__ __forceinline__ bool take_large(float& v, float& peak, size_t place, bool there, const Large& out) {
+    uint32_t taken = 0;
+    const int half = __popc(__ballot_sync(0xffffffffu, v != 0.f)) / 2;
+    for (;;) {
+        const uint32_t small = __ballot_sync(0xffffffffu, v != 0.f && fabsf(v) < peak * (taken ? 0x1p-4f : 1.f / TIMES));
+        if (__popc(small) <= half || !(peak <= 3.4e38f)) {
+            if (there && (threadIdx.x & 31) == 0) out.mask[place] = taken;
+            return taken != 0;
+        }
+        const bool large = fabsf(v) >= peak * 0.125f;
+        taken |= __ballot_sync(0xffffffffu, large);
+        if (large) {
+            if (there) out.value[place * 32 + (threadIdx.x & 31)] = v;
+            v = 0.f;
+        }
+        peak = warp_max(fabsf(v));
+    }
+}
+// The same for a segment of 128 columns and 2^20. Two float16 have all digits of a number down to 2^-27 of the largest, and few below.
+__device__ __forceinline__ bool take_large_of_segment(float& v, float& top, size_t place, bool there, const Large& out) {
+    const auto small = [&] { return v != 0.f && top <= 3.4e38f && fabsf(v) < top * 0x1p-20f; };
+    const int lane = threadIdx.x & 31, word = threadIdx.x % 128 / 32;
+    uint32_t taken = 0;
+    bool mine = false;
+    if (__syncthreads_or(small())) {
+        const float half = segment_sum(v != 0.f ? 0.5f : 0.f);
+        for (bool again = true; __syncthreads_or(again);) {
+            again = segment_sum(small() ? 1.f : 0.f) > half;
+            const bool large = again && fabsf(v) >= top * 0.125f;
+            taken |= __ballot_sync(0xffffffffu, large);
+            if (large) {
+                if (there) out.value[place * 128 + threadIdx.x % 128] = v;
+                v = 0.f;
+            }
+            mine |= again;
+            top = segment_max(fabsf(v));
+        }
+    }
+    if (there && lane == 0) out.mask[place * 4 + word] = taken;
+    return mine;
+}
+
+// A block's 256 threads have the columns j of token t. PARTS: of bfloat16. TIMES: of integers, see take_large.
+template <int F, int PARTS, int TIMES>
 __device__ __forceinline__ void split(float v, int j, int t, int k, int m, const Pieces& out) {
     const int lane = threadIdx.x & 31;
     if constexpr (F == BF16) {
@@ -72,32 +141,36 @@ __device__ __forceinline__ void split(float v, int j, int t, int k, int m, const
         }
     } else if constexpr (F == NVFP4) {
         // v = (a + b / 2^11) * scale, a and b float16, with the largest a of the segment at least 2^14
-        const float top = segment_max(fabsf(v));
+        const size_t at = size_t(t / 8) * up(k, SEG) + j / SEG;
+        const bool there = j / SEG < up(k, SEG);  // whole warps
+        float top = segment_max(fabsf(v));
+        const bool large = take_large_of_segment(v, top, at * 8 + t % 8, there, out.large);
         // in two steps, for neither power of two need be a float32
         const int e = top > 0.f && top <= 3.4e38f ? 14 - ilogbf(top) : 0;
         const float whole = scalbnf(v, e);
         const float a = fabsf(whole) < 0x1p-14f ? 0.f : __half2float(__float2half_rn(whole)), b = (whole - a) * 2048.f;
-        if (j / SEG >= up(k, SEG)) return;  // whole warps
+        if (!there) return;
         const int c = j % SEG, u = c % 16;
-        const size_t at = size_t(t / 8) * up(k, SEG) + j / SEG;
         uint8_t* to = out.number + (at * 16 + c / 16 * 2) * 256 + (t % 8 * 4 + u % 8 / 2) * 16 + u / 8 * 4;
         ((uint16_t*)to)[u % 2] = __half_as_ushort(__float2half_rn(a));
         ((uint16_t*)(to + 8))[u % 2] = __half_as_ushort(__float2half_rn(b));
-        if (c == 0) out.scale[at * 16 + t % 8] = scalbnf(1.f, -e);
+        if (c == 0) out.scale[at * 16 + t % 8] = scalbnf(large ? -1.f : 1.f, -e);
     } else {
         // v = X * scale, X a 24-bit integer, the largest |X| at least 2^22; X = d0 * 65536 + d1 * 256 + d2, d0 signed, the others not
-        const float peak = warp_max(fabsf(v));
+        const size_t at = size_t(t / 8) * (k / 32) + j / 32;
+        const bool finite = !__any_sync(0xffffffffu, !isfinite(v));
+        float peak = warp_max(fabsf(v));
+        const bool large = take_large<TIMES>(v, peak, at * 8 + t % 8, j < k, out.large);
         const int e = min(126, peak > 0.f ? 22 - ilogbf(peak) : 0);
         const int X = min((1 << 23) - 1, int(rintf(scalbnf(v, e))));
-        const float scale = __any_sync(0xffffffffu, !isfinite(v)) ? NAN : scalbnf(1.f, -e);
+        const float scale = finite ? scalbnf(1.f, -e) : NAN;
         if (j >= k) return;  // whole warps
         int sum = X;
         UNROLL for (int o = 16; o; o /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-        const size_t at = size_t(t / 8) * (k / 32) + j / 32;
         const int word = lane / 4, byte = ((t % 8 * 4 + word % 4) * 2 + word / 4) * 4 + lane % 4;
         UNROLL for (int d = 0; d < 3; ++d) out.number[(at * 3 + d) * 256 + byte] = uint8_t(X >> (8 * (2 - d)));
         if (lane == 0) {
-            out.scale[at * 16 + t % 8] = scale;
+            out.scale[at * 16 + t % 8] = large ? -scale : scale;
             out.scale[at * 16 + 8 + t % 8] = scale * float(sum);
         }
     }
@@ -134,7 +207,7 @@ __global__ void __launch_bounds__(256) split_x(const float* __restrict__ x, cons
     float v = j < h && t < m ? x[size_t(t) * h + j] : 0.f;
     const float square = v * v;
     if (weight && j < h) v *= weight[j];
-    split<F, PARTS>(v, j, t, h, m, out);
+    split<F, PARTS, 32>(v, j, t, h, m, out);
     if (t >= m) return;
     const size_t at = size_t(t) * gridDim.x + blockIdx.x;
     if (weight) {
@@ -185,7 +258,8 @@ __global__ void __launch_bounds__(256) middle(Middle p, const float* __restrict_
             a = activate(p.act, g, u);
         }
     }
-    split<F, PARTS>(a, j, t, p.ffn, p.m, out);
+    // Products of a gate and a value differ by much more than hidden states do; with 32 numbers would be taken out all the time.
+    split<F, PARTS, 512>(a, j, t, p.ffn, p.m, out);
 }
 
 template <int PARTS, bool ROUNDED>
@@ -334,6 +408,7 @@ __global__ void __launch_bounds__(128) tile_codes(Weights w, Pieces x, int m, in
     load<F>(raw, row, first + my_half, nb);
     decode<F>(raw, first + my_half, my_row, stage[0]);
     int now = 0;
+    uint32_t large = 0;  // the steps where numbers of this lane's tokens were taken out
     for (int b0 = first; b0 < last; b0 += T_STEP, now ^= 1) {
         const bool more = b0 + T_STEP < last;
         if (more) load<F>(raw, row, b0 + T_STEP + my_half, nb);
@@ -348,6 +423,8 @@ __global__ void __launch_bounds__(128) tile_codes(Weights w, Pieces x, int m, in
                 const size_t at = size_t(min(g0 + g, groups - 1)) * nb + b0 + i;
                 UNROLL for (int d = 0; d < 3; ++d) b[g][d] = there ? reinterpret_cast<const uint2*>(x.number + (at * 3 + d) * 256)[lane] : make_uint2(0, 0);
                 scale[g] = reinterpret_cast<const float2*>(x.scale + at * 16)[lane & 3];
+                if (scale[g].x < 0.f || scale[g].y < 0.f) large |= 1u << (b0 - first) / T_STEP % 32;
+                scale[g] = {fabsf(scale[g].x), fabsf(scale[g].y)};
                 if constexpr (F == Q4_K) total[g] = reinterpret_cast<const float2*>(x.scale + at * 16 + 8)[lane & 3];
             }
             UNROLL for (int h = 0; h < 2; ++h) {
@@ -376,6 +453,41 @@ __global__ void __launch_bounds__(128) tile_codes(Weights w, Pieces x, int m, in
             }
         }
         if (more) decode<F>(raw, b0 + T_STEP + my_half, my_row, stage[now ^ 1]);
+    }
+    // What was taken out: the step's weights once more, and a product at a time.
+    if (const uint32_t steps = any_step(large)) {
+        const int count = up(last - first, T_STEP);
+        _Pragma("unroll 1") for (int step = 0; step < count; ++step) {
+            if (!(steps >> step % 32 & 1)) continue;
+            const int b0 = first + step * T_STEP;
+            __syncthreads();
+            load<F>(raw, row, b0 + my_half, nb);
+            decode<F>(raw, b0 + my_half, my_row, stage[0]);
+            __syncthreads();
+            const Stage& s = stage[0];
+            _Pragma("unroll 1") for (int i = 0; i < min(T_STEP, nb - b0); ++i) {
+                uint32_t mask[2 * G], left = 0;
+                size_t place[2 * G];
+                UNROLL for (int e = 0; e < 2 * G; ++e) {
+                    const int g = min(g0 + e / 2, groups - 1);
+                    place[e] = (size_t(g) * nb + b0 + i) * 8 + (lane & 3) * 2 + e % 2;
+                    mask[e] = x.large.mask[place[e]];
+                }
+                UNROLL for (int e = 0; e < 2 * G; ++e) left |= mask[e];
+                for (; left; left &= left - 1) {
+                    const int c = __ffs(left) - 1;
+                    float v[2 * G], code[4];
+                    UNROLL for (int e = 0; e < 2 * G; ++e) v[e] = mask[e] >> c & 1 ? x.large.value[place[e] * 32 + c] : 0.f;
+                    UNROLL for (int o = 0; o < 4; ++o) {
+                        const int r = rows + 8 * o;
+                        const uint8_t q = s.code[r][i * 32 + c];
+                        code[o] = F == Q8_0 ? float(int8_t(q)) * s.scale[i][r] : fmaf(float(q), s.scale[i][r], -s.minus[i][r]);
+                    }
+                    UNROLL for (int e = 0; e < 2 * G; ++e)
+                        UNROLL for (int o = 0; o < 4; ++o) sum[o / 2][e / 2][o % 2 * 2 + e % 2] = fmaf(code[o], v[e], sum[o / 2][e / 2][o % 2 * 2 + e % 2]);
+                }
+            }
+        }
     }
     float* out = y + (size_t(which) * splits + blockIdx.z) * m * n;
     UNROLL for (int h = 0; h < 2; ++h)
@@ -450,6 +562,7 @@ __global__ void __launch_bounds__(128) tile_half(Weights w, Pieces x, int m, int
     load(raw, w, which, r0 + my_row, first * SEG + my_half * 64);
     decode(raw, my_row, my_half, stage[0]);
     int now = 0;
+    uint32_t large = 0;  // the steps where numbers of this lane's tokens were taken out
     for (int seg = first; seg < last; ++seg, now ^= 1) {
         const bool more = seg + 1 < last;
         if (more) load(raw, w, which, r0 + my_row, (seg + 1) * SEG + my_half * 64);
@@ -464,6 +577,8 @@ __global__ void __launch_bounds__(128) tile_half(Weights w, Pieces x, int m, int
                 b[i][g][0] = make_uint2(v.x, v.y), b[i][g][1] = make_uint2(v.z, v.w);
             }
             by[g] = reinterpret_cast<const float2*>(x.scale + at * 16)[lane & 3];
+            if (by[g].x < 0.f || by[g].y < 0.f) large |= 1u << (seg - first) % 32;
+            by[g] = {fabsf(by[g].x), fabsf(by[g].y)};
         }
         __syncthreads();
         const HalfStage& s = stage[now];
@@ -490,6 +605,35 @@ __global__ void __launch_bounds__(128) tile_half(Weights w, Pieces x, int m, int
                     sum[h][g][e] = fmaf(v, e & 1 ? by[g].y : by[g].x, sum[h][g][e]);
                 }
         if (more) decode(raw, my_row, my_half, stage[now ^ 1]);
+    }
+    // What was taken out: the segment's weights once more, and a product at a time.
+    if (const uint32_t steps = any_step(large)) {
+        _Pragma("unroll 1") for (int seg = first; seg < last; ++seg) {
+            if (!(steps >> (seg - first) % 32 & 1)) continue;
+            __syncthreads();
+            load(raw, w, which, r0 + my_row, seg * SEG + my_half * 64);
+            decode(raw, my_row, my_half, stage[0]);
+            __syncthreads();
+            const HalfStage& s = stage[0];
+            _Pragma("unroll 1") for (int word = 0; word < SEG / 32; ++word) {
+                uint32_t mask[2 * G], left = 0;
+                size_t place[2 * G];
+                UNROLL for (int e = 0; e < 2 * G; ++e) {
+                    const int g = min(g0 + e / 2, groups - 1);
+                    place[e] = (size_t(g) * segments + seg) * 8 + (lane & 3) * 2 + e % 2;
+                    mask[e] = x.large.mask[place[e] * (SEG / 32) + word];
+                }
+                UNROLL for (int e = 0; e < 2 * G; ++e) left |= mask[e];
+                for (; left; left &= left - 1) {
+                    const int bit = __ffs(left) - 1, c = word * 32 + bit;
+                    float v[2 * G], code[2 * H];
+                    UNROLL for (int e = 0; e < 2 * G; ++e) v[e] = mask[e] >> bit & 1 ? x.large.value[place[e] * SEG + c] : 0.f;
+                    UNROLL for (int o = 0; o < 2 * H; ++o) code[o] = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(s.code[rows + 8 * o])[c]));
+                    UNROLL for (int e = 0; e < 2 * G; ++e)
+                        UNROLL for (int o = 0; o < 2 * H; ++o) sum[o / 2][e / 2][o % 2 * 2 + e % 2] = fmaf(code[o], v[e], sum[o / 2][e / 2][o % 2 * 2 + e % 2]);
+                }
+            }
+        }
     }
     float* out = y + (size_t(which) * splits + blockIdx.z) * m * n;
     UNROLL for (int h = 0; h < H; ++h)

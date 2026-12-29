@@ -221,7 +221,8 @@ __global__ void __launch_bounds__(THREADS) middle(Middle p, const float* __restr
         if (ROUNDED) g = to_bf16(g), u = to_bf16(u);
         a[i] = activate(p.act, g, u);
     }
-    split<F, ROUNDED>(a, j, t, p.ffn, out);
+    // Products of a gate and a value differ by much more than hidden states do: with 256 a batch of Q4_K took up to 25% longer.
+    split<F, ROUNDED, 512>(a, j, t, p.ffn, out);
 }
 
 template <bool ROUNDED>

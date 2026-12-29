@@ -15,6 +15,17 @@ constant bool GATED [[function_constant(3)]];
 constant bool ADD [[function_constant(4)]];
 constant bool ROUNDED [[function_constant(5)]];  // ffn_bf16
 constant bool NORMED [[function_constant(7)]];   // a dispatch of its own has normed x for a few tokens
+constant int H [[function_constant(8)]];
+constant int FFN [[function_constant(9)]];
+constant float EPS [[function_constant(10)]];
+constant float LIMIT [[function_constant(11)]];
+// Pieces of a row. If the compiler did not know their number, adding them up would take up to a third of the time for few tokens
+constant int IN_PIECES [[function_constant(12)]];
+constant int DOWN_PIECES [[function_constant(13)]];
+constant int IN_PIECE = ffn_piece(H, IN_PIECES), DOWN_PIECE = ffn_piece(FFN, DOWN_PIECES);  // their columns
+constant bool TOKENS_FIRST = ffn_tokens_first(TYPE, H, FFN);
+inline MatrixAt at_in() { return matrix_at(TYPE, FFN, H); }  // gate and up
+inline MatrixAt at_down() { return matrix_at(TYPE, H, FFN); }
 enum { SILU, GELU, GELU_TANH, SILU_CLAMPED, SILU_CLAMPED_AFTER, SWIGLU_OAI };
 
 // ---- Between the products ----
@@ -64,29 +75,29 @@ inline V normal_cdf(V v) {
 template <typename V>
 inline V at_most(V v, float limit) { return select(v, V(limit), v > limit); }
 template <typename V>
-inline V activation(constant FfnArgs& a, V g, V u) {
-    if (ACT >= SILU_CLAMPED) u = -at_most(-at_most(u, a.limit), a.limit);
-    if (ACT == SILU_CLAMPED || ACT == SWIGLU_OAI) g = at_most(g, a.limit);
+inline V activation(V g, V u) {
+    if (ACT >= SILU_CLAMPED) u = -at_most(-at_most(u, LIMIT), LIMIT);
+    if (ACT == SILU_CLAMPED || ACT == SWIGLU_OAI) g = at_most(g, LIMIT);
     if (ACT == GELU) return g * normal_cdf(g) * u;
     if (ACT == GELU_TANH) return g * sigmoid(1.5957691216057308f * (g + 0.044715f * g * g * g)) * u;
     if (ACT == SWIGLU_OAI) return g * sigmoid(1.702f * g) * (u + 1.0f);
     const V s = g * sigmoid(g);
-    return (ACT == SILU_CLAMPED_AFTER ? at_most(s, a.limit) : s) * u;
+    return (ACT == SILU_CLAMPED_AFTER ? at_most(s, LIMIT) : s) * u;
 }
 // From the sums of gate and up. `factor`: that of the token.
 template <typename V>
 inline V between(constant FfnArgs& a, V g, V u, float factor) {
-    if (ROUNDED) return nearest_bf16(activation(a, nearest_bf16(g), nearest_bf16(u)));
-    return activation(a, g * (a.gate_factor * factor), u * (a.up_factor * factor));
+    if (ROUNDED) return nearest_bf16(activation(nearest_bf16(g), nearest_bf16(u)));
+    return activation(g * (a.factors[0] * factor), u * (a.factors[1] * factor));
 }
 // y, from the sum of down. token: {what the sum is multiplied with, sigmoid of the token's gate}
 template <typename V>
 inline V last(constant FfnArgs& a, V d, V r, float2 token) {
-    d = ROUNDED ? nearest_bf16(d) : d * (a.down.factor * token.x);
+    d = ROUNDED ? nearest_bf16(d) : d * (a.factors[2] * token.x);
     if (GATED) d *= token.y;
     return ADD ? r + d : d;
 }
-inline float of_norm(constant FfnArgs& a, float squares) { return NORM ? 1.0f / sqrt(squares / float(a.h) + a.eps) : 1.0f; }
+inline float of_norm(float squares) { return NORM ? 1.0f / sqrt(squares / float(H) + EPS) : 1.0f; }
 
 #define BINDINGS                                                                                                                          \
     constant FfnArgs &a [[buffer(0)]], device const uchar *gate [[buffer(1)]], device const uchar *up [[buffer(2)]],                      \
@@ -103,13 +114,13 @@ inline void gates(constant FfnArgs& a, device const float* x, device const float
     UNROLL
     for (int i = 0; i < M; ++i) {
         float s = 0.0f, squares = 0.0f;
-        for (int j = 4 * lane; j < a.h; j += 128) {
-            float4 v = load4(x + size_t(i) * a.h + j);
+        for (int j = 4 * lane; j < H; j += 128) {
+            float4 v = load4(x + size_t(i) * H + j);
             if (NORM) squares += dot(v, v), v *= load4(norm + j);
             s += dot(v, load4(token_gate + j));
         }
         s = simd_sum(s), squares = simd_sum(squares);
-        if (lane == 0) of_token[i] = float2(1.0f, sigmoid(s * of_norm(a, squares)));
+        if (lane == 0) of_token[i] = float2(1.0f, sigmoid(s * of_norm(squares)));
     }
 }
 inline float2 token_of(device const float2* of_token, int i) { return GATED ? of_token[i] : float2(1.0f); }
@@ -119,17 +130,17 @@ kernel void ffn_few_in_strips(BINDINGS, uint at [[threadgroup_position_in_grid]]
                               uint lane [[thread_index_in_simdgroup]]) {
     threadgroup Shares<2, M, R, 4> shares;
     const int r0 = at * R;
-    if (r0 >= a.ffn) {
+    if (r0 >= FFN) {
         if (sg == 0) gates<M>(a, x, norm, token_gate, of_token, lane);
         return;
     }
     device const uchar* const W[2] = {gate, up};
-    if (NORMED) few_strips<2, M, R, 4, false>(W, a.in, r0, (device const float*)split, norm, shares, sg, lane);
-    else if (NORM) few_strips<2, M, R, 4, true>(W, a.in, r0, x, norm, shares, sg, lane);
-    else few_strips<2, M, R, 4, false>(W, a.in, r0, x, norm, shares, sg, lane);
+    if (NORMED) few_strips<2, M, R, 4, false>(W, at_in(), r0, (device const float*)split, norm, shares, sg, lane);
+    else if (NORM) few_strips<2, M, R, 4, true>(W, at_in(), r0, x, norm, shares, sg, lane);
+    else few_strips<2, M, R, 4, false>(W, at_in(), r0, x, norm, shares, sg, lane);
     const int i = lane / (R / 4), four = lane % (R / 4);
     if (sg == 0 && i < M)
-        *(device float4*)(f + size_t(i) * a.ffn + r0 + 4 * four) = between(a, shares.sum(0, i, four), shares.sum(1, i, four), NORMED ? 1.0f : of_norm(a, shares.square(i)));
+        *(device float4*)(f + size_t(i) * FFN + r0 + 4 * four) = between(a, shares.sum(0, i, four), shares.sum(1, i, four), NORMED ? 1.0f : of_norm(shares.square(i)));
 }
 template <int M, int R>
 kernel void ffn_few_down_strips(BINDINGS, uint at [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
@@ -137,10 +148,10 @@ kernel void ffn_few_down_strips(BINDINGS, uint at [[threadgroup_position_in_grid
     threadgroup Shares<1, M, R, 4> shares;
     const int r0 = at * R;
     device const uchar* const W[1] = {down};
-    few_strips<1, M, R, 4, false>(W, a.down, r0, f, norm, shares, sg, lane);
+    few_strips<1, M, R, 4, false>(W, at_down(), r0, f, norm, shares, sg, lane);
     const int i = lane / (R / 4), four = lane % (R / 4);
     if (sg != 0 || i >= M) return;
-    const size_t to = size_t(i) * a.h + r0 + 4 * four;
+    const size_t to = size_t(i) * H + r0 + 4 * four;
     *(device float4*)(y + to) = last(a, shares.sum(0, i, four), ADD ? *(device const float4*)(r_all + to) : 0.0f, token_of(of_token, i));
 }
 
@@ -154,15 +165,15 @@ kernel void ffn_few_in_rows(BINDINGS, uint at [[threadgroup_position_in_grid]], 
                             uint lane [[thread_index_in_simdgroup]]) {
     threadgroup Shares<2, M, 4, 4> shares;
     const int r0 = at * R;
-    if (r0 >= a.ffn) {
+    if (r0 >= FFN) {
         if (sg == 0) gates<M>(a, x, norm, token_gate, of_token, lane);
         return;
     }
     device const uchar* const W[2] = {gate, up};
-    if (NORMED) few_rows<2, M, R, 4, false>(W, a.in, r0, (device const float*)split, norm, shares, sg, lane);
-    else if (NORM) few_rows<2, M, R, 4, true>(W, a.in, r0, x, norm, shares, sg, lane);
-    else few_rows<2, M, R, 4, false>(W, a.in, r0, x, norm, shares, sg, lane);
-    if (sg == 0 && lane < M) store<R>(f + size_t(lane) * a.ffn + r0, between(a, shares.sum(0, lane, 0), shares.sum(1, lane, 0), NORMED ? 1.0f : of_norm(a, shares.square(lane))));
+    if (NORMED) few_rows<2, M, R, 4, false>(W, at_in(), r0, (device const float*)split, norm, shares, sg, lane);
+    else if (NORM) few_rows<2, M, R, 4, true>(W, at_in(), r0, x, norm, shares, sg, lane);
+    else few_rows<2, M, R, 4, false>(W, at_in(), r0, x, norm, shares, sg, lane);
+    if (sg == 0 && lane < M) store<R>(f + size_t(lane) * FFN + r0, between(a, shares.sum(0, lane, 0), shares.sum(1, lane, 0), NORMED ? 1.0f : of_norm(shares.square(lane))));
 }
 template <int M, int R>
 kernel void ffn_few_down_rows(BINDINGS, uint at [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
@@ -170,9 +181,9 @@ kernel void ffn_few_down_rows(BINDINGS, uint at [[threadgroup_position_in_grid]]
     threadgroup Shares<1, M, 4, 4> shares;
     const int r0 = at * R;
     device const uchar* const W[1] = {down};
-    few_rows<1, M, R, 4, false>(W, a.down, r0, f, norm, shares, sg, lane);
+    few_rows<1, M, R, 4, false>(W, at_down(), r0, f, norm, shares, sg, lane);
     if (sg != 0 || lane >= M) return;
-    const size_t to = size_t(lane) * a.h + r0;
+    const size_t to = size_t(lane) * H + r0;
     const float4 r = !ADD ? 0.0f : R == 4 ? load4(r_all + to) : float4(r_all[to], r_all[to + 1], 0.0f, 0.0f);
     store<R>(y + to, last(a, shares.sum(0, lane, 0), r, token_of(of_token, lane)));
 }
@@ -189,28 +200,28 @@ inline float of_lane(thread const float (&v)[M], int lane) {
 template <int M>
 kernel void ffn_few_in_bf16(BINDINGS, uint at [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
-    if (int(at) * 8 >= a.ffn) {
+    if (int(at) * 8 >= FFN) {
         if (sg == 0) gates<M>(a, x, norm, token_gate, of_token, lane);
         return;
     }
     device const uchar* const W[2] = {gate, up};
-    for (int row = at * 8 + sg; row < min(a.ffn, int(at) * 8 + 8); row += 4) {
+    for (int row = at * 8 + sg; row < min(FFN, int(at) * 8 + 8); row += 4) {
         float sum[2][M], squares[M];
-        if (ROUNDED) few_bf16<2, M, false, true>(W, a.in, row, x, norm, lane, sum, squares);
-        else if (NORMED) few_bf16<2, M, false, false>(W, a.in, row, (device const float*)split, norm, lane, sum, squares);
-        else if (NORM) few_bf16<2, M, true, false>(W, a.in, row, x, norm, lane, sum, squares);
-        else few_bf16<2, M, false, false>(W, a.in, row, x, norm, lane, sum, squares);
-        if (lane < M) f[size_t(lane) * a.ffn + row] = between(a, of_lane(sum[0], lane), of_lane(sum[1], lane), NORMED ? 1.0f : of_norm(a, of_lane(squares, lane)));
+        if (ROUNDED) few_bf16<2, M, false, true>(W, at_in(), row, x, norm, lane, sum, squares);
+        else if (NORMED) few_bf16<2, M, false, false>(W, at_in(), row, (device const float*)split, norm, lane, sum, squares);
+        else if (NORM) few_bf16<2, M, true, false>(W, at_in(), row, x, norm, lane, sum, squares);
+        else few_bf16<2, M, false, false>(W, at_in(), row, x, norm, lane, sum, squares);
+        if (lane < M) f[size_t(lane) * FFN + row] = between(a, of_lane(sum[0], lane), of_lane(sum[1], lane), NORMED ? 1.0f : of_norm(of_lane(squares, lane)));
     }
 }
 template <int M>
 kernel void ffn_few_down_bf16(BINDINGS, uint at [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]]) {
     device const uchar* const W[1] = {down};
-    for (int row = at * 8 + sg; row < min(a.h, int(at) * 8 + 8); row += 4) {
+    for (int row = at * 8 + sg; row < min(H, int(at) * 8 + 8); row += 4) {
         float sum[1][M], squares[M];
-        few_bf16<1, M, false, false>(W, a.down, row, f, norm, lane, sum, squares);
-        const size_t to = size_t(lane) * a.h + row;
+        few_bf16<1, M, false, false>(W, at_down(), row, f, norm, lane, sum, squares);
+        const size_t to = size_t(lane) * H + row;
         if (lane < M) y[to] = last(a, of_lane(sum[0], lane), ADD ? r_all[to] : 0.0f, token_of(of_token, lane));
     }
 }
@@ -223,17 +234,18 @@ template <bool X>
 kernel void ffn_prepare(BINDINGS, uint token [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float3 all[32];
-    const int columns = X ? a.h : a.ffn;
+    const int columns = X ? H : FFN;
     const size_t row = size_t(token) * columns;
+    const Split to(split, a.m, columns);
     float peak = 0.0f, squares = 0.0f, s = 0.0f;
     for (int j = 4 * t; j < columns; j += 4096) {
         float4 v;
         if (!X) {
-            const size_t piece = size_t(a.m) * a.ffn;
+            const size_t piece = size_t(a.m) * FFN;
             float4 g = 0.0f, u = 0.0f;
-            for (int p = 0; p < a.in_pieces; ++p) {
+            for (int p = 0; p < IN_PIECES; ++p) {
                 g += load4(parts + p * piece + row + j);
-                u += load4(parts + (a.in_pieces + p) * piece + row + j);
+                u += load4(parts + (IN_PIECES + p) * piece + row + j);
             }
             v = between(a, g, u, of_token[token].x);
             if (!ROUNDED) *(device float4*)(f + row + j) = v;
@@ -246,6 +258,7 @@ kernel void ffn_prepare(BINDINGS, uint token [[threadgroup_position_in_grid]], u
         const float4 size = abs(v);
         peak = max(peak, max(max(size.x, size.y), max(size.z, size.w)));
     }
+    if (!ROUNDED && !(X && NORMED) && t == 0) to.again[token] = 0.0f;
     const float3 mine(simd_max(peak), simd_sum(squares), simd_sum(s));
     if (lane == 0) all[sg] = mine;
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
@@ -253,20 +266,19 @@ kernel void ffn_prepare(BINDINGS, uint token [[threadgroup_position_in_grid]], u
     peak = simd_max(one.x);
     const int e = ROUNDED ? 0 : exponent_of(peak);
     if (X) {
-        const float inverse = of_norm(a, simd_sum(one.y)), gate_sum = simd_sum(one.z);
+        const float inverse = of_norm(simd_sum(one.y)), gate_sum = simd_sum(one.z);
         if (t == 0) of_token[token] = float2(power(e) * inverse, GATED ? sigmoid(gate_sum * inverse) : 1.0f);
     } else if (t == 0) {
         of_token[token].x = power(e);
     }
     if (ROUNDED) return;
     if (X && NORMED) {
-        const float inverse = of_norm(a, simd_sum(one.y));
+        const float inverse = of_norm(simd_sum(one.y));
         for (int j = 4 * t; j < columns; j += 4096) *(device float4*)((device float*)split + row + j) = load4(x + row + j) * inverse * load4(norm + j);
         return;
     }
     const float down_by = power(-e);
-    const size_t plane = size_t(a.m) * columns;
-    device float* sums = (device float*)(split + 2 * plane) + size_t(token) * (columns / 32);
+    float2 count = 0.0f;
     for (int j0 = 128 * sg; j0 < columns; j0 += 4096) {
         const int j = j0 + 4 * lane;
         float4 v = 0.0f;
@@ -274,41 +286,38 @@ kernel void ffn_prepare(BINDINGS, uint token [[threadgroup_position_in_grid]], u
             v = load4((X ? x : f) + row + j) * down_by;
             if (X && NORM) v *= load4(norm + j);
         }
-        if (j < columns) split4(v, split + row, plane, sums, j);  // Q4_K: every group of 8 lanes is here or not
+        if (j < columns) count += split4(v, to, token, j);  // Q4_K: every group of 8 lanes is here or not
     }
+    check(count, to, token, e, lane);
 }
 
-// E: of the weights; X: of the activations. The first in_pieces threadgroups in z are gate's, the others up's.
+// E: of the weights; X: of the activations. The first IN_PIECES threadgroups in z are gate's, the others up's.
 template <typename E, typename X, int G, int T, int C>
-kernel void ffn_tile_in(BINDINGS, uint3 at [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+kernel void ffn_tile_in(BINDINGS, uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint3 at = TOKENS_FIRST ? group.yxz : group;  // rows, tokens, pieces
     threadgroup TileMemory<E, G, T, C> memory;
-    const int t0 = (at.y * G + sg) * T, piece = int(at.z) % a.in_pieces, begin = piece * a.in_piece, end = min(a.h, begin + a.in_piece);
-    const size_t plane = size_t(a.m) * a.h;
-    device const float* sums = (device const float*)(split + 2 * plane) + size_t(t0) * (a.h / 32);
-    device float* out = parts + (at.z * size_t(a.m) + t0) * a.ffn;
-    tile<E, X, G, T, C, is_same_v<X, half>>(memory, int(at.z) < a.in_pieces ? gate : up, a.in, at.x * 32, begin, end, min(T, a.m - t0),
-                                            (device X*)split + size_t(t0) * a.h, sums, plane, sg, lane,
-                                            [&](int token, int row, float sum) { out[size_t(token) * a.ffn + row] = sum; });
+    const int t0 = (at.y * G + sg) * T, piece = int(at.z) % IN_PIECES, begin = piece * IN_PIECE, end = min(H, begin + IN_PIECE);
+    device float* out = parts + at.z * size_t(a.m) * FFN;
+    tile<E, X, G, T, C>(memory, int(at.z) < IN_PIECES ? gate : up, at_in(), at.x * 32, begin, end, t0, min(T, a.m - t0), Split(split, a.m, H, x, NORM ? norm : nullptr), sg, lane,
+                         [&](int token, int row, float sum) { out[size_t(token) * FFN + row] = sum; });
 }
 template <typename E, typename X, int G, int T, int C>
-kernel void ffn_tile_down(BINDINGS, uint3 at [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+kernel void ffn_tile_down(BINDINGS, uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
+    const uint3 at = TOKENS_FIRST ? group.yxz : group;  // rows, tokens, pieces
     threadgroup TileMemory<E, G, T, C> memory;
-    const int t0 = (at.y * G + sg) * T, begin = at.z * a.down_piece, end = min(a.ffn, begin + a.down_piece);
-    const size_t plane = size_t(a.m) * a.ffn;
-    device const float* sums = (device const float*)(split + 2 * plane) + size_t(t0) * (a.ffn / 32);
-    tile<E, X, G, T, C, is_same_v<X, half>>(memory, down, a.down, at.x * 32, begin, end, min(T, a.m - t0), (device X*)split + size_t(t0) * a.ffn, sums,
-                                            plane, sg, lane, [&](int token, int row, float sum) {
-        const size_t to = size_t(t0 + token) * a.h + row;
-        if (a.down_pieces > 1) parts[at.z * (size_t(a.m) * a.h) + to] = sum;
-        else y[to] = last(a, sum, ADD ? r_all[to] : 0.0f, of_token[t0 + token]);
+    const int t0 = (at.y * G + sg) * T, begin = at.z * DOWN_PIECE, end = min(FFN, begin + DOWN_PIECE);
+    tile<E, X, G, T, C>(memory, down, at_down(), at.x * 32, begin, end, t0, min(T, a.m - t0), Split(split, a.m, FFN, f), sg, lane, [&](int token, int row, float sum) {
+        const size_t to = size_t(token) * H + row;
+        if (DOWN_PIECES > 1) parts[at.z * (size_t(a.m) * H) + to] = sum;
+        else y[to] = last(a, sum, ADD ? r_all[to] : 0.0f, of_token[token]);
     });
 }
 kernel void ffn_join(BINDINGS, uint2 at [[thread_position_in_grid]]) {
-    const size_t to = size_t(at.y) * a.h + at.x;
+    const size_t to = size_t(at.y) * H + at.x;
     float s = 0.0f;
-    for (int p = 0; p < a.down_pieces; ++p) s += parts[p * (size_t(a.m) * a.h) + to];
+    for (int p = 0; p < DOWN_PIECES; ++p) s += parts[p * (size_t(a.m) * H) + to];
     y[to] = last(a, s, ADD ? r_all[to] : 0.0f, of_token[at.y]);
 }
 
@@ -327,7 +336,5 @@ KERNEL("ffn_prepare_f", ffn_prepare<false>)
     KERNEL("ffn_tile_down_" kind "_" #g "_" #t, ffn_tile_down<e, x, g, t, c>)
 #define TILES(kind, e, x) TILE(kind, e, x, 2, 16, 64) TILE(kind, e, x, 4, 16, 64) TILE(kind, e, x, 2, 32, 64) TILE(kind, e, x, 4, 32, 64)
 TILES("strips", half, half)
-TILES("bf16", bfloat, half)
-TILES("rounded", bfloat, bfloat)
-TILE("bf16", bfloat, half, 1, 16, 64) TILE("bf16", bfloat, half, 1, 32, 64)
-TILE("rounded", bfloat, bfloat, 1, 16, 64) TILE("rounded", bfloat, bfloat, 1, 32, 64)
+TILE("bf16", bfloat, half, 1, 16, 64) TILE("bf16", bfloat, half, 1, 32, 64) TILE("bf16", bfloat, half, 4, 32, 64)
+TILE("rounded", bfloat, bfloat, 1, 16, 64) TILE("rounded", bfloat, bfloat, 1, 32, 64) TILE("rounded", bfloat, bfloat, 4, 32, 64)

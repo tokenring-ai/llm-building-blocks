@@ -50,6 +50,18 @@ const uint32_t tile30_code[] =
 const uint32_t tile100_code[] =
 #include "tile100.spv.inc"
     ;
+const uint32_t taken8_code[] =
+#include "taken8.spv.inc"
+    ;
+const uint32_t taken12_code[] =
+#include "taken12.spv.inc"
+    ;
+const uint32_t taken30_code[] =
+#include "taken30.spv.inc"
+    ;
+const uint32_t taken100_code[] =
+#include "taken100.spv.inc"
+    ;
 const uint32_t finish_code[] =
 #include "finish.spv.inc"
     ;
@@ -84,6 +96,7 @@ struct State {
     float eps = 0, limit = 0;
     Matrix gate, up, down;
     Buffer x, r, norm, token_gate, y, c, a, squares, dots;
+    uint32_t calls = 0;                  // so far
     uint32_t tokens = 0, row_count = 0;  // of a workgroup and of a subgroup, for a few tokens
     std::unique_ptr<Pipeline> front, back;
     std::unique_ptr<Tiles> gate_up, last;
@@ -121,15 +134,16 @@ struct State {
             a.alloc(device, size_t(m) * ffn * 4);
             return;
         }
-        gate_up = std::make_unique<Tiles>(device, type, depth, OF_TYPE(tile), std::vector<const Matrix*>{&gate, &up}, h, m, rounded);
-        last = std::make_unique<Tiles>(device, type, depth, OF_TYPE(tile), std::vector<const Matrix*>{&down}, ffn, m, rounded);
+        gate_up = std::make_unique<Tiles>(device, type, depth, OF_TYPE(tile), taken_code(), std::vector<const Matrix*>{&gate, &up}, h, m, rounded);
+        last = std::make_unique<Tiles>(device, type, depth, OF_TYPE(tile), taken_code(), std::vector<const Matrix*>{&down}, ffn, m, rounded);
         if (norm.buffer) squares.alloc(device, size_t(m) * divide_up(h, 256) * 4);
         if (token_gate.buffer) dots.alloc(device, size_t(m) * divide_up(h, 256) * 4);
-        split = pipeline(device, OF_TYPE(split_x), 64, {}, 96);
-        middle = pipeline(device, OF_TYPE(middle), 92, {}, 32);
-        finish = pipeline(device, rounded ? CODE(finish_rounded) : CODE(finish), 48, {}, 0);
+        split = pipeline(device, OF_TYPE(split_x), 76, {}, 96);
+        middle = pipeline(device, OF_TYPE(middle), 112, {}, 96);
+        finish = pipeline(device, rounded ? CODE(finish_rounded) : CODE(finish), 64, {}, 0);
     }
 
+    Code taken_code() const { return type == Q8_0 ? CODE(taken8) : type == Q4_K ? CODE(taken12) : type == BF16 ? CODE(taken30) : CODE(taken100); }
     static uint32_t param(const lbb_case& k, const char* name) { return uint32_t(lbb::param(k, name)); }
 
     void load(const lbb_case& k, Matrix& w, const char* name, uint32_t rows) {
@@ -156,27 +170,28 @@ struct State {
         push = {{down.W.address, 0}, {down.scale.address, 0}, a.address, 0, 0, c.address, r.address, y.address, {down.last, 1}, 0, 0, h, ffn, m, act};
         back->dispatch(cb, &push, sizeof push, divide_up(h, 8 * row_count), divide_up(m, tokens));
     }
-    void record_batch(VkCommandBuffer cb) const {
+    void record_batch(VkCommandBuffer cb, uint32_t call) const {
         const uint32_t padded_m = divide_up(m, 16) * 16;
-        const struct { VkDeviceAddress x, weight, gate, parts, scales, squares, dots; uint32_t k, m; } first{
-            x.address, norm.address, token_gate.address, gate_up->parts.address, gate_up->scales.address, squares.address, dots.address, h, m};
-        split->dispatch(cb, &first, 64, divide_up(h, 256), padded_m);
+        const struct { VkDeviceAddress x, weight, gate, parts, scales, squares, dots, taken; uint32_t k, m, call; } first{
+            x.address, norm.address, token_gate.address, gate_up->parts.address, gate_up->scales.address, squares.address, dots.address, gate_up->taken.address, h, m, call};
+        split->dispatch(cb, &first, 76, divide_up(h, 256), padded_m);
         lbb::vk::barrier(cb);
-        gate_up->record(cb);
+        gate_up->record(cb, call);
         lbb::vk::barrier(cb);
-        const struct { VkDeviceAddress gate, up, squares, dots, c, parts, scales; float last[2], eps, limit; uint32_t h, ffn, m, act, splits; } second{
-            gate_up->sums[0]->address, gate_up->sums[1]->address, squares.address, dots.address, c.address, last->parts.address, last->scales.address,
-            {gate.last, up.last}, eps, limit, h, ffn, m, act, gate_up->splits};
-        middle->dispatch(cb, &second, 92, divide_up(ffn, 256), padded_m);
+        const struct { VkDeviceAddress gate, up, squares, dots, c, parts, scales, taken, taken_x; float last[2], eps, limit; uint32_t h, ffn, m, act, splits, call; } second{
+            gate_up->sums[0]->address, gate_up->sums[1]->address, squares.address, dots.address, c.address, last->parts.address, last->scales.address, last->taken.address, gate_up->taken.address,
+            {gate.last, up.last}, eps, limit, h, ffn, m, act, gate_up->splits, call};
+        middle->dispatch(cb, &second, 112, divide_up(ffn, 256), padded_m);
         lbb::vk::barrier(cb);
-        last->record(cb);
+        last->record(cb, call);
         lbb::vk::barrier(cb);
-        const struct { VkDeviceAddress sums, c, r, y; float last; uint32_t h, m, splits; } third{last->sums[0]->address, c.address, r.address, y.address, down.last, h, m, last->splits};
-        finish->dispatch(cb, &third, 48, divide_up(h, 256), m);
+        const struct { VkDeviceAddress sums, c, r, y, taken; float last; uint32_t h, m, splits, ffn, call; } third{
+            last->sums[0]->address, c.address, r.address, y.address, last->taken.address, down.last, h, m, last->splits, ffn, call};
+        finish->dispatch(cb, &third, 64, divide_up(h, 256), m);
     }
 
     void run(int reps) {
-        lbb::vk::run(device, reps, [&](VkCommandBuffer cb) { front ? record_few(cb) : record_batch(cb); });
+        lbb::vk::run(device, reps, [&](VkCommandBuffer cb) { front ? record_few(cb) : record_batch(cb, calls = (calls + 1) & 0x7fffffff); });
     }
     void read(const lbb_case& k) {
         const size_t bytes = size_t(m) * h * 4;

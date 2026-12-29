@@ -5,15 +5,17 @@
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Push {
     uvec2 sums, c, r, y;  // [splits][m][h]; [m] or null; [m][h] or null; [m][h]
+    uvec2 taken;          // of middle.comp, see common.glsl
     float last;
-    uint h, m, splits;
+    uint h, m, splits, ffn, call;
 } p;
 
 void main() {
     const uint r = gl_GlobalInvocationID.x, at = gl_WorkGroupID.y * p.h + r;
     if (r >= p.h) return;
     float v = 0.0;
-    for (uint i = 0; i < p.splits; ++i) v += Floats(p.sums).v[i * p.m * p.h + at];
+    const uint splits = splits_of(p.taken, p.ffn, gl_WorkGroupID.y, p.call, p.splits);
+    for (uint i = 0; i < splits; ++i) v += Floats(p.sums).v[i * p.m * p.h + at];
     v *= p.last;
 #ifdef ROUNDED
     v = to_bf16(v);

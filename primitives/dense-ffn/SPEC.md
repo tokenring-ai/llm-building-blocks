@@ -72,6 +72,16 @@ The gate is cut off above only. Acts 3 and 4 are different functions, and models
 apply the norm's division later, for example to `g` and `u`, because the products are linear. Rounding the activations to
 bfloat16 is the other operation; rounding them to 8 bits or fewer is neither. As in the matrix products named above, an implementation
 may split an activation into several smaller numbers that together hold float32's digits, or hold it as a 24-bit integer relative to the largest of 32 neighbours.
+But a huge activation must not take the digits of the others, which counts where it meets only weights that are zero: with a ratio of 10^7 the 24-bit integers alone were off by 10 to 70%.
+`cuda-fused` takes such activations out of their group and adds their products in float32. That costs 0 to 7% of a batch's time. Activations up to 32 times
+as large as most of their neighbours stay (512 times before `down`), and 600 random layouts of such cases were within the bound but for one whose sums overflow float32.
+`rocm-fused` and `vulkan-cooperative` do the same, on ROCm at the end of each tile and on Vulkan in a dispatch beside the tiles. With an activation in every token that is taken
+out, as in the benchmark's data, most batches of 16 to 1,024 tokens take 0 to 6% longer than before, and one 12% (`Q4_K` at 4096 x 14336 with 1,024 tokens on the Radeon 8060S under Vulkan);
+the tables below are from before. What is left out: products before `down` that are 60 to 200 times as large as the others and meet only zeros can bring the error to 1.4 times the bound
+with `Q4_K`, and one random case with narrow rows (`h = 256`) reached 1.5 times, with `cuda-fused` too. Lower ratios would take out much that is ordinary: with 256 before `down` a batch of `Q4_K` took up to 44%
+longer, and with 16 for `x` the input of attention up to twice as long. For `ffn_bf16` on Vulkan, which holds an activation in one float16, the ratio is 2^15.
+Of 2,600 random layouts with activations up to 10^18 on the Radeon 28 others missed the bound: their squares or products of `gate` and `up` overflow float32, or their outputs are about 1e-32.
+On Vulkan so did three of `ffn_bf16`, by up to 13%, without any huge activation: sums near the middle between two bfloat16, as described under [Vulkan](#on-vulkan-yes-on-both-makes-of-gpu).
 
 For gates far below zero, `gelu` must not be computed as `1 + erf(v)`: the digits cancel. The tests have inputs for this.
 
@@ -172,42 +182,49 @@ one stream, nothing waits in between, after half a second of warming up; 11 roun
 For `ffn_bf16` with 4 to 8 tokens, tensor cores beat a kernel that keeps `x` in shared memory by 1.2 to 3.7 times, more with more tokens. With one token there is no difference
 to speak of, and with two it depends on the size (level at `2 h ffn` = 2^24).
 
-### On an Apple GPU: yes, for one token by up to 2.7 times
+### On an Apple GPU: yes, for one token by up to 2.8 times
 
 M5 Ultra with 80 GPU cores, microseconds, `metal-fused` / the steps (quotient). The steps are plain kernels for norm, activation and addition and
 the fastest `mul` of those primitives on Metal, for `Q8_0` and `Q4_K` the faster of `metal-strips` and `metal-tensor-ops`. All dispatches are in
-one encoder with a barrier after each; the median of 5 rounds. SiLU, norm and residual, but 2560 x 640 and 2560 x 768 are shared experts, without the norm:
+one encoder with a barrier after each; two runs with the implementations in opposite order, the median of 7 rounds in each. SiLU, norm and residual, but 2560 x 640 and 2560 x 768 are shared experts, without the norm:
 
 | `h` x `ffn` | Weights | 1 token | 4 tokens | 16 tokens | 64 tokens | 256 tokens | 1,024 tokens |
 |---|---|---|---|---|---|---|---|
-| 4096 x 14336 | bfloat16 | 327 / 334 (1.02) | 352 / 358 (1.01) | 480 / 506 (1.05) | 730 / 869 (1.19) | 2,125 / 2,814 (1.32) | 8,055 / 10,869 (1.35) |
-| 4096 x 14336 | `Q8_0` | 167 / 185 (1.11) | 177 / 226 (1.28) | 318 / 320 (1.01) | 587 / 651 (1.11) | 2,032 / 2,249 (1.11) | 7,389 / 7,686 (1.04) |
-| 4096 x 14336 | `Q4_K` | 89.1 / 122 (1.37) | 162 / 183 (1.13) | 266 / 430 (1.62) | 615 / 808 (1.31) | 2,158 / 2,315 (1.07) | 7,886 / 8,005 (1.02) |
-| 4096 x 14336 | NVFP4 | 87.6 / 112 (1.28) | 139 / 381 (2.74) | 224 / 376 (1.68) | 523 / 1,159 (2.22) | 1,883 / 3,896 (2.07) | 6,832 / 14,179 (2.08) |
-| 2560 x 9728 | bfloat16 | 128 / 138 (1.08) | 136 / 148 (1.09) | 210 / 225 (1.07) | 322 / 361 (1.12) | 898 / 1,333 (1.48) | 3,326 / 4,778 (1.44) |
-| 2560 x 9728 | `Q8_0` | 44.2 / 56.8 (1.29) | 61.7 / 83.6 (1.35) | 153 / 171 (1.12) | 268 / 328 (1.22) | 871 / 994 (1.14) | 3,240 / 3,496 (1.08) |
-| 2560 x 9728 | `Q4_K` | 40.0 / 61.2 (1.53) | 70.2 / 83.8 (1.19) | 129 / 186 (1.44) | 290 / 342 (1.18) | 964 / 1,012 (1.05) | 3,488 / 3,615 (1.04) |
-| 2560 x 9728 | NVFP4 | 37.8 / 66.1 (1.75) | 72.9 / 227 (3.12) | 110 / 213 (1.93) | 245 / 537 (2.19) | 833 / 1,937 (2.32) | 3,004 / 6,222 (2.07) |
-| 768 x 2560 | bfloat16 | 13.7 / 22.3 (1.63) | 18.8 / 28.7 (1.53) | 39.9 / 42.4 (1.06) | 48.9 / 78.4 (1.60) | 108 / 170 (1.58) | 318 / 446 (1.40) |
-| 768 x 2560 | `Q8_0` | 10.2 / 20.7 (2.03) | 13.8 / 24.8 (1.80) | 40.5 / 78.5 (1.94) | 49.4 / 112 (2.26) | 114 / 159 (1.40) | 327 / 394 (1.21) |
-| 768 x 2560 | `Q4_K` | 11.1 / 21.7 (1.95) | 14.8 / 25.1 (1.70) | 44.9 / 86.8 (1.93) | 53.9 / 119 (2.20) | 122 / 170 (1.39) | 374 / 409 (1.09) |
-| 768 x 2560 | NVFP4 | 10.7 / 28.7 (2.68) | 14.0 / 72.7 (5.19) | 39.1 / 67.7 (1.73) | 47.8 / 103 (2.16) | 107 / 219 (2.05) | 307 / 611 (1.99) |
-| 2560 x 640 | bfloat16 | 11.6 / 19.4 (1.67) | 18.9 / 25.9 (1.37) | 39.1 / 40.9 (1.05) | 46.3 / 76.3 (1.65) | 106 / 141 (1.33) | 290 / 379 (1.31) |
-| 2560 x 640 | `Q8_0` | 9.4 / 17.3 (1.84) | 12.0 / 23.0 (1.92) | 40.1 / 75.5 (1.88) | 47.6 / 113 (2.38) | 116 / 149 (1.28) | 308 / 370 (1.20) |
-| 2560 x 768 | `Q4_K` | 11.3 / 19.2 (1.70) | 14.1 / 25.1 (1.78) | 44.6 / 84.9 (1.90) | 56.2 / 121 (2.15) | 136 / 169 (1.24) | 375 / 430 (1.15) |
-| 2560 x 640 | NVFP4 | 10.3 / 27.5 (2.67) | 11.9 / 72.5 (6.09) | 38.6 / 67.1 (1.74) | 45.2 / 100 (2.21) | 106 / 199 (1.87) | 289 / 595 (2.06) |
+| 4096 x 14336 | bfloat16 | 327 / 333 (1.02) | 344 / 357 (1.04) | 481 / 514 (1.07) | 679 / 747 (1.10) | 1,955 / 2,255 (1.15) | 7,653 / 7,916 (1.03) |
+| 4096 x 14336 | `Q8_0` | 167 / 182 (1.09) | 176 / 227 (1.29) | 323 / 320 (0.99) | 587 / 651 (1.11) | 1,970 / 2,251 (1.14) | 7,360 / 7,666 (1.04) |
+| 4096 x 14336 | `Q4_K` | 88.2 / 121 (1.37) | 153 / 183 (1.19) | 266 / 431 (1.62) | 614 / 813 (1.33) | 2,064 / 2,313 (1.12) | 7,783 / 7,951 (1.02) |
+| 4096 x 14336 | NVFP4 | 84.9 / 113 (1.33) | 142 / 380 (2.68) | 215 / 370 (1.72) | 524 / 1,157 (2.21) | 1,797 / 3,895 (2.17) | 6,736 / 14,202 (2.11) |
+| 2560 x 9728 | bfloat16 | 128 / 139 (1.09) | 135 / 148 (1.10) | 203 / 221 (1.09) | 259 / 300 (1.16) | 834 / 846 (1.01) | 3,329 / 3,530 (1.06) |
+| 2560 x 9728 | `Q8_0` | 42.7 / 57.5 (1.35) | 61.7 / 82.8 (1.34) | 147 / 170 (1.16) | 263 / 331 (1.26) | 872 / 992 (1.14) | 3,212 / 3,501 (1.09) |
+| 2560 x 9728 | `Q4_K` | 39.7 / 61.3 (1.55) | 67.1 / 84.2 (1.26) | 126 / 184 (1.46) | 273 / 342 (1.25) | 922 / 1,009 (1.09) | 3,472 / 3,610 (1.04) |
+| 2560 x 9728 | NVFP4 | 37.6 / 66.4 (1.76) | 73.2 / 227 (3.10) | 107 / 212 (1.99) | 236 / 537 (2.27) | 804 / 1,936 (2.41) | 2,998 / 6,224 (2.08) |
+| 768 x 2560 | bfloat16 | 12.6 / 22.3 (1.77) | 18.2 / 28.7 (1.58) | 31.7 / 42.4 (1.34) | 45.9 / 68.7 (1.50) | 97.7 / 134 (1.37) | 293 / 337 (1.15) |
+| 768 x 2560 | `Q8_0` | 9.6 / 20.5 (2.12) | 13.2 / 24.7 (1.87) | 35.9 / 78.3 (2.18) | 47.0 / 112 (2.38) | 104 / 159 (1.53) | 324 / 395 (1.22) |
+| 768 x 2560 | `Q4_K` | 10.1 / 22.0 (2.17) | 13.5 / 24.8 (1.83) | 38.9 / 86.4 (2.22) | 50.2 / 119 (2.37) | 113 / 171 (1.51) | 368 / 412 (1.12) |
+| 768 x 2560 | NVFP4 | 10.0 / 28.4 (2.83) | 13.5 / 72.6 (5.36) | 34.0 / 67.2 (1.98) | 44.8 / 103 (2.31) | 99.3 / 219 (2.21) | 303 / 611 (2.02) |
+| 2560 x 640 | bfloat16 | 11.0 / 19.5 (1.77) | 15.1 / 26.2 (1.73) | 29.6 / 41.2 (1.39) | 46.4 / 66.2 (1.43) | 88.6 / 115 (1.30) | 256 / 284 (1.11) |
+| 2560 x 640 | `Q8_0` | 8.7 / 17.2 (1.98) | 11.1 / 23.2 (2.09) | 33.5 / 75.6 (2.25) | 43.5 / 113 (2.60) | 98.2 / 149 (1.52) | 293 / 371 (1.27) |
+| 2560 x 768 | `Q4_K` | 10.3 / 19.2 (1.86) | 12.6 / 25.2 (2.00) | 37.1 / 84.8 (2.28) | 51.7 / 121 (2.35) | 110 / 169 (1.54) | 366 / 433 (1.18) |
+| 2560 x 640 | NVFP4 | 9.7 / 27.4 (2.81) | 12.1 / 72.2 (5.94) | 32.2 / 67.4 (2.09) | 41.7 / 101 (2.41) | 93.3 / 199 (2.13) | 269 / 596 (2.21) |
 
 - **One token: 2 dispatches where the steps take 6** (shared expert: 5). In the small blocks, where dispatches and barriers cost as much as the arithmetic, this
-  makes it 1.6 to 2.7 times faster. In the large ones part of the gain is that `x` is read once for two matrices, and part that the lanes share the weights in
-  another way. **With bfloat16 there is hardly any**, 2 to 8%: reading the weights takes nearly all the time.
+  makes it 1.8 to 2.8 times faster. In the large ones part of the gain is that `x` is read once for two matrices, and part that the lanes share the weights in
+  another way. **With bfloat16 there is hardly any**, 2 to 9%: reading the weights takes nearly all the time.
 - **The norm need not wait for its sum of squares**: its factor comes after the products. That saves a dispatch, 1 to 3 microseconds at one token. But each group of rows then norms `x` again,
-  and with large matrices and 3 to 7 tokens a dispatch before the products is faster after all, for `Q4_K` by up to 18%. The kernel chooses.
-- **4 and 16 tokens: from nothing to 2 times**, more for NVFP4, whose kernel in `float-quant-matmul` goes over to tiles early. The least with
-  4096 x 14336: 1% for bfloat16 with 4 tokens and for `Q8_0` with 16.
-- **Batches: 1.0 to 2.4 times, but with large matrices little of it is from joining.** bfloat16 gains 1.3 to 1.6 times from 256 tokens on, because activations become two float16 numbers,
-  which the M5 multiplies with bfloat16 weights, where `dense-matmul/metal-tensor-ops` makes three bfloat16 numbers. NVFP4 gains 2 times, because its weights are
+  and with large matrices and 3 to 7 tokens a dispatch before the products is faster after all: without it `Q4_K` takes up to 22% longer. The kernel chooses.
+- **4 and 16 tokens: from nothing to 2.3 times**, more for NVFP4, whose kernel in `float-quant-matmul` goes over to tiles early. The least with
+  4096 x 14336: 4 to 7% for bfloat16, and nothing for `Q8_0` with 16 tokens, where the steps were 1% faster in these runs and up to 2% in others.
+- **Batches: 1.0 to 2.6 times, and with large matrices little of it is from joining.** With bfloat16 the steps' `mul` makes two float16 numbers of an activation as this
+  block does, and with 4096 x 14336 and 2560 x 9728 joining gains 1 to 16%. NVFP4 gains 2.0 to 2.4 times, because its weights are
   rearranged at load, which no Metal kernel of `float-quant-matmul` does. `Q8_0` and `Q4_K`, whose steps use such weights already, show what joining as such is worth:
-  2 to 14% from 256 tokens on with large matrices, 1.1 to 1.4 times with small ones.
+  2 to 14% from 256 tokens on with large matrices, 1.1 to 1.5 times with small ones.
+- **What a model fixes is compiled in**: the widths, the epsilon, the limit, and into how many pieces a row is cut, so that the compiler knows how
+  often loops run. The host makes a pipeline for each number of pieces it needs, at most five for each of the two products.
+- **How a batch is cut decides as much as the kernel.** About 1,024 simdgroups are at work at once; fewer leave cores idle, and a few more leave them idle at the end. bfloat16
+  weights are multiplied where they lie, without a copy in threadgroup memory, unless `gate` and `up` are too large for the cache together.
+- **Tokens with a few activations more than 100,000 times as large as the rest take long.** If more than three quarters of the activations that a simdgroup splits, 128 for up to 4,096 columns,
+  are below 2^-17 of the token's largest, two float16 lose digits, which shows where the large ones meet only zeros. Plain float32 loops then multiply that token again. With
+  2560 x 9728 and one such token among 16 to 256 the block takes 4 to 33% longer, and with nothing but such tokens 4 to 13 times as long.
 
 ### On an AMD GPU: yes, the same way
 

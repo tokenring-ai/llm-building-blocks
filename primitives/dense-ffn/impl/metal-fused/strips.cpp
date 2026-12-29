@@ -6,8 +6,6 @@
 namespace strips {
 namespace {
 
-size_t aligned(size_t n) { return (n + 63) & ~size_t(63); }
-
 // Number `row` of 16 that lie densely, 6 bits each
 void put6(uint8_t* to, int row, unsigned v) {
     v <<= row * 6 % 8, to += row * 6 / 8;
@@ -23,27 +21,6 @@ void put4(uint8_t* codes, int row, int c, unsigned v) { codes[c / 8 * 64 + 4 * r
 bool supported(int type, int rows, int columns) {
     const int block = type == Q8_0 ? 32 : type == Q4_K ? 256 : type == NVFP4 ? 16 : type == BF16 ? 1 : 0;
     return block && rows > 0 && columns > 0 && columns % block == 0;
-}
-
-MatrixAt layout(int type, int rows, int columns, float global) {
-    MatrixAt at{};
-    at.rows = rows, at.columns = columns, at.factor = type == NVFP4 ? 1.0f / global : 1.0f;
-    const size_t count = (size_t(rows) + 15) / 16, k = columns;
-    if (type == BF16) {
-        at.bytes = size_t(rows) * k * 2;
-        return at;
-    }
-    if (type == Q8_0) {
-        at.minima = at.larges = at.large_minima = at.codes = aligned(size_t(rows) * (k / 32) * 2);
-        at.bytes = at.codes + size_t(rows) * k;
-        return at;
-    }
-    at.minima = aligned(count * (type == Q4_K ? k / 32 * 12 : k));  // behind the scales, which begin at 0
-    at.larges = at.minima + (type == Q4_K ? aligned(count * (k / 32) * 12) : 0);
-    at.large_minima = at.larges + (type == Q4_K ? aligned(count * (k / 256) * 32) : 0);
-    at.codes = at.large_minima + (type == Q4_K ? aligned(count * (k / 256) * 32) : 0);
-    at.bytes = at.codes + count * k * 8;
-    return at;
 }
 
 void pack(int type, const MatrixAt& at, const Checkpoint& from, uint8_t* packed) {

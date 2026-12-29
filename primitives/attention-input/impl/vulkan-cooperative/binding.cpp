@@ -38,6 +38,18 @@ const uint32_t tile30_code[] =
 const uint32_t tile100_code[] =
 #include "tile100.spv.inc"
     ;
+const uint32_t taken8_code[] =
+#include "taken8.spv.inc"
+    ;
+const uint32_t taken12_code[] =
+#include "taken12.spv.inc"
+    ;
+const uint32_t taken30_code[] =
+#include "taken30.spv.inc"
+    ;
+const uint32_t taken100_code[] =
+#include "taken100.spv.inc"
+    ;
 const uint32_t finish_code[] =
 #include "finish.spv.inc"
     ;
@@ -57,6 +69,7 @@ struct State {
     float eps, head_eps;
     Matrix w[3];  // of q, k and v
     Buffer bias[3], head_norm[2], x, norm, pos, rope, out[3], products[3], squares;
+    uint32_t calls = 0;  // so far
     uint32_t tokens = 0, row_count = 8, heads_each = 1;  // of a workgroup, for a few tokens
     bool plain = false;
     std::unique_ptr<Pipeline> whole, split, finish;
@@ -112,11 +125,11 @@ struct State {
             if (!plain) return;
             for (int i = 0; i < 3; ++i) products[i].alloc(device, M * w[i].rows * 4);
         } else {
-            tiles = std::make_unique<Tiles>(device, type, depth, OF_TYPE(tile), std::vector<const Matrix*>{&w[0], &w[1], &w[2]}, h, m, false);
+            tiles = std::make_unique<Tiles>(device, type, depth, OF_TYPE(tile), OF_TYPE(taken), std::vector<const Matrix*>{&w[0], &w[1], &w[2]}, h, m, false);
             squares.alloc(device, M * divide_up(h, 256) * 4);
-            split = pipeline(device, OF_TYPE(split_x), 64, {}, 96);
+            split = pipeline(device, OF_TYPE(split_x), 76, {}, 96);
         }
-        finish = pipeline(device, CODE(finish), 96, {}, 0);
+        finish = pipeline(device, CODE(finish), 108, {}, 0);
     }
 
     static uint32_t param(const lbb_case& c, const char* name) { return uint32_t(lbb::param(c, name)); }
@@ -126,7 +139,7 @@ struct State {
         b.load(device, all.data(), all.size());
     }
 
-    void record(VkCommandBuffer cb) const {
+    void record(VkCommandBuffer cb, uint32_t call) const {
         if (whole) {
             for (int i = 0; i < 3; ++i) {
                 const struct { VkDeviceAddress W, S, x, weight, bias, norm, pos, rope, to; float last, eps, head_eps; uint32_t h, m, heads, dim, rot, adjacent; } push{
@@ -136,23 +149,23 @@ struct State {
             }
             if (!plain) return;
         } else {
-            const struct { VkDeviceAddress x, weight, gate, parts, scales, squares, dots; uint32_t k, m; } first{
-                x.address, norm.address, 0, tiles->parts.address, tiles->scales.address, squares.address, 0, h, m};
-            split->dispatch(cb, &first, 64, divide_up(h, 256), divide_up(m, 16) * 16);
+            const struct { VkDeviceAddress x, weight, gate, parts, scales, squares, dots, taken; uint32_t k, m, call; } first{
+                x.address, norm.address, 0, tiles->parts.address, tiles->scales.address, squares.address, 0, tiles->taken.address, h, m, call};
+            split->dispatch(cb, &first, 76, divide_up(h, 256), divide_up(m, 16) * 16);
             lbb::vk::barrier(cb);
-            tiles->record(cb);
+            tiles->record(cb, call);
         }
         lbb::vk::barrier(cb);
         for (int i = 0; i < 3; ++i) {
-            const struct { VkDeviceAddress sums, squares, bias, norm, pos, rope, to; float last, eps, head_eps; uint32_t h, m, heads, dim, rot, adjacent, splits; } push{
-                plain ? products[i].address : tiles->sums[i]->address, squares.address, bias[i].address, i < 2 ? head_norm[i].address : 0, pos.address, rope.address, out[i].address,
-                plain ? 1.f : w[i].last, eps, head_eps, h, m, w[i].rows / dim, dim, i < 2 ? rot : 0, adjacent, plain ? 1 : tiles->splits};
-            finish->dispatch(cb, &push, 96, divide_up(w[i].rows / dim, 8), m);
+            const struct { VkDeviceAddress sums, squares, bias, norm, pos, rope, to, taken; float last, eps, head_eps; uint32_t h, m, heads, dim, rot, adjacent, splits, call; } push{
+                plain ? products[i].address : tiles->sums[i]->address, squares.address, bias[i].address, i < 2 ? head_norm[i].address : 0, pos.address, rope.address, out[i].address, plain ? 0 : tiles->taken.address,
+                plain ? 1.f : w[i].last, eps, head_eps, h, m, w[i].rows / dim, dim, i < 2 ? rot : 0, adjacent, plain ? 1 : tiles->splits, call};
+            finish->dispatch(cb, &push, 108, divide_up(w[i].rows / dim, 8), m);
         }
     }
 
     void run(int reps) {
-        lbb::vk::run(device, reps, [&](VkCommandBuffer cb) { record(cb); });
+        lbb::vk::run(device, reps, [&](VkCommandBuffer cb) { record(cb, calls = (calls + 1) & 0x7fffffff); });
     }
     void read(const lbb_case& c) {
         for (int i = 0; i < 3; ++i) {

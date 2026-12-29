@@ -28,6 +28,22 @@ def errors(op, p, inputs, got, want):
     return r
 
 
+def silence(type, w, rows, cols, j):
+    """Makes the weights of column j zero; of Q4_K also the minima of its 32 columns, which would be the weights then."""
+    if type == BF16:
+        w.reshape(rows, cols)[:, j] = 0
+    elif type == Q8_0:
+        w.reshape(rows, -1, 34)[:, j // 32, 2 + j % 32] = 0
+    elif type == NVFP4:
+        w.reshape(rows, cols // 2)[:, j // 2] = 0
+    else:
+        block, c, b = w.reshape(rows, -1, 144)[:, j // 256], j % 256, j % 256 // 32
+        block[:, 16 + c // 64 * 32 + c % 32] = 0
+        block[:, 8 + b % 4] &= 0x3F if b >= 4 else 0xC0
+        if b >= 4:
+            block[:, 8 + b] &= 0x0F
+
+
 def tensors(op, p, rng):
     """Hidden states with what makes real ones hard: tokens and stretches of columns of very different sizes, an offset, one huge
     column, and a token that is all zero. The rows of the rope table that no token uses hold NaN."""
@@ -36,12 +52,18 @@ def tensors(op, p, rng):
     x *= np.exp(rng.normal(0, spread, (m, -(-h // 32)))).repeat(32, axis=1)[:, :h]
     if spread:
         x[:, h // 3] *= p["peak"]
+    huge = [h // 3, h // 3 + 3, h // 3 + 37] if p.get("idle") == 2 else [h // 3]
+    if len(huge) > 1:  # of very different sizes, and not in every token
+        x[:, huge] *= np.where(rng.random((m, 3)) < 0.7, [1, p["peak"] ** 0.7, p["peak"] ** 0.4], [1 / p["peak"], 1, 1])
     if m > 2:
         x[m // 3] = 0
         x[m - 1, : h // 2] = 0
     t = {"x": (x * p["gain"]).astype(np.float32), "norm": np.exp(rng.normal(-1, 0.5, h)).astype(np.float32)}
     for name, heads in (("q", p["heads"]), ("k", p["kv_heads"]), ("v", p["kv_heads"])):
         t.update(WEIGHTS(p["type"], "w" + name, 1, heads * dim, h, spread, rng))
+        if p.get("idle"):  # the huge columns meet nothing but zeros
+            for j in huge:
+                silence(p["type"], t["w" + name], heads * dim, h, j)
         if p["bias"]:
             t["b" + name] = rng.normal(0, 0.3, heads * dim).astype(np.float32)
         if p["head_norm"] and name != "v":
@@ -87,8 +109,16 @@ TESTS = (
     # flat activations and wild ones; huge and tiny ones; epsilons that matter; cos and sin with a factor
     + [case(t, m, 1024, 8, 2, 128, 0, 1, spread=s, peak=v, gain=g, eps=e, head_eps=2 * e, turn=c)
        for t in TYPES for m in (1, 6, 70) for s, v, g, e, c in ((0.0, 1.0, 1.0, 1e-5, 1.0), (0.5, 1e4, 1e-3, 1e-6, 1.0), (2.0, 100.0, 1e6, 1e-6, 1.3), (1.0, 300.0, 1e-3, 1e-2, 1.0), (1.0, 300.0, 1e-9, 1e-12, 0.7))]
+    # a huge activation that meets nothing but zeros, so that the others have to keep their digits
+    + [("prepare", {**p, "idle": 1}) for t in TYPES for m in (1, 6, 20, 130) for v in (1e7, 1e12) for _, p in [case(t, m, 1024, 8, 2, 128, 0, 1, spread=0.5, peak=v)]]
+    # ... and less huge ones, where it takes care to notice
+    + [("prepare", {**p, "idle": 1}) for t in TYPES for v in (1e3, 1e4, 1e5) for _, p in [case(t, 20, 1024, 8, 2, 128, 0, 1, spread=0.5, peak=v)]]
+    # the same in rows so narrow that no 128 columns are without it, and in rows of odd width
+    + [("prepare", {**p, "idle": 1}) for t, h in ((BF16, 64), (Q8_0, 64), (NVFP4, 64), (BF16, 271)) for m in (12, 40) for _, p in [case(t, m, h, 4, 2, 32, 0, 1, spread=0.5, peak=1e12)]]
+    + [("prepare", {**p, "idle": 2}) for t in TYPES for m in (6, 20, 130) for v in (1e5, 1e12) for _, p in [case(t, m, 1024, 8, 2, 128, 0, 1, spread=0.5, peak=v)]]
     # odd widths: rows of bfloat16 that begin at no multiple of 4 bytes, and a last register that is not full
     + [case(BF16, m, h, 3, 2, 34, m % 2, m // 4 % 2) for h in (43, 271, 1027) for m in (1, 2, 5, 8, 9, 40)]
+    + [case(BF16, 192, 271, 40, 40, 64)]
     # one query head for all, as many key heads as query heads
     + [case(t, m, 1024, 16, k, 64, 1) for t in TYPES for m in (1, 17) for k in (1, 16)]
     # sizes of real models

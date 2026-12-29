@@ -5,6 +5,10 @@
 //   else        x = (a + b / 2048) * scale, a and b float16. The scale is a power of two, which over 128 columns brings the largest a to 2^14
 //               or more. With ROUNDED x is a bfloat16, and a alone holds it
 //
+// A number far larger than the others of its group would take their digits, which shows where it meets only zeros. While the largest is more than
+// `times` times as large as more than half of those that are not 0, it is taken out with what is close to it (see common.glsl); taken.comp multiplies
+// it in float32.
+//
 // Needs subgroups of exactly 32.
 layout(local_size_x = 256) in;
 #ifdef ROUNDED
@@ -12,15 +16,38 @@ const uint NUMBERS = 1;
 #else
 const uint NUMBERS = 2;
 #endif
-shared uint tops[8];
+shared uint tops[8], counts[8], all_[8];
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Marks { uint v[]; };
+
+// Writes what was taken out: `bits` of this subgroup's columns, and v if its bit is set.
+void write_taken(uint bits, float v, uint t, uint k, uint m, uvec2 taken, uint call) {
+    const uint j = gl_GlobalInvocationID.x, lane = gl_SubgroupInvocationID, chunk = j / 256, marks = taken_marks(k, t / 16);
+    if (lane == 0) ToWords(taken).v[taken_bits(k, m, t / 16) + (j / 32) * 16 + t % 16] = bits;
+    if (bits == 0) return;
+    if ((bits >> lane & 1) != 0) ToFloats(taken).v[taken_numbers(k, m, t / 16) + j * 16 + t % 16] = v;
+    if (lane == 0) atomicExchange(Marks(taken).v[marks], call), atomicExchange(Marks(taken).v[marks + 1 + chunk], call);
+}
+uint size_of(float v) { return floatBitsToUint(v) & 0x7fffffffu; }
 
 // v is column j = gl_GlobalInvocationID.x of token t, zero where there is none.
-void split(float v, uint t, uint k, uvec2 parts, uvec2 scales) {
+// `times` is of integers, see above; with 16 for x ordinary ones were taken out too, and a batch took up to twice as long. Once something was taken out it is 16.
+void split(float v, uint t, uint k, uint m, uvec2 parts, uvec2 scales, uvec2 taken, uint call, float times) {
     const uint j = gl_GlobalInvocationID.x, lane = gl_SubgroupInvocationID;
 #if FORMAT == 8 || FORMAT == 12
     // [m / 16][k / 32][3][16 tokens][32 columns], bytes; [m / 16][k / 32][2][16 tokens]: scale, and scale * sum of X
     if (j >= k) return;  // whole subgroups
-    const uint top = subgroupMax(floatBitsToUint(v) & 0x7fffffffu);
+    uint top = subgroupMax(size_of(v)), bits = 0;
+    const float before = v;
+    const uint half_ = subgroupAdd(v != 0.0 ? 1u : 0u) / 2;
+    while (top < 0x7f800000u) {
+        const float peak = uintBitsToFloat(top);
+        if (subgroupAdd(v != 0.0 && abs(v) < peak * (bits != 0 ? 1.0 / 16.0 : 1.0 / times) ? 1u : 0u) <= half_) break;
+        const bool large = abs(v) >= peak * 0.125;
+        bits |= subgroupOr(large ? 1u << lane : 0u);
+        if (large) v = 0.0;
+        top = subgroupMax(size_of(v));
+    }
+    write_taken(bits, before, t, k, m, taken, call);
     int e = min(126, 22 - (int(top >> 23) - 127));
     if (roundEven(uintBitsToFloat(top) * uintBitsToFloat(uint(e + 127) << 23)) > 8355711.0) --e;  // 0x7f7f7f, the most three digits hold
     int X = int(roundEven(v * uintBitsToFloat(uint(e + 127) << 23)));
@@ -42,12 +69,40 @@ void split(float v, uint t, uint k, uvec2 parts, uvec2 scales) {
 #ifdef ROUNDED
     v = to_bf16(v);
 #endif
-    uint top = subgroupMax(floatBitsToUint(v) & 0x7fffffffu);
-    if (lane == 0) tops[gl_SubgroupID] = top;
-    barrier();
     const uint s = gl_SubgroupID / 4 * 4, c = j % 128, segments = (k + 127) / 128;
+#ifdef ROUNDED
+    const float below = uintBitsToFloat((127 - 15) << 23);  // one float16 loses up to 2^-40 of the largest
+#else
+    const float below = uintBitsToFloat((127 - 20) << 23);  // two float16 have all of a number 2^-27 times as large
+#endif
+    const float before = v;
+    uint top, bits = 0, half_ = 0;
+    for (bool begin = true;; begin = false) {
+        top = subgroupMax(size_of(v));
+        if (lane == 0) tops[gl_SubgroupID] = top;
+        barrier();
+        top = max(max(tops[s], tops[s + 1]), max(tops[s + 2], tops[s + 3]));
+        const float peak = uintBitsToFloat(top);
+        const uint small = subgroupAdd(top < 0x7f800000u && v != 0.0 && abs(v) < peak * below ? 1u : 0u), some = subgroupAdd(v != 0.0 ? 1u : 0u);
+        if (lane == 0) counts[gl_SubgroupID] = small, all_[gl_SubgroupID] = some;
+        barrier();
+        if (begin) half_ = (all_[s] + all_[s + 1] + all_[s + 2] + all_[s + 3]) / 2;
+        const bool more = counts[s] + counts[s + 1] + counts[s + 2] + counts[s + 3] > half_;
+        // The two segments of a workgroup go on together. (In `tops`: others may still be reading the counts.)
+        if (lane == 0) tops[gl_SubgroupID] = more ? 1 : 0;
+        barrier();
+        const bool on = tops[0] + tops[4] != 0;
+        barrier();
+        if (!on) break;
+        if (more) {
+            const bool large = abs(v) >= peak * 0.125;
+            bits |= subgroupOr(large ? 1u << lane : 0u);
+            if (large) v = 0.0;
+        }
+    }
+    if (j < (k + 31) / 32 * 32) write_taken(bits, before, t, k, m, taken, call);
     if (j / 128 >= segments) return;  // whole subgroups
-    top = max(max(tops[s], tops[s + 1]), max(tops[s + 2], tops[s + 3])) >> 23;
+    top >>= 23;
     const bool bad = top == 255;
     const int e = clamp(14 - (int(top) - 127), -126, 126);
     precise const float a = bad ? 0.0 : v * uintBitsToFloat(uint(e + 127) << 23);

@@ -1,6 +1,6 @@
 {
   "name": "metal-tensor-ops",
-  "summary": "The whole step in one dispatch for a few tokens, in two if heads have a norm: threadgroups share out the rows of all three matrices, and rows half a head apart are rotated where they are summed. Two or three dispatches for a batch, on the M5's tensor operations. One token is 1.6 to 4.5 times faster than the steps one after another, a batch 1.2 to 5.5 times. Q8_0, Q4_K and NVFP4 weights are rearranged at load, without rounding.",
+  "summary": "The whole step in one dispatch for a few tokens, in two if heads have a norm: threadgroups share out the rows of all three matrices, and rows half a head apart are rotated where they are summed. Two or three dispatches for a batch, on the M5's tensor operations. One token is 1.7 to 5.3 times faster than the steps one after another, a batch 1.1 to 6.5 times. The sizes of a model are compiled in. Q8_0, Q4_K and NVFP4 weights are rearranged at load, without rounding.",
   "backend": "metal",
   "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
   "authors": [

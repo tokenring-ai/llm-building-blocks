@@ -1,6 +1,6 @@
 {
   "name": "metal-fused",
-  "summary": "Two dispatches for a few tokens: norm, gate, up and activation in the first, down in the second. Four or five for a batch, on the M5's tensor operations, with gate and up side by side in one. One token is up to 2.7 times faster than the steps one after another, most in small blocks and shared experts; with bfloat16 in large ones only 2 to 8%, and large batches of Q8_0 and Q4_K gain 2 to 14%. Q8_0, Q4_K and NVFP4 weights are rearranged at load, without rounding.",
+  "summary": "Two dispatches for a few tokens: norm, gate, up and activation in the first, down in the second. Four or five for a batch, on the M5's tensor operations, with gate and up side by side in one. One token is up to 2.8 times faster than the steps one after another, most in small blocks and shared experts; with bfloat16 in large ones only 2 to 9%, and large batches of Q8_0 and Q4_K gain 2 to 14%. The sizes of a model are compiled in. Q8_0, Q4_K and NVFP4 weights are rearranged at load, without rounding.",
   "backend": "metal",
   "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
   "authors": [

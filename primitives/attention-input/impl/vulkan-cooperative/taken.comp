@@ -1,0 +1,70 @@
+#version 460
+// The products of what split.glsl took out of its groups, in float32, as one more split of the tiles' sums [m][n]. Only of the 16 tokens of which
+// something was taken out in this call; the next kernel adds this split only for them (splits_of in common.glsl).
+//
+// An invocation has a row. Needs subgroups of exactly 32. Dispatch (ceil(n / 256), ceil(m / 16)).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push {
+    uvec2 W, S, taken, y;  // S: NVFP4's scales
+    uint n, k, m, call;
+} p;
+
+uint byte_of(uvec2 from, uint at) { return Words(from).v[at / 4] >> at % 4 * 8 & 255; }
+// Weight c of row r
+float weight(uint r, uint c) {
+#if FORMAT == 8
+    const uint at = r * (p.k / 32 * 34) + c / 32 * 34;
+    return from_half(Words(p.W).v[at / 4] >> at % 4 * 8 & 0xffffu) * float(bitfieldExtract(int(byte_of(p.W, at + 2 + c % 32)), 0, 8));
+#elif FORMAT == 12
+    const uint at = r * (p.k / 256 * 144) + c / 256 * 144;
+    const vec2 by = q4k_scale(Fours(p.W).v[at / 16], c % 256 / 32);
+    return fma(float(byte_of(p.W, at + 16 + c % 256 / 64 * 32 + c % 32) >> c % 64 / 32 * 4 & 15), by.x, -by.y);
+#elif FORMAT == 30
+    const uint at = r * p.k + c;
+    return uintBitsToFloat(Words(p.W).v[at / 2] >> at % 2 * 16 << 16);
+#else
+    const uint at = r * (p.k / 8) + c / 8, code = Words(p.W).v[at] >> c % 8 * 4 & 15, s = code & 7;
+    const float v = s < 4 ? float(s) * 0.5 : s == 4 ? 2.0 : s == 5 ? 3.0 : s == 6 ? 4.0 : 6.0;
+    return (code >= 8 ? -v : v) * fp8_scale(byte_of(p.S, r * (p.k / 16) + c / 16));
+#endif
+}
+
+void main() {
+    const uint group = gl_WorkGroupID.y, marks = taken_marks(p.k, group);
+    if (Words(p.taken).v[marks] != p.call) return;
+    const uint lane = gl_SubgroupInvocationID, chunks = (p.k + 255) / 256, r = gl_GlobalInvocationID.x, row = min(r, p.n - 1);
+    const uint bits = taken_bits(p.k, p.m, group), numbers = taken_numbers(p.k, p.m, group), words = (p.k + 31) / 32;
+    float sum[16];
+    [[unroll]] for (uint t = 0; t < 16; ++t) sum[t] = 0.0;
+    for (uint first = 0; first < chunks; first += 32) {
+        uint some = first + lane < chunks && Words(p.taken).v[marks + 1 + first + lane] == p.call ? 1u << lane : 0;
+        for (some = subgroupOr(some); some != 0; some &= some - 1) {
+            const uint chunk = first + findLSB(some);
+            // The bits of the 256 columns, the 16 tokens' together
+            const uint w = chunk * 8 + lane / 4;
+            uint any = 0;
+            if (w < words) [[unroll]] for (uint i = 0; i < 4; ++i)
+                if (group * 16 + lane % 4 * 4 + i < p.m) any |= Words(p.taken).v[bits + w * 16 + lane % 4 * 4 + i];
+            any |= subgroupShuffleXor(any, 1);
+            any |= subgroupShuffleXor(any, 2);
+            for (uint word = 0; word < 8; ++word) {
+                uint left = subgroupShuffle(any, word * 4);
+                if (left == 0) continue;
+                uint own[16];
+                [[unroll]] for (uint t = 0; t < 16; ++t) own[t] = Words(p.taken).v[bits + (chunk * 8 + word) * 16 + t];
+                for (; left != 0; left &= left - 1) {
+                    const uint bit = findLSB(left), c = (chunk * 8 + word) * 32 + bit;
+                    const float w = weight(row, c);
+                    [[unroll]] for (uint t = 0; t < 16; ++t) {
+                        const float v = Floats(p.taken).v[numbers + c * 16 + t];
+                        sum[t] = fma(w, (own[t] >> bit & 1) != 0 && group * 16 + t < p.m ? v : 0.0, sum[t]);
+                    }
+                }
+            }
+        }
+    }
+    if (r < p.n) [[unroll]] for (uint t = 0; t < 16; ++t)
+        if (group * 16 + t < p.m) ToFloats(p.y).v[(group * 16 + t) * p.n + r] = sum[t];
+}

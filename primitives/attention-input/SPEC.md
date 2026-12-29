@@ -133,6 +133,14 @@ Each output is compared with the float64 reference one head of one token at a ti
 The bounds and where they come from are in [`cases.py`](cases.py). What makes it hard: one column of `x` that is hundreds of times larger than the
 others, stretches of columns of very different sizes, and tokens of very different sizes.
 
+A huge activation must not take the digits of the others, which counts where it meets only weights that are zero. With a ratio of 10^7, integers of 24 bits relative to
+the largest of 32 columns alone are off by 10 to 70%. `cuda-tensor-core` takes such activations out of their group and adds their products in float32. That costs up to
+6% of the time of a batch, and up to 13% for few tokens of `Q8_0` and `Q4_K` that have one. Activations up to 32 times as large as most of their neighbours stay,
+and 600 random layouts of such cases were within the bound.
+`rocm-wmma` and `vulkan-cooperative` do the same, on ROCm at the end of each tile and on Vulkan in a dispatch beside the tiles. With an activation in every token that is taken out, as in
+the benchmark's data, batches take 0 to 7% longer than before; the tables below are from before. Activations from 16 times on were tried too: then so many ordinary ones are taken out
+that a batch of `Q4_K` takes up to twice as long. Of 2,600 random layouts with activations up to 10^18 on the Radeon all were within the bound but for those whose squares overflow float32.
+
 ## Speed
 
 Is one operation faster than its five steps one after another? Both were timed on the same inputs in one process, taking turns; the
@@ -245,37 +253,43 @@ that are not rounded, and rows of bfloat16 read with prefetching.
 
 **M5 Ultra with 80 GPU cores**, `metal-tensor-ops`, microseconds, **joined** / steps (quotient). The steps are plain kernels for the norm and for heads and
 rotation and the fastest `mul` of those primitives on Metal, for `Q8_0` and `Q4_K` the faster of `metal-strips` and `metal-tensor-ops`. All
-dispatches are in one encoder with a barrier after each, though the three products could do without barriers between them, which was not measured; the median of
-5 rounds. `h = 1024` has 16 and 4 heads of 64 channels with a norm of heads, `h = 576` has 9 and 3 of 64 without:
+dispatches are in one encoder with a barrier after each, though the three products could do without barriers between them, which was not measured; two runs
+with the implementations in opposite order, the median of 7 rounds in each. `h = 1024` has 16 and 4 heads of 64 channels with a norm of heads, `h = 576` has 9 and 3 of 64 without:
 
 | Weights | `h` | 1 token | 4 | 16 | 64 | 256 | 1,024 |
 |---|---|---|---|---|---|---|---|
-| `Q8_0` | 4096 | **17.2** / 32.0 (1.9) | **26.0** / 48.6 (1.9) | **61.1** / 86.1 (1.4) | **88.2** / 170 (1.9) | **277** / 422 (1.5) | **1,109** / 1,408 (1.3) |
-| `Q4_K` | 4096 | **17.5** / 37.5 (2.1) | **31.5** / 50.4 (1.6) | **56.8** / 99.2 (1.7) | **96.4** / 178 (1.8) | **294** / 444 (1.5) | **1,216** / 1,431 (1.2) |
-| bfloat16 | 4096 | **27.9** / 44.3 (1.6) | **38.5** / 58.0 (1.5) | **56.7** / 76.9 (1.4) | **96.1** / 152 (1.6) | **285** / 460 (1.6) | **1,149** / 1,661 (1.4) |
-| NVFP4 | 4096 | **15.6** / 44.9 (2.9) | **26.6** / 106 (4.0) | **45.7** / 102 (2.2) | **83.8** / 239 (2.9) | **262** / 694 (2.6) | **1,068** / 2,356 (2.2) |
-| `Q8_0` | 2560 | **15.7** / 26.9 (1.7) | **21.9** / 34.4 (1.6) | **39.5** / 85.5 (2.2) | **58.6** / 128 (2.2) | **164** / 239 (1.5) | **563** / 748 (1.3) |
-| `Q4_K` | 2560 | **15.8** / 29.0 (1.8) | **25.3** / 35.1 (1.4) | **39.6** / 93.2 (2.4) | **64.9** / 138 (2.1) | **178** / 252 (1.4) | **642** / 772 (1.2) |
-| bfloat16 | 2560 | **20.3** / 31.9 (1.6) | **28.1** / 41.2 (1.5) | **41.4** / 55.4 (1.3) | **62.0** / 103 (1.7) | **161** / 278 (1.7) | **557** / 776 (1.4) |
-| NVFP4 | 2560 | **14.4** / 38.7 (2.7) | **22.2** / 89.7 (4.0) | **36.3** / 85.4 (2.4) | **57.1** / 149 (2.6) | **151** / 402 (2.7) | **549** / 1,211 (2.2) |
-| `Q8_0` | 1024 | **8.9** / 20.1 (2.3) | **9.9** / 24.0 (2.4) | **25.6** / 51.7 (2.0) | **24.2** / 67.1 (2.8) | **39.3** / 90.5 (2.3) | **101** / 194 (1.9) |
-| `Q4_K` | 1024 | **9.7** / 21.1 (2.2) | **14.3** / 25.4 (1.8) | **26.4** / 59.6 (2.3) | **25.3** / 76.7 (3.0) | **41.7** / 103 (2.5) | **120** / 205 (1.7) |
-| bfloat16 | 1024 | **10.2** / 21.5 (2.1) | **13.3** / 25.0 (1.9) | **25.8** / 36.9 (1.4) | **24.1** / 58.0 (2.4) | **38.6** / 81.1 (2.1) | **98.8** / 175 (1.8) |
-| NVFP4 | 1024 | **9.5** / 29.0 (3.1) | **12.9** / 62.8 (4.9) | **25.0** / 58.5 (2.3) | **23.7** / 79.9 (3.4) | **37.0** / 105 (2.8) | **96.4** / 240 (2.5) |
-| `Q8_0` | 576 | **5.8** / 19.7 (3.4) | **6.5** / 22.0 (3.4) | **17.8** / 80.0 (4.5) | **18.9** / 104 (5.5) | **25.0** / 106 (4.2) | **60.1** / 143 (2.4) |
-| `Q4_K` | 576 | **6.5** / 20.2 (3.1) | **9.3** / 23.9 (2.6) | **19.0** / 91.1 (4.8) | **20.7** / 113 (5.5) | **30.4** / 114 (3.7) | **80.1** / 164 (2.1) |
-| bfloat16 | 576 | **6.1** / 20.6 (3.4) | **10.1** / 23.6 (2.3) | **17.1** / 40.5 (2.4) | **18.2** / 67.7 (3.7) | **24.5** / 74.2 (3.0) | **58.5** / 117 (2.0) |
-| NVFP4 | 576 | **6.4** / 28.5 (4.5) | **8.4** / 64.9 (7.7) | **17.0** / 58.6 (3.4) | **18.3** / 72.9 (4.0) | **23.8** / 78.8 (3.3) | **59.5** / 134 (2.3) |
+| `Q8_0` | 4096 | **16.4** / 31.8 (1.9) | **23.0** / 48.7 (2.1) | **54.4** / 86.2 (1.6) | **85.9** / 170 (2.0) | **278** / 421 (1.5) | **1,088** / 1,409 (1.3) |
+| `Q4_K` | 4096 | **16.2** / 37.8 (2.3) | **27.8** / 50.7 (1.8) | **48.8** / 100 (2.1) | **93.1** / 180 (1.9) | **290** / 444 (1.5) | **1,168** / 1,427 (1.2) |
+| bfloat16 | 4096 | **26.0** / 44.5 (1.7) | **36.4** / 58.2 (1.6) | **46.4** / 78.9 (1.7) | **86.8** / 125 (1.4) | **286** / 332 (1.2) | **1,057** / 1,174 (1.1) |
+| NVFP4 | 4096 | **14.7** / 45.0 (3.0) | **23.8** / 106 (4.5) | **38.2** / 102 (2.7) | **81.4** / 242 (3.0) | **260** / 698 (2.7) | **1,021** / 2,360 (2.3) |
+| `Q8_0` | 2560 | **13.9** / 26.7 (1.9) | **18.5** / 34.4 (1.9) | **30.9** / 85.5 (2.8) | **54.9** / 128 (2.3) | **163** / 240 (1.5) | **554** / 751 (1.4) |
+| `Q4_K` | 2560 | **13.9** / 28.7 (2.1) | **20.0** / 35.0 (1.8) | **31.2** / 93.3 (3.0) | **60.5** / 138 (2.3) | **175** / 253 (1.4) | **598** / 774 (1.3) |
+| bfloat16 | 2560 | **18.8** / 31.9 (1.7) | **24.6** / 41.1 (1.7) | **29.3** / 55.7 (1.9) | **47.7** / 89.4 (1.9) | **143** / 216 (1.5) | **523** / 572 (1.1) |
+| NVFP4 | 2560 | **12.7** / 39.2 (3.1) | **19.1** / 89.6 (4.7) | **27.8** / 85.3 (3.1) | **53.1** / 149 (2.8) | **148** / 402 (2.7) | **529** / 1,216 (2.3) |
+| `Q8_0` | 1024 | **7.4** / 20.4 (2.8) | **8.7** / 23.9 (2.8) | **16.6** / 51.3 (3.1) | **20.0** / 67.1 (3.4) | **37.5** / 90.4 (2.4) | **100** / 193 (1.9) |
+| `Q4_K` | 1024 | **8.2** / 20.6 (2.5) | **10.6** / 25.3 (2.4) | **17.9** / 59.5 (3.3) | **20.9** / 77.1 (3.7) | **38.6** / 103 (2.7) | **118** / 206 (1.7) |
+| bfloat16 | 1024 | **8.2** / 21.3 (2.6) | **10.0** / 24.9 (2.5) | **16.1** / 37.0 (2.3) | **20.1** / 56.5 (2.8) | **35.9** / 72.2 (2.0) | **97.9** / 140 (1.4) |
+| NVFP4 | 1024 | **8.2** / 29.5 (3.6) | **11.4** / 62.5 (5.5) | **16.4** / 58.0 (3.5) | **19.5** / 79.9 (4.1) | **35.1** / 106 (3.0) | **94.8** / 237 (2.5) |
+| `Q8_0` | 576 | **5.0** / 19.7 (4.0) | **5.1** / 22.1 (4.3) | **13.8** / 79.9 (5.8) | **16.0** / 104 (6.5) | **24.0** / 106 (4.4) | **56.7** / 144 (2.5) |
+| `Q4_K` | 576 | **5.1** / 20.2 (3.9) | **7.5** / 24.0 (3.2) | **14.8** / 90.7 (6.1) | **18.1** / 113 (6.2) | **28.6** / 114 (4.0) | **69.7** / 166 (2.4) |
+| bfloat16 | 576 | **5.2** / 20.8 (4.0) | **6.4** / 23.6 (3.7) | **13.2** / 40.7 (3.1) | **15.3** / 52.0 (3.4) | **24.1** / 56.7 (2.4) | **50.0** / 84.5 (1.7) |
+| NVFP4 | 576 | **5.3** / 28.3 (5.3) | **7.1** / 64.9 (9.1) | **13.4** / 59.0 (4.4) | **15.7** / 72.9 (4.6) | **23.0** / 78.6 (3.4) | **53.9** / 135 (2.5) |
 
-- **One token: 1.6 to 4.5 times.** One dispatch where the steps take five, or two with norms of heads. Its threadgroups share out the rows of all three matrices, and
+- **One token: 1.7 to 5.3 times.** One dispatch where the steps take five, or two with norms of heads. Its threadgroups share out the rows of all three matrices, and
   the norm's factor comes after the products, so that they need not wait for the sum of squares. Each barrier less is worth 2 to 3.5 microseconds, whatever the
-  size of the model: at `h = 576` as much as a third to a half of the joined step, at `h = 4096` a tenth to a fifth.
-- To rotate in the same dispatch, a threadgroup takes rows half a head apart, whose sums it needs together. That second dispatch saved is worth 2.5 to 3 microseconds: `Q8_0` with
-  `h = 4096` takes 17.2 instead of 20.2. A norm of heads needs the whole head first, and so the second dispatch.
+  size of the model: at `h = 576` as much as two fifths to two thirds of the joined step, at `h = 4096` a tenth to a fifth.
+- To rotate in the same dispatch, a threadgroup takes rows half a head apart, whose sums it needs together. That second dispatch saved is worth about 2.5 microseconds: `Q8_0` with
+  `h = 4096` takes 16.7 instead of 19.1. A norm of heads needs the whole head first, and so the second dispatch.
 - With more than 2 to 5 tokens the norm has a dispatch of its own after all: each group of rows would norm all tokens again.
-- **Batches: 1.2 to 5.5 times, not all of it from joining.** `Q8_0` and `Q4_K` show what joining is worth, for their steps use the same rearranged weights: 1.2 to 1.5
-  times with large matrices from 256 tokens on, 1.7 to 4.2 times with small ones, which do not fill the GPU one after the other. bfloat16 also gains because activations become two
-  float16 numbers, where `dense-matmul/metal-tensor-ops` makes three bfloat16 numbers, and NVFP4 because its weights are rearranged at load, which no Metal kernel of `float-quant-matmul` does.
+- **Batches: 1.1 to 6.5 times, not all of it from joining.** `Q8_0` and `Q4_K` show what joining is worth, for their steps use the same rearranged weights: 1.2 to 1.5
+  times with large matrices from 256 tokens on, 1.7 to 4.4 times with small ones, which do not fill the GPU one after the other. With bfloat16, too, both sides
+  multiply alike, with two float16 numbers for an activation: 1.2 to 2.4 times at 256 tokens, but with large matrices only 9 to 11% at 1,024. NVFP4 gains more
+  because its weights are rearranged at load, which no Metal kernel of `float-quant-matmul` does.
+- **What a model fixes is compiled in**: widths, heads, epsilons, and into how many pieces a row is cut, so that the compiler knows how often loops run. The host makes a
+  pipeline for each number of pieces it needs, at most five.
+- **Tokens with a few activations more than 100,000 times as large as the rest take long.** If more than three quarters of the activations that a simdgroup splits, 128 for up to 4,096 columns,
+  are below 2^-17 of the token's largest, two float16 lose digits, which shows where the large ones meet only zeros. Plain float32 loops then multiply that token again. With
+  `h = 4096` and one such token among 16 to 256 the step takes 20 to 52% longer, and with nothing but such tokens 6 to 20 times as long.
 - The matrices are read again and again here, and the smaller ones stay in the GPU's cache.
 
 ## Sources

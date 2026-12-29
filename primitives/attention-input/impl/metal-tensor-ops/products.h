@@ -7,15 +7,36 @@
 #include <cstdint>
 #endif
 
-// Where a matrix has its sections, in bytes from its beginning. bfloat16 has only its rows, one behind the other.
+enum { Q8_0 = 8, Q4_K = 12, BF16 = 30, NVFP4 = 100 };  // the types of weights
+
+// Where a matrix has its sections, in bytes from its beginning, each at a multiple of 64, and `bytes` in all. bfloat16 has only its
+// rows, one behind the other.
 struct MatrixAt {
     uint64_t minima, larges, large_minima, codes, bytes;
     int32_t rows, columns;
-    float factor;  // of every weight: NVFP4's 1 / global
-    int32_t pad;
 };
+inline MatrixAt matrix_at(int type, int rows, int columns) {
+    MatrixAt at = {0, 0, 0, 0, 0, rows, columns};
+    const uint64_t strips = (rows + 15) / 16, k = columns, all = ~uint64_t(63);
+    if (type == BF16) {
+        at.bytes = rows * k * 2;
+    } else if (type == Q8_0) {
+        at.minima = at.larges = at.large_minima = at.codes = (rows * (k / 32) * 2 + 63) & all;
+        at.bytes = at.codes + rows * k;
+    } else {
+        const bool minima = type == Q4_K;
+        at.minima = (strips * (minima ? k / 32 * 12 : k) + 63) & all;  // behind the scales, which begin at 0
+        at.larges = at.minima + (minima ? (strips * (k / 32) * 12 + 63) & all : 0);
+        at.large_minima = at.larges + (minima ? (strips * (k / 256) * 32 + 63) & all : 0);
+        at.codes = at.large_minima + (minima ? (strips * (k / 256) * 32 + 63) & all : 0);
+        at.bytes = at.codes + strips * k * 8;
+    }
+    return at;
+}
 
 #ifndef __METAL_VERSION__
+// Bytes for the activations of `m` tokens, taken apart: see `Split`
+inline size_t split_bytes(size_t m, size_t stride) { return m * (stride + stride / 32 + 1) * 4; }
 // FOURS for `m` tokens, a few. By measurement; the number of registers decides.
 inline bool strips_in_fours(int type, int m, const MatrixAt& at) { return m <= 2 || (type == 100 && at.bytes >= size_t(1) << 23); }
 // Rows of a threadgroup for `m` tokens, a few: fewer make more threadgroups for the cores, more read the activations less often.
@@ -34,9 +55,9 @@ using namespace mpp::tensor_ops;
 
 // The loops over arrays of a thread: only unrolled ones are sure to keep them in registers.
 #define UNROLL _Pragma("clang loop unroll(full)")
+#define ROLLED _Pragma("clang loop unroll(disable)")  // over columns, whose number the compiler knows
 
 constant int TYPE [[function_constant(0)]];
-enum { Q8_0 = 8, Q4_K = 12, BF16 = 30, NVFP4 = 100 };
 constant bool FOURS [[function_constant(6)]];  // see `few_strips`
 constant bool ODD [[function_constant(7)]];    // an odd number of columns. Asked in the loop itself it takes up to 5 times as long
 
@@ -92,10 +113,10 @@ struct FourRows {
 };
 inline FourRows decode(uint4 q) {
     FourRows v;
-    if (TYPE == Q4_K) {  // 16 (code - 8), as signed bytes
-        const uint4 low = (q << 4 & 0xf0f0f0f0) ^ 0x80808080, high = (q & 0xf0f0f0f0) ^ 0x80808080;
+    if (TYPE == Q4_K) {
+        const uint4 low = q & 0x0f0f0f0f, high = q >> 4 & 0x0f0f0f0f;
         UNROLL
-        for (int r = 0; r < 4; ++r) v.d[r][0] = float4(as_type<char4>(low[r])), v.d[r][1] = float4(as_type<char4>(high[r]));
+        for (int r = 0; r < 4; ++r) v.d[r][0] = float4(as_type<uchar4>(low[r])), v.d[r][1] = float4(as_type<uchar4>(high[r]));
     } else {  // the upper byte of a float16 that is the number / 2^14
         const uint4 low = (q & 0x07070707) << 1 | (q & 0x08080808) << 4, high = (q >> 4 & 0x07070707) << 1 | (q & 0x80808080);
         UNROLL
@@ -110,16 +131,15 @@ inline FourRows decode(uint4 q) {
 struct FourScales {
     float4 scale, bias;
 };
-inline FourScales four_scales(device const uchar* w, constant MatrixAt& at, size_t strip, int four, int u) {
+inline FourScales four_scales(device const uchar* w, thread const MatrixAt& at, size_t strip, int four, int u) {
     FourScales s;
     s.bias = 0.0f;
     if (TYPE == NVFP4) {
         s.scale = float4(e4m3(((device const uchar4*)w)[(strip * (at.columns / 16) + u / 2) * 4 + four]));
     } else {
         const size_t group = (strip * (at.columns / 32) + u / 4) * 12, large = (strip * (at.columns / 256) + u / 32) * 4 + four;
-        const float4 scale = float4(four6(w + group, four)) * float4(((device const half4*)(w + at.larges))[large]);
-        const float4 minimum = float4(four6(w + at.minima + group, four)) * float4(((device const half4*)(w + at.large_minima))[large]);
-        s.scale = scale / 16.0f, s.bias = 8.0f * scale - minimum;
+        s.scale = float4(four6(w + group, four)) * float4(((device const half4*)(w + at.larges))[large]);
+        s.bias = -float4(four6(w + at.minima + group, four)) * float4(((device const half4*)(w + at.large_minima))[large]);
     }
     return s;
 }
@@ -128,7 +148,7 @@ inline FourScales four_scales(device const uchar* w, constant MatrixAt& at, size
 struct Sixteen {
     float4 v[4];
 };
-inline Sixteen decode_row(device const uchar* w, constant MatrixAt& at, size_t strip, int row, int j) {
+inline Sixteen decode_row(device const uchar* w, thread const MatrixAt& at, size_t strip, int row, int j) {
     Sixteen to;
     device const uint* word = (device const uint*)(w + at.codes + strip * at.columns * 8) + row;
     const uint a = word[j / 8 * 16], b = word[(j / 8 + 1) * 16];
@@ -149,9 +169,9 @@ inline Sixteen decode_row(device const uchar* w, constant MatrixAt& at, size_t s
 }
 
 // For each of COUNT groups of R rows its matrix, W, and its first row, r0, a multiple of R; x [M][columns]. NORMED: the activations are x * norm, and the
-// sums of x^2 are wanted too. Leaves the sums in `shares`, without at.factor, and what the simdgroups wrote is there to be read.
+// sums of x^2 are wanted too. Leaves the sums in `shares`, without the factor of the matrix, and what the simdgroups wrote is there to be read.
 template <int COUNT, int M, int R, int S, bool NORMED>
-inline void few_strips(device const uchar* const thread* W, constant MatrixAt& at, thread const int* r0, device const float* x, device const float* norm,
+inline void few_strips(device const uchar* const thread* W, thread const MatrixAt& at, thread const int* r0, device const float* x, device const float* norm,
                        threadgroup Shares<COUNT, M, R, S>& shares, int sg, int lane) {
     const int WIDE = FOURS ? R / 4 : R, SIDE = 32 / WIDE;  // lanes side by side at the rows, and at the columns
     const int per = FOURS ? 8 : 16, end = at.columns / per, mine = lane % WIDE * (FOURS ? 4 : 1);
@@ -163,6 +183,7 @@ inline void few_strips(device const uchar* const thread* W, constant MatrixAt& a
         UNROLL
         for (int w = 0; w < COUNT; ++w) sum[w][i] = 0.0f, one[w][i] = 0.0f;
     }
+    ROLLED
     for (int u = SIDE * sg + lane / WIDE; u < end; u += SIDE * S) {
         const int j = u * per;
         if (FOURS) {
@@ -236,7 +257,7 @@ inline void few_strips(device const uchar* const thread* W, constant MatrixAt& a
 
 // The same of Q8_0; R is 1, 2 or 4. Behind the last row it is read again.
 template <int COUNT, int M, int R, int S, bool NORMED>
-inline void few_rows(device const uchar* const thread* W, constant MatrixAt& at, thread const int* r0, device const float* x, device const float* norm,
+inline void few_rows(device const uchar* const thread* W, thread const MatrixAt& at, thread const int* r0, device const float* x, device const float* norm,
                      threadgroup Shares<COUNT, M, 4, S>& shares, int sg, int lane) {
     float s[R][COUNT][M], squares[M];
     UNROLL
@@ -248,6 +269,7 @@ inline void few_rows(device const uchar* const thread* W, constant MatrixAt& at,
             for (int w = 0; w < COUNT; ++w) s[r][w][i] = 0.0f;
     }
     const size_t k = at.columns;
+    ROLLED
     for (int j = 256 * sg + 8 * lane; j < at.columns; j += 256 * S) {
         const float4 n0 = NORMED ? load4(norm + j) : 1.0f, n1 = NORMED ? load4(norm + j + 4) : 1.0f;
         // Up to 2 tokens the activations fit in the registers for all rows, and else the weights for all tokens
@@ -311,7 +333,7 @@ inline void few_rows(device const uchar* const thread* W, constant MatrixAt& at,
 
 // Of bfloat16 one row a group; every lane gets the sums.
 template <int COUNT, int M, bool NORMED>
-inline void few_bf16(device const uchar* const thread* W, constant MatrixAt& at, thread const int* row, device const float* x, device const float* norm,
+inline void few_bf16(device const uchar* const thread* W, thread const MatrixAt& at, thread const int* row, device const float* x, device const float* norm,
                      int lane, thread float (&sum)[COUNT][M], thread float (&squares)[M]) {
     const int k = at.columns, units = k / 32;
     UNROLL
@@ -320,8 +342,10 @@ inline void few_bf16(device const uchar* const thread* W, constant MatrixAt& at,
         UNROLL
         for (int w = 0; w < COUNT; ++w) sum[w][i] = 0.0f;
     }
+    // All 32 columns in one iteration take up to 7 times as long with 6 tokens
+    ROLLED
     for (int u = lane; u < units; u += 32)
-        UNROLL
+        _Pragma("clang loop unroll_count(M == 1 ? 4 : 2)")
         for (int q = 0; q < 4; ++q) {
             const int j = u * 32 + q * 8;
             float4 w[COUNT][2];
@@ -369,8 +393,8 @@ inline void few_bf16(device const uchar* const thread* W, constant MatrixAt& at,
 //
 // G simdgroups decode 32 rows by C columns together into threadgroup memory, and each multiplies them with T tokens. A weight is a
 // number that float16 holds exactly: a code, NVFP4's with its scale, Q4_K's less a whole number near its minimum and times its
-// small scale; the other scales, and what is left of the minimum, come after the product. bfloat16 is copied as it is. An
-// activation is the sum of two float16, which hold float32's digits: see `split4`.
+// small scale; the other scales, and what is left of the minimum, come after the product. bfloat16 is copied as it is, or with
+// G = 1 read where it lies. An activation is the sum of two float16, which hold float32's digits: see `split4`.
 
 typedef dextents<int, 2> Size;
 typedef array<int, 2> Stride;
@@ -383,9 +407,51 @@ struct TileMemory {
     float of_token[G][C / 32][T];  // that sum
 };
 
+// Activations taken apart, `stride` numbers a token: 2^-e times an activation is the sum of two halves. Where that is not accurate
+// enough, `again` of the token is 2^-e, and else 0; then the products are made with `whole` times `norm`, if there is one.
+struct Split {
+    device half* halves;  // [2][m][stride]
+    device float* sums;   // [m][stride / 32], Q4_K only: of 32 activations times 2^-e
+    device float* again;  // [m]
+    size_t plane;
+    int stride;
+    device const float* whole;  // [m][columns]
+    device const float* norm;   // [columns]
+    Split(device half* at, int m, int stride_, device const float* whole_ = nullptr, device const float* norm_ = nullptr)
+        : halves(at), plane(size_t(m) * stride_), stride(stride_), whole(whole_), norm(norm_) {
+        sums = (device float*)(at + 2 * plane);
+        again = sums + size_t(m) * (stride / 32);
+    }
+};
+
+// The exponent e for a token whose largest activation is `peak`: 2^13 <= 2^-e * peak < 2^14. Then two float16 are as close to an
+// activation as a float32 is, down to 2^-16 of the largest, and closer than 2^-38 of the largest below that.
+inline int exponent_of(float peak) { return peak > 0.0f ? max(int(as_type<uint>(peak) >> 23) - 127 - 13, -126) : 0; }
+
+// 4 activations of a token, already times 2^-e, a lane each four in order. Returns how many are not 0, and how many of these are
+// so small that they lose digits.
+inline float2 split4(float4 v, thread const Split& to, size_t token, int j) {
+    const half4 first = half4(v);
+    const size_t at = token * to.stride + j;
+    *(device packed_half4*)(to.halves + at) = first;
+    *(device packed_half4*)(to.halves + to.plane + at) = half4(v - float4(first));  // the difference is exact
+    if (TYPE == Q4_K) {
+        float s = quad_sum(dot(v, 1.0f));
+        s += simd_shuffle_xor(s, ushort(4));
+        if (j % 32 == 0) to.sums[token * (to.stride / 32) + j / 32] = s;
+    }
+    return float2(dot(float4(v != 0.0f), 1.0f), dot(float4(v != 0.0f && abs(v) < 0x1p-4f), 1.0f));
+}
+// `count`: the sums of these over a simdgroup's columns. If most are that small, the few large ones may meet nothing but zeros.
+// `again` must be 0 before.
+inline void check(float2 count, thread const Split& to, size_t token, int e, int lane) {
+    count = simd_sum(count);
+    if (lane == 0 && count.y * 4 > count.x * 3) atomic_store_explicit((device atomic_float*)(to.again + token), power(-e), memory_order_relaxed);
+}
+
 // 16 columns of row r, from column j on, of which `at` has some
 template <typename E>
-inline void decode16(device const uchar* w, constant MatrixAt& at, int r, int j, threadgroup vec<E, 4>* to, threadgroup float* scale,
+inline void decode16(device const uchar* w, thread const MatrixAt& at, int r, int j, threadgroup vec<E, 4>* to, threadgroup float* scale,
                      threadgroup float* rest) {
     if constexpr (is_same_v<E, bfloat>) {
         device const ushort* from = (device const ushort*)w + size_t(r) * at.columns + j;
@@ -427,46 +493,86 @@ inline void decode16(device const uchar* w, constant MatrixAt& at, int r, int j,
     }
 }
 
-// Rows r0 .. r0 + 31 by columns begin .. end - 1; `begin` is a multiple of C. x has `stride` numbers a token; x, and for Q4_K x_sums of each 32 columns, begin at
-// the simdgroup's first token; the second halves of the activations lie `plane` behind the first ones, or there are none.
-// done(token, row, sum) is called for each result, by the lane that has it; the sum is without at.factor.
-template <typename E, typename X, int G, int T, int C, bool TWO, typename Done>
-inline void tile(threadgroup TileMemory<E, G, T, C>& memory, device const uchar* W, constant MatrixAt& at, int r0, int begin, int end,
-                 int tokens, device X* x, int stride, device const float* x_sums, size_t plane, int sg, int lane, Done done) {
+// The products of rows r0 .. r0 + 31 with one token's whole activations, columns begin .. end - 1: a row a lane, not fast
+template <typename E, typename Done>
+inline void whole_rows(device const uchar* W, thread const MatrixAt& at, int r0, int begin, int end, int token, thread const Split& split, int lane, Done done) {
+    device const float* const x = split.whole + size_t(token) * at.columns;
+    const int r = r0 + lane;
+    if (r >= at.rows) return;
+    float4 sum = 0.0f;
+    int j = begin;
+    for (; j + 16 <= end; j += 16) {
+        Sixteen w;
+        float scale = 1.0f;
+        if constexpr (is_same_v<E, bfloat>) {
+            device const packed_ushort4* from = (device const packed_ushort4*)((device const ushort*)W + size_t(r) * at.columns + j);
+            UNROLL
+            for (int c = 0; c < 4; ++c) w.v[c] = as_type<float4>(uint4(ushort4(from[c])) << 16);
+        } else if (TYPE == Q8_0) {
+            const uint4 q = *(device const uint4*)(W + at.codes + size_t(r) * at.columns + j);
+            UNROLL
+            for (int c = 0; c < 4; ++c) w.v[c] = float4(as_type<char4>(q[c]));
+            scale = ((device const half*)W)[size_t(r) * (at.columns / 32) + j / 32];
+        } else {
+            w = decode_row(W, at, r / 16, r % 16, j);
+        }
+        UNROLL
+        for (int c = 0; c < 4; ++c) sum += w.v[c] * scale * load4(x + j + 4 * c) * (split.norm ? load4(split.norm + j + 4 * c) : 1.0f);
+    }
+    if (is_same_v<E, bfloat>)
+        for (; j < end; ++j) sum.x += as_type<float>(uint(((device const ushort*)W)[size_t(r) * at.columns + j]) << 16) * x[j] * (split.norm ? split.norm[j] : 1.0f);
+    done(token, r, dot(sum, 1.0f) * split.again[token]);
+}
+
+// Rows r0 .. r0 + 31 by columns begin .. end - 1, for `tokens` tokens from t0 on; `begin` is a multiple of C. X: half for the two
+// halves of `split`, or bfloat for an array of that in its place. done(token, row, sum) is called once for each result, by the lane
+// that has it; the sum is without the factor of the matrix and times the token's 2^-e.
+template <typename E, typename X, int G, int T, int C, typename Done>
+inline void tile(threadgroup TileMemory<E, G, T, C>& memory, device const uchar* W, thread const MatrixAt& at, int r0, int begin, int end, int t0,
+                 int tokens, thread const Split& split, int sg, int lane, Done done) {
+    constexpr bool TWO = is_same_v<X, half>, PLACE = is_same_v<E, bfloat> && G == 1;
     typedef tensor<device X, Size, tensor_inline> Left;
-    typedef tensor<threadgroup E, Size, tensor_inline> Right;
+    typedef conditional_t<PLACE, device E*, threadgroup E*> Weights;
+    typedef conditional_t<PLACE, tensor<device E, Size, tensor_inline>, tensor<threadgroup E, Size, tensor_inline>> Right;
     constexpr auto shape = matmul2d_descriptor(T, 32, int(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<shape, execution_simdgroup> product;
     auto sums = product.template get_destination_cooperative_tensor<Left, Right, float>();
-    const int rows = min(32, at.rows - r0), width = TYPE == Q8_0 ? 32 : C;
+    const int rows = min(32, at.rows - r0), step = PLACE ? 2 * C : C, width = TYPE == Q8_0 ? 32 : step;
+    device X* const x = (device X*)split.halves + size_t(t0) * split.stride;
+    // A bit for each token to be done again. Read in the last loop instead, this took up to a fifth of the time of small matrices
+    const uint again = TWO ? simd_or(lane < tokens && split.again[t0 + lane] != 0.0f ? 1u << lane : 0u) : 0;
     float total[T];
     UNROLL
     for (int i = 0; i < T; ++i) total[i] = 0.0f;
 #define BARRIER                                                 \
     if (G > 1) threadgroup_barrier(mem_flags::mem_threadgroup); \
-    else simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (int j0 = begin; j0 < end; j0 += C) {
-        const int columns = min(C, end - j0);
-        if (lane < rows)
+    else if (!PLACE) simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int j0 = begin; j0 < end; j0 += step) {
+        const int columns = min(step, end - j0);
+        if (!PLACE && lane < rows)
             UNROLL
             for (int u = sg; u < C / 16; u += G)
                 if (16 * u < columns)
                     decode16<E>(W, at, r0 + lane, j0 + 16 * u, memory.weights[lane] + 4 * u, &memory.of_row[TYPE == Q8_0 ? u / 2 : 0][lane], &memory.rests[u / 2][lane]);
-        if (TYPE == Q4_K && lane < tokens)
+        if (TYPE == Q4_K && lane < tokens) {
             UNROLL
             for (int i = 0; i < C / 32; ++i)
-                if (32 * i < columns) memory.of_token[sg][i][lane] = x_sums[lane * size_t(at.columns / 32) + j0 / 32 + i];
+                if (32 * i < columns) memory.of_token[sg][i][lane] = split.sums[(t0 + lane) * size_t(split.stride / 32) + j0 / 32 + i];
+        }
         BARRIER
         if (tokens > 0) {
             for (int c = 0; c < columns; c += width) {
                 const Size size(min(width, columns - c), tokens);
-                Right right((threadgroup E*)memory.weights + c, Size(size.extent(0), rows), Stride({1, C}));
+                Weights w;
+                if constexpr (PLACE) w = (device E*)W + size_t(r0) * at.columns + j0 + c;
+                else w = (threadgroup E*)memory.weights + c;
+                Right right(w, Size(size.extent(0), rows), Stride({1, PLACE ? at.columns : C}));
                 UNROLL
                 for (ushort i = 0; i < T; ++i) sums[i] = 0.0f;
-                Left first(x + j0 + c, size, Stride({1, stride}));
+                Left first(x + j0 + c, size, Stride({1, split.stride}));
                 product.run(first, right, sums);
                 if (TWO) {
-                    Left second(x + plane + j0 + c, size, Stride({1, stride}));
+                    Left second(x + split.plane + j0 + c, size, Stride({1, split.stride}));
                     product.run(second, right, sums);
                 }
                 UNROLL
@@ -492,22 +598,12 @@ inline void tile(threadgroup TileMemory<E, G, T, C>& memory, device const uchar*
     UNROLL
     for (ushort i = 0; i < T; ++i) {
         const auto place = sums.get_multidimensional_index(i);
-        if (int(place[0]) < rows && int(place[1]) < tokens) done(int(place[1]), r0 + int(place[0]), total[i]);
+        const int token = place[1];
+        // Only one of the two may be done: the result may replace what `done` adds to it
+        if (int(place[0]) < rows && token < tokens && !(again >> token & 1)) done(t0 + token, r0 + int(place[0]), total[i]);
     }
-}
-
-// The exponent e for a token whose largest activation is `peak`: 2^13 <= 2^-e * peak < 2^14. Then two float16 are as close to an
-// activation as a float32 is, down to 2^-16 of the largest, and closer than 2^-38 of the largest below that.
-inline int exponent_of(float peak) { return peak > 0.0f ? max(int(as_type<uint>(peak) >> 23) - 127 - 13, -126) : 0; }
-
-// 4 activations of a token, already times 2^-e, a lane each four in order: writes the two halves, and for Q4_K the sum of 32.
-inline void split4(float4 v, device half* out, size_t plane, device float* sums, int j) {
-    const half4 first = half4(v);
-    *(device packed_half4*)(out + j) = first;
-    *(device packed_half4*)(out + plane + j) = half4(v - float4(first));  // the difference is exact
-    if (TYPE != Q4_K) return;
-    float s = quad_sum(dot(v, 1.0f));
-    s += simd_shuffle_xor(s, ushort(4));
-    if (j % 32 == 0) sums[j / 32] = s;
+    if (again == 0) return;
+    for (int i = 0; i < tokens; ++i)
+        if (again >> i & 1) whole_rows<E>(W, at, r0, begin, end, t0 + i, split, lane, done);
 }
 #endif

@@ -76,14 +76,15 @@ inline uint32_t by_four(const Device& d) { return d.properties.vendorID == 0x10d
 
 struct Tiles {
     uint32_t k, m, high, wide, splits;  // high, wide: rows and tokens of a workgroup
-    Buffer parts, scales;               // what split.glsl writes
-    std::vector<std::unique_ptr<Buffer>> sums;  // of each matrix [splits][m][rows]
+    Buffer parts, scales, taken;        // what split.glsl writes
+    std::vector<std::unique_ptr<Buffer>> sums;  // of each matrix [splits + 1][m][rows], the last of taken.comp
+    std::unique_ptr<Pipeline> rest;
     std::vector<const Matrix*> matrices;
     std::vector<std::unique_ptr<Pipeline>> tile;  // for each matrix
 
     // `depth`: matrix_depth(). The choices are measured on an RTX 4070 and a Radeon 8060S: NVIDIA gains from tall tiles, and on AMD's GPUs tiles
     // with more shared memory do not run side by side.
-    Tiles(const Device& d, uint32_t type, uint32_t depth, Code code, std::vector<const Matrix*> w, uint32_t k_, uint32_t m_, bool rounded) : k(k_), m(m_), matrices(std::move(w)) {
+    Tiles(const Device& d, uint32_t type, uint32_t depth, Code code, Code taken_code, std::vector<const Matrix*> w, uint32_t k_, uint32_t m_, bool rounded) : k(k_), m(m_), matrices(std::move(w)) {
         const bool nvidia = d.properties.vendorID == 0x10de, codes = type == Q8_0 || type == Q4_K;
         uint32_t groups = m <= 16 ? 1 : 2, across = m <= 32 ? 1 : 2, up = nvidia && m > 32 ? 4 : 2, most = 128, shared;
         std::vector<uint32_t> constants;
@@ -116,6 +117,9 @@ struct Tiles {
             }
             parts.alloc(d, blocks * divide_up(k, 128) * 4096 * (rounded ? 1 : 2)), scales.alloc(d, blocks * divide_up(k, 128) * 64);
         }
+        const size_t chunks = divide_up(k, 256);
+        taken.alloc(d, (blocks * (1 + chunks) + 16 + blocks * chunks * (128 + 4096)) * 4);
+        rest = pipeline(d, taken_code, 48, {}, 0);
         wide = 16 * groups * across;
         uint32_t tiles = 0;
         for (const Matrix* w : matrices) tiles += divide_up(w->rows, high) * divide_up(m, wide);
@@ -125,15 +129,21 @@ struct Tiles {
             while (divide_up(k, 256) % splits) ++splits;  // equal shares
         for (const Matrix* w : matrices) {
             sums.push_back(std::make_unique<Buffer>());
-            sums.back()->alloc(d, size_t(splits) * m * w->rows * 4);
+            sums.back()->alloc(d, size_t(splits + 1) * m * w->rows * 4);
             tile.push_back(pipeline(d, code, 12, constants, shared, {&w->W, w->scale.buffer ? &w->scale : &w->W, &parts, &scales, sums.back().get()}));
         }
     }
-    // The products with all matrices, which need no barrier between them.
-    void record(VkCommandBuffer cb) const {
+    // The products with all matrices, which need no barrier between them. `call`: what split.glsl got, another number each time, not 0xffffffff.
+    void record(VkCommandBuffer cb, uint32_t call) const {
         for (size_t i = 0; i < matrices.size(); ++i) {
             const uint32_t push[3] = {matrices[i]->rows, k, m};
             tile[i]->dispatch(cb, push, sizeof push, divide_up(push[0], high), divide_up(m, wide), splits);
+        }
+        // Last: before the tiles it made some of them up to 20% slower, though it had nothing to do.
+        for (size_t i = 0; i < matrices.size(); ++i) {
+            const Matrix& w = *matrices[i];
+            const struct { VkDeviceAddress W, S, taken, y; uint32_t n, k, m, call; } push{w.W.address, w.scale.address, taken.address, sums[i]->address + size_t(splits) * m * w.rows * 4, w.rows, k, m, call};
+            rest->dispatch(cb, &push, 48, divide_up(w.rows, 256), divide_up(m, 16));
         }
     }
 };
