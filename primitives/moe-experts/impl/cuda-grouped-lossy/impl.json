@@ -20,7 +20,8 @@
     "experts": {
       "why": "x and the gated activations are rounded to 8 bits, each 32 columns by their largest magnitude",
       "limit": {"y": 0.08},
-      "median_limit": 0.08
+      "median_limit": 0.08,
+      "except": {"idle": "beside a huge activation the others of its 32 columns are lost", "huge": "the same"}
     }
   }
 }

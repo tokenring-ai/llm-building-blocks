@@ -21,7 +21,7 @@ struct State {
     MoeFormat in, out;  // of gate and up, of down
     bool f16;
     std::vector<id<MTLBuffer>> bound;  // from binding 1 on
-    id<MTLComputePipelineState> peak, split_x, split_f, gate_up, down, group, tiles, combine;
+    id<MTLComputePipelineState> peak, split_x, split_f, gate_up[2], down[2], group, tiles, combine;
 
     // The library needs macOS 26.2, so look at the machine before loading it.
     static int checked(int index) {
@@ -65,32 +65,36 @@ struct State {
                  device.alloc(size_t(m) * h * 4),
                  device.alloc(pairs * ffn * 4),
                  scratch(splits, moe_split_bytes(a.few ? m : pairs, h, in, f16)),
-                 scratch(splits, (a.few ? m : pairs) * 4),
+                 scratch(splits, moe_row_bytes(a.few ? m : pairs, h)),
                  scratch(splits, moe_split_bytes(pairs, ffn, out, f16)),
-                 scratch(splits, pairs * 4),
+                 scratch(splits, moe_row_bytes(pairs, ffn)),
                  scratch(!a.few, pairs * h * 4),
                  scratch(!a.few, pairs * 4),
                  scratch(!a.few, pairs * 4),
                  scratch(!a.few, size_t(n) * 8),
                  scratch(!a.few, moe_tiles_most(a) * 16),
                  device.alloc(sizeof(MoeGrids)),
-                 scratch(!a.few, size_t(m) * 4)};  // the last one: exponents of x by token
+                 scratch(!a.few, size_t(m) * sizeof(MoeRow))};  // the last one: of x by token
 
-        const auto pipeline = [&](const std::string& name, const MoeFormat& f, bool gather = false) {
+        const auto pipeline = [&](const std::string& name, const MoeFormat& f, bool gather = false, bool apart = true) {
             MTLFunctionConstantValues* v = [MTLFunctionConstantValues new];
             const int ints[][2] = {{0, f.bits}, {1, f.code}, {3, f.scale}, {4, f.offset}, {5, f.large}, {6, f.step}, {7, f.sums}};
             for (const auto& i : ints) [v setConstantValue:&i[1] type:MTLDataTypeInt atIndex:i[0]];
             const bool flags[] = {f16, limit > 0, gather};
             [v setConstantValue:&f.is_signed type:MTLDataTypeBool atIndex:2];
             for (int i = 0; i < 3; ++i) [v setConstantValue:&flags[i] type:MTLDataTypeBool atIndex:8 + i];
+            apart = apart && f.large_apart;
+            [v setConstantValue:&apart type:MTLDataTypeBool atIndex:11];
             const id<MTLComputePipelineState> made = device.pipeline(name.c_str(), v);
             if (made.staticThreadgroupMemoryLength > device.device.maxThreadgroupMemoryLength) throw lbb::Unavailable("not enough threadgroup memory");
             if (made.threadExecutionWidth != 32) throw lbb::Unavailable("needs simdgroups of 32 threads");
             return made;
         };
         const std::string kind = a.few ? "moe_pick_" : "moe_tile_", rows = a.few ? "_" + std::to_string(a.pick_rows) : "";
-        gate_up = pipeline(kind + "gate_up" + rows, in);
-        down = pipeline(kind + "down" + rows, out);
+        for (int i = 0; i < (!a.few && in.large_apart ? 2 : 1); ++i) {
+            gate_up[i] = pipeline(kind + "gate_up" + rows, in, false, i == 1);
+            down[i] = pipeline(kind + "down" + rows, out, false, i == 1);
+        }
         if (splits) peak = pipeline("moe_peak", in), split_x = pipeline("moe_split", in, !a.few), split_f = pipeline("moe_split", out);
         if (!a.few) group = pipeline("moe_group", in), tiles = pipeline("moe_tiles", in), combine = pipeline("moe_combine", in);
     }
@@ -137,14 +141,16 @@ struct State {
                 [enc setComputePipelineState:kernel];
                 [enc dispatchThreadgroups:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             };
-            const auto dispatch_tiles = [&](id<MTLComputePipelineState> kernel, size_t offset) {
-                [enc setComputePipelineState:kernel];
-                [enc dispatchThreadgroupsWithIndirectBuffer:bound[17] indirectBufferOffset:offset
-                    threadsPerThreadgroup:MTLSizeMake(32 * MOE_TOGETHER, 1, 1)];
+            const auto dispatch_tiles = [&](const id<MTLComputePipelineState>* kernels, int of) {
+                for (int i = 0; i < 2 && kernels[i]; ++i) {
+                    [enc setComputePipelineState:kernels[i]];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:bound[17] indirectBufferOffset:(2 * of + i) * sizeof(uint32_t[3])
+                        threadsPerThreadgroup:MTLSizeMake(32 * MOE_TOGETHER, 1, 1)];
+                }
             };
-            // `rows` rows of float32 activations, bound at `from`, to `count` rows of float16 at `to` and exponents behind it
+            // `rows` rows of float32 activations, bound at `from`, to `count` rows of float16 at `to` and MoeRow behind it
             const auto split = [&](id<MTLComputePipelineState> kernel, int from, size_t rows, int columns, int to, size_t count) {
-                const MoeSplit s = {int(count), columns};
+                const MoeSplit s = {int(count), columns, from == 8};
                 [enc setBytes:&s length:sizeof s atIndex:19];
                 [enc setBuffer:bound[from - 1] offset:0 atIndex:20];
                 [enc setBuffer:to == 9 && !a.few ? bound[18] : bound[to] offset:0 atIndex:21];
@@ -156,17 +162,17 @@ struct State {
             const size_t pairs = size_t(a.m) * a.k;
             if (a.few) {
                 if (f16) split(split_x, 6, a.m, a.h, 9, a.m);
-                dispatch(gate_up, (a.ffn + a.pick_rows - 1) / a.pick_rows, pairs, 128);
+                dispatch(gate_up[0], (a.ffn + a.pick_rows - 1) / a.pick_rows, pairs, 128);
                 if (f16) split(split_f, 8, pairs, a.ffn, 11, pairs);
-                dispatch(down, (a.h + a.pick_rows - 1) / a.pick_rows, a.m, 128);
+                dispatch(down[0], (a.h + a.pick_rows - 1) / a.pick_rows, a.m, 128);
                 return;
             }
             dispatch(group, a.n, 1, 32);
             dispatch(tiles, 1, 1, 32);
             split(split_x, 6, a.m, a.h, 9, pairs);
-            dispatch_tiles(gate_up, offsetof(MoeGrids, gate_up));
+            dispatch_tiles(gate_up, 0);
             split(split_f, 8, pairs, a.ffn, 11, pairs);
-            dispatch_tiles(down, offsetof(MoeGrids, down));
+            dispatch_tiles(down, 1);
             [enc setComputePipelineState:combine];
             [enc dispatchThreads:MTLSizeMake(a.h, a.m, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         });

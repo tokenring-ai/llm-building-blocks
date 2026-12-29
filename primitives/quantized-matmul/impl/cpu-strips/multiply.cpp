@@ -73,12 +73,33 @@ VNNI INLINE float largest(__m512 a, __m512 b) { return _mm512_reduce_max_ps(_mm5
 template <Rounding R>
 constexpr int DIGITS_OF = R == MUL ? 4 : R == Q8X2 ? 2 : 1;
 
-// 32 columns for all operations but Q8 of the formats of 256 columns, whose scale they all share: see `round256`.
+// The few activations of 32 beside which the others would lose digits: 0 in `v` then, and `add_large` multiplies them. While more than half of
+// those that are not 0 are less than a 128th of the largest, it is taken out with what is close to it. (With 29 bits, a 128th still has 22.)
+// Only if no more than 4 reach a 32nd of the largest: beside numbers that are nearly nothing the ordinary ones are no outliers.
+// Returns which ones, one bit each, and the largest of the others in `peak`.
+VNNI INLINE uint32_t take_large(__m512 (&v)[2], float& peak) {
+    uint32_t taken = 0;
+    while (true) {
+        const __m512 a[2] = {_mm512_abs_ps(v[0]), _mm512_abs_ps(v[1])}, zero = _mm512_setzero_ps(), small = _mm512_set1_ps(peak * 0x1p-7f);
+        const uint32_t some = _cvtmask16_u32(_mm512_cmp_ps_mask(a[0], zero, _CMP_GT_OQ)) | _cvtmask16_u32(_mm512_cmp_ps_mask(a[1], zero, _CMP_GT_OQ)) << 16;
+        const uint32_t less = _cvtmask16_u32(_mm512_cmp_ps_mask(a[0], small, _CMP_LT_OQ)) | _cvtmask16_u32(_mm512_cmp_ps_mask(a[1], small, _CMP_LT_OQ)) << 16;
+        if (__builtin_expect(2 * __builtin_popcount(some & less) <= __builtin_popcount(some), 1)) return taken;
+        const __m512 near = _mm512_set1_ps(peak * 0x1p-5f), close = _mm512_set1_ps(peak * 0.125f);
+        const int beside = __builtin_popcount(_cvtmask16_u32(_mm512_cmp_ps_mask(a[0], near, _CMP_GE_OQ)) | _cvtmask16_u32(_mm512_cmp_ps_mask(a[1], near, _CMP_GE_OQ)) << 16);
+        if (beside > 4) return taken;
+        const __mmask16 these[2] = {_mm512_cmp_ps_mask(a[0], close, _CMP_GE_OQ), _mm512_cmp_ps_mask(a[1], close, _CMP_GE_OQ)};
+        for (int h = 0; h < 2; ++h) v[h] = _mm512_mask_mov_ps(v[h], these[h], zero), taken |= _cvtmask16_u32(these[h]) << 16 * h;
+        peak = largest(v[0], v[1]);
+    }
+}
+
+// 32 columns for all operations but Q8 of the formats of 256 columns, whose scale they all share: see `round256`. Returns which columns are not in it: `take_large`.
 template <Type T, Rounding R>
-VNNI INLINE void round32(const float* x, int8_t* q, Token& to) {
+VNNI INLINE uint32_t round32(const float* x, int8_t* q, Token& to) {
     constexpr int DIGITS = DIGITS_OF<R>;
-    const __m512 v[2] = {_mm512_loadu_ps(x), _mm512_loadu_ps(x + 16)};
-    const float peak = largest(v[0], v[1]);
+    __m512 v[2] = {_mm512_loadu_ps(x), _mm512_loadu_ps(x + 16)};
+    float peak = largest(v[0], v[1]);
+    const uint32_t taken = R == MUL ? take_large(v, peak) : 0;
     int half[2][DIGITS];
     float scale;
     if constexpr (R == MUL) {
@@ -130,6 +151,7 @@ VNNI INLINE void round32(const float* x, int8_t* q, Token& to) {
         }
     }
     finish<T, DIGITS>(to, half, scale);
+    return taken;
 }
 
 // Q8_K's rounding: a scale from the first of the largest of 256 columns, with its sign; halves to even.
@@ -154,8 +176,10 @@ VNNI INLINE void round256(const float* x, float inverse, int8_t* q, Token& to) {
     finish<T, 1>(to, half, inverse != 0 ? 1.f / inverse : 0.f);
 }
 
+// taken [blocks][tokens]: for MUL, which columns are not in the digits. Returns whether there are any.
 template <Type T, Rounding R>
-VNNI void round_all(const float* x, int m, int k, int8_t* q, Token* to) {
+VNNI bool round_all(const float* x, int m, int k, int8_t* q, Token* to, uint32_t* taken) {
+    uint32_t any = 0;
     constexpr int DIGITS = DIGITS_OF<R>;
     for (int t = 0; t < m; ++t, x += k) {
         float inverse = 0;
@@ -166,10 +190,12 @@ VNNI void round_all(const float* x, int m, int k, int8_t* q, Token* to) {
                 if (b % 8 == 0) inverse = inverse256(x + b * BLOCK);
                 round256<T>(x + b * BLOCK, inverse, line, token);
             } else {
-                round32<T, R>(x + b * BLOCK, line, token);
+                const uint32_t these = round32<T, R>(x + b * BLOCK, line, token);
+                if constexpr (R == MUL) any |= these, taken[size_t(b) * m + t] = these;
             }
         }
     }
+    return any != 0;
 }
 
 // ---- A strip's scales
@@ -581,6 +607,46 @@ AMX void by_tiles(const Matrix& w, const Digits& x, float* y, size_t ldy) {
     _tile_release();
 }
 
+// ---- Activations that are not in the digits
+
+// Adds their products to y, in float32. x: [m][w.k].
+template <Type T>
+VNNI void add_large(const Matrix& w, const float* x, int m, const uint32_t* taken, float* y, size_t ldy) {
+    using F = Format<T>;
+    const int blocks = w.k / BLOCK;
+    for (int b = 0; b < blocks; ++b) {
+        const uint32_t* of = taken + size_t(b) * m;
+        uint32_t any = 0;
+        for (int t = 0; t < m; ++t) any |= of[t];
+        if (!any) continue;
+        for (int s = 0; s < w.strips(); ++s) {
+            const Strip at = w.strip<T>(s);
+            const __mmask16 rows = __mmask16((1u << least(ROWS, w.n - s * ROWS)) - 1);
+            Scales<T> scales;
+            const uint8_t* small = at.scales + size_t(b) * F::SCALE_BYTES;
+            if constexpr (F::SUPER) scales.load256(at.whole + size_t(b / 8) * F::WHOLE_BYTES);
+            scales.load(small);
+            for (int h = 0; h < 2; ++h) {
+                if (!(any >> STEP * h & 0xffff)) continue;
+                const Codes c = unpack<T>(at.codes + size_t(2 * b + h) * F::STEP_BYTES);
+                for (uint32_t left = any >> STEP * h & 0xffff; left; left &= left - 1) {
+                    const int j = __builtin_ctz(left), column = b * BLOCK + h * STEP + j;
+                    const __m512i code = _mm512_and_si512(_mm512_srl_epi32(c.q[j / 4], _mm_cvtsi32_si128(j % 4 * 8)), _mm512_set1_epi32(255));
+                    __m512i whole = _mm512_sub_epi32(code, _mm512_set1_epi32(F::ZERO));
+                    if constexpr (F::BY16) whole = _mm512_mullo_epi32(whole, small16<T>(small, h));
+                    __m512 weight = _mm512_mul_ps(_mm512_cvtepi32_ps(whole), scales.scale);
+                    if constexpr (F::MINIMUM || F::BIAS) weight = _mm512_add_ps(weight, scales.offset[F::BY16 ? h : 0]);
+                    for (int t = 0; t < m; ++t) {
+                        if (!(of[t] >> (STEP * h + j) & 1)) continue;
+                        float* to = y + t * ldy + s * ROWS;
+                        _mm512_mask_storeu_ps(to, rows, _mm512_fmadd_ps(weight, _mm512_set1_ps(x[size_t(t) * w.k + column]), _mm512_maskz_loadu_ps(rows, to)));
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---- All of it
 
 // Tokens at once: as many as fill whole tiles, but no small rest at the end. Of long rows fewer, so that the digits stay in the L2
@@ -596,10 +662,13 @@ void run(const Matrix& w, const float* x, int m, float* y, size_t ldy, void* scr
         const int count = parts == 1 ? m - t : least(most, ((m - t + parts - 1) / parts + 15) & ~15);
         auto* tokens = static_cast<Token*>(scratch);
         auto* q = reinterpret_cast<int8_t*>(tokens + size_t(w.k / BLOCK) * count);
-        round_all<T, R>(x + size_t(t) * w.k, count, w.k, q, tokens);
+        auto* taken = reinterpret_cast<uint32_t*>(q + (size_t(w.k / BLOCK) * count * DIGITS + 16) * BLOCK);
+        const bool large = round_all<T, R>(x + size_t(t) * w.k, count, w.k, q, tokens, taken);
         const Digits all{q, tokens, count};
         if (amx && count * DIGITS >= TILES_FROM<T>) by_tiles<T, DIGITS>(w, all, y + t * ldy, ldy);
         else by_registers<T, DIGITS>(w, all, y + t * ldy, ldy);
+        if constexpr (R == MUL)
+            if (large) add_large<T>(w, x + size_t(t) * w.k, count, taken, y + t * ldy, ldy);
         t += count;
     }
 }
@@ -629,9 +698,10 @@ bool amx_available() {
 
 size_t scratch_bytes(int k, int m) {
     // 64 bytes for a token's 32 columns, and 32 for each digit; the last tile may reach 15 lines past the last block.
+    // 4 bytes for which columns are not in the digits.
     const size_t blocks = size_t(k) / BLOCK, tokens = size_t(m) < 64 ? size_t(m) : 64;
     const size_t digits = 4 * tokens < size_t(LINES) ? 4 * tokens : size_t(LINES);
-    return aligned(blocks * (tokens * sizeof(Token) + digits * BLOCK) + 16 * BLOCK);
+    return aligned(blocks * (tokens * (sizeof(Token) + sizeof(uint32_t)) + digits * BLOCK) + 16 * BLOCK);
 }
 
 void multiply(Rounding rounding, Type type, const uint8_t* packed, int n, int k, const float* x, int m, float* y, size_t ldy, void* scratch, bool amx) {

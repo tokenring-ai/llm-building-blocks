@@ -24,7 +24,8 @@ size_t quantized_matmul_rocm_scratch_bytes(int type, int n, int k, int m, bool q
 // 32 activations become 24-bit integers times a power of two, relative to the largest of the 32, and
 // their products with the codes of W add up without rounding. An activation is off by at most 2^-23 of
 // that largest one. In an output that the largest one takes part in, that is float32 rounding. In an
-// output where its weight is zero it is not, and the error can be larger than that of plain float32.
+// output where its weight is zero it is not, so activations more than 32 times as large as most of the 32 are
+// taken out, and their products added in float32.
 // Range for two or more tokens: activations below 1e-31 lose precision, and above 1e33 the result is
 // not finite. NaN or infinity in x makes all of the token's outputs NaN.
 int quantized_matmul_rocm_mul(int type, const uint8_t* W, int n, int k, const float* x, int m, float* y, size_t ldy,

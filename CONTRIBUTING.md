@@ -87,6 +87,8 @@ counts as passing. Prefer an operation of its own if the rounding can be specifi
   test cases, with a small margin. Beyond them, or with a NaN, the test fails.
 - These limits are wide, and catch only gross faults. Prove the kernel another way as well, such as bit for bit against the
   program it comes from, and say in the pull request how.
+- If the rounding makes the result useless for some inputs that the primitive must stand, say for which: `"except": {"<parameter>": "why"}`
+  beside the limits. Test cases with that parameter are still run and their errors shown, but held to no limit. Say so in SPEC.md too.
 - `./lbb check` rejects the mark if a limit is within the primitive's bound, and `./lbb test` if every case is.
 - `summary` begins with "LOSSY", and so does the header, which says what is rounded. Add it to the table of lossy
   implementations in the README.

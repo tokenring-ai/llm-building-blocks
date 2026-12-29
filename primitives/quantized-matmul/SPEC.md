@@ -289,10 +289,20 @@ y[t][r] = sum over j of w[r][j] * x[t][j]
 with the activations as they are. An implementation computes with about float32 precision and may
 order the sums as it likes.
 
-It may also hold the activations in another form of that precision. `cuda-tensor-core` does for two
-or more tokens, `cuda-tables` and `cpu-strips` always, and `cpu-avx512-tables` for a few tokens: each 32 of
-them become integers of 24 bits or more relative to the largest of the 32. Their headers say what that means for
-outputs which that largest activation has no part in.
+It may also hold the activations in another form of that precision. `cuda-tensor-core`, `rocm-wmma` and
+`vulkan-cooperative` do for two or more tokens, `cuda-tables` and `cpu-strips` always, and `cpu-avx512-tables` for a few tokens: each 32 of
+them become integers of 24 bits or more relative to the largest of the 32. But where that largest one meets only weights
+that are zero, the others' digits are all that counts, and with one 1,000 times as large results were off by 4e-5, with
+10^7 by a third. `cuda-tensor-core`, `rocm-wmma`, `vulkan-cooperative` and `cpu-strips` therefore take such activations out
+(those more than 32 times as large as most of the 32 on GPUs, 128 times on x86, where the integers have 29 bits) and add their products in
+float32, which costs 2 to 7% of the time, `rocm-wmma` up to 2.1%, and `vulkan-cooperative` 1 to 5% with 256 tokens and 3 to 10% with 16.
+The GPU kernels do so only while no more than four of the 32 reach a 32nd of the largest. Where half of the activations are nearly nothing, the other half was taken out before that limit, and
+a batch took up to 38 times as long. Where nine of ten are, the ordinary ones still look huge: the results are right, but
+a batch took up to 19 times as long on the Radeon 8060S and 27 times on the RTX 4070, and 6 times with `cuda-tensor-core`. In return, more than four huge ones in one group that all meet only zeros still take the others' digits.
+The products of a gate with SiLU can look like that too: as the last step of a dense block with few gates above zero, `rocm-wmma` took 1.2 to 1.5 times as long with `Q4_K` ([`dense-ffn`](../dense-ffn/SPEC.md#on-an-amd-gpu-yes-the-same-way)), and `cuda-tensor-core` up to 8 times
+when all gates of a token were shifted together, by about 100. With gates around zero, of standard deviation 2 or 10, `cuda-tensor-core` took 0 to 13% longer, 5% in the median.
+`cuda-tables`, `rocm-tables` and `vulkan-tables` need not: their formats have no code for zero, so the largest activation
+takes part in every sum. The tests have cases for every format that can hold zeros.
 
 ### `mul_q8`: `W, x` -> `y`
 
@@ -495,6 +505,24 @@ in one session:
 
 `mul_f16` takes 55 to 60% of the time of `mul` from 256 tokens on (133 to 136 us for 256 tokens and 418 to 438 for 1,024, all formats), and 29 to 34 us for up to 16
 tokens, where `mul` is faster for up to 4.
+
+Up to 8 tokens `metal-strips` computes `mul` in float32. For more, two float16 hold the digits of an activation down to about 2^-17 of the largest in its token.
+That is enough where the largest one meets ordinary weights. Where it meets only zeros, results were off by 5e-6 with one of 10^6 among activations around 1,
+by 5e-5 with 10^7, and wrong altogether with 10^12. `metal-strips` therefore looks for tokens in which more than three quarters of
+the activations that are not zero are less than 2^-18 of the largest, takes out the large ones and multiplies them apart, in float32. Looking takes 0 to 4% of the time and
+5 to 7% for 9 tokens of 256 x 512: about 1 us, and 4 where one token needs a second look. With one huge activation in each token, 4096 x 4096 takes 9 to 16% longer with 256 tokens
+and 33 to 43% with 16. `metal-tables` and `metal-tensor-ops` multiply float32 activations and need nothing of the kind.
+
+**On NVIDIA GPUs and x86 CPUs** `cuda-tensor-core` and `cpu-strips` do the same by groups of 32 columns, while more than half of those that are not zero are less than a
+32nd of the largest (`cpu-strips`: a 128th) and no more than four reach a 32nd of it. More than four huge ones in one group stay in the digits, and if they all meet
+zeros, `y` is less accurate. Looking takes `cuda-tensor-core` 2 to 7% of the time. Where nine of ten activations are nearly nothing but not zero, the
+ordinary ones look like huge ones among them: the results are right, but `cuda-tensor-core` took up to 6 times as long.
+
+**On Arm CPUs** `cpu-neon` holds the activations of `mul` as three 8-bit digits (`Q8_0`, `IQ4_NL` and `IQ4_XS`: four) relative to the largest of 32 columns. Where that one met only
+zeros, results were off by up to 4e-4 with 10^5 among activations around 1, and by 3e-2 with 10^7. While at most four of the 32, and less than half of those that are not zero, reach a 32nd
+of the largest (`Q8_0`: a 2048th), it is therefore taken out and multiplied apart, in float32. More than four that large in one group stay in the digits: they are left there because the values between
+a feed-forward layer's matrices are spread as wide by nature. The IQ formats have no zeros but for whole groups of 32 columns, and need none of this. It takes
+0 to 2% of the time at 1024 x 4096 (one of 30 sizes measured 7%) and 4 to 5% for 40 tokens of 256 x 512.
 
 ### Strips on Arm's matrix unit
 

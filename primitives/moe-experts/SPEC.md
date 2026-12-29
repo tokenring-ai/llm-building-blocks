@@ -206,11 +206,31 @@ optionally, with `type` 101 and above, `act` and `limit`.
   activations as they are, in about float32 precision, summed in any order. Rounding them to 8 bits, to
   bfloat16 or to NVFP4 first is another, less accurate operation and not allowed here. As there, an
   implementation may hold the activations as 24-bit integers relative to the largest of 32 neighbours,
-  or as several bfloat16 that hold float32's digits together: two are too few for the bound.
+  if it sees to it that a huge one does not take the digits of the others (the tests have cases where it meets only zeros;
+  `cuda-grouped`, `cuda-fused`, `cuda-strips`, `rocm-grouped` and `vulkan-grouped` take it out and add its products in float32), or as several bfloat16 that hold float32's digits
+  together: two are too few for the bound. Two float16 hold them, but only relative to a largest one that is not many orders larger: `rocm-strips` and
+  `vulkan-strips` take out those more than 2^20 times as large as most of their group. The rule of all these,
+  and what it costs and gives up, is under [Huge activations](#huge-activations-on-gpus). A weight that is zero must stay so: where codes and an offset are multiplied
+  apart (MLX, and formats with minima), a huge activation's two products do not cancel to float32's precision, unless the code nearest to zero is taken off first.
 - **The sum over a token's experts** may be taken in any order, and a token's result may differ in its
   last bits with the other tokens of the batch, as long as it is within the bound. It must not depend on
   a race: the same call gives the same bits. The implementations here add a token's picks in the order
   of `j`.
+
+#### Huge activations on GPUs
+
+**The rule.** `cuda-grouped`, `cuda-fused`, `cuda-strips`, `rocm-grouped`, `vulkan-grouped`, `rocm-strips` and `vulkan-strips` take a group's largest activation out only while more than half of the group's non-zero numbers are smaller than it by more than a ratio, and only while there are not many like it:
+in `x` no more than 4 of 32 numbers (8 of 64) may reach a 32nd of it, and before `down` no more than 4 of the 8 groups of 32 in the 256 columns around may have a number that does. The ratio is 32 for `x` and 128 before `down`, and 2^20 in `rocm-strips` and `vulkan-strips`.
+`cuda-fused` has only 64 columns at hand before `down`: there no more than 4 of the 64 numbers may reach a 32nd.
+The second condition is there because activation functions leave many numbers of almost nothing, beside which ordinary ones look huge.
+
+**What it costs**, against the same kernels without it: 0.5 to 3% in the median on ordinary data, up to 9% in single sizes. With `Q4_K` matrices of random bytes, whose block offsets leave many tokens few gates above zero, 256 tokens
+of 128 experts of 2048 x 768 took longer by 20% (`vulkan-grouped` on the Radeon 8060S; 17% on the RTX 4070), 13% (`rocm-grouped`), 7% (`vulkan-strips` on the Radeon; 9% on the RTX 4070) and 13% (`rocm-strips`).
+On CUDA the benchmark's sizes took at most 7% longer (`cuda-grouped`; 10% on NVIDIA Thor), 6% (`cuda-fused`) and 7% (`cuda-strips`, 11% in single timings), and `Q4_K` of random bytes 9%, 23% and 26%.
+The mean of such random weights is far from zero, unlike that of trained ones: [`dense-ffn`](../dense-ffn/SPEC.md#ffn) has the cost with a mean of zero.
+
+**What it gives up.** Several huge numbers that all meet only weights that are zero still take the others' digits if they are too many for the rule. Of 640 random cases made for this, 7 missed the bound with `vulkan-grouped`
+and 6 with `rocm-grouped`, all with `Q4_K`, by up to 2.2 times; none with `rocm-strips` and `vulkan-strips`. Of 480, 5 did with `cuda-grouped` and 5 with `cuda-strips`, by up to 2.2 times. In [`dense-ffn`](../dense-ffn/SPEC.md#ffn), whose kernels follow the same rule, it was 11 of 1,920, by up to 2.1 times.
 
 ### `experts_f16`: `idx, weight, x, gate, up, down` -> `y`
 
@@ -422,6 +442,14 @@ Relative error of `y` on the benchmark cases, and time against the fastest exact
 difference of large terms. If a checkpoint has static scales, `experts_quant` is the better way to 4-bit activations: it is
 specified exactly, tested against that, and faster than `cuda-strata-fp4` (299 against 392 microseconds for 256 tokens).
 
+**Not for activations with huge outliers.** Rounding by the largest magnitude loses the others of the 32 columns beside one that is far larger. Where that one
+meets only weights that are zero, little of `y` is left: on the tests' `idle` cases the four for CUDA were off by up to 760%. With codes of 8 bits and zero
+points `cuda-strips-lossy` can be off by any amount, up to 10^16 times `y` there: its finer sum (below) then does not match the codes. The tests show
+the errors of these cases (`idle` and `huge`), but hold the four to no limit there.
+`vulkan-strips-lossy` does not take such activations out either: on the `idle` cases it was off by up to 270% on a Radeon 8060S and 310%
+on an RTX 4070, and is held to no limit on these; on the `huge` ones by 0.5% and 1.2%. `rocm-grouped-lossy` rounds each number by itself, so that none takes
+another's digits: 0.8% on the `idle` cases. On one `huge` case a token was off by 13%, whose gates are small differences of large sums; it is held to no limit on those.
+
 `cuda-grouped-lossy` rounds as `cuda-strata-kq` does and has the same errors. With `Q4_K` and `Q5_K` it is up to 12% slower than that up
 to 64 tokens, 5 to 10% faster at 256 and 1.4 to 1.5 times as fast from 1,024 on. It also takes `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1` and
 `IQ4_NL`. From 64 tokens on it takes 0.46 to 0.85 times the time of `cuda-grouped`, which is exact and has the same formats. On other random inputs of the same size single tokens were off by up to 5.4%.
@@ -605,11 +633,18 @@ original is not needed after that. Microseconds of `experts` on an M5 Ultra, `n=
 
 - **For few tokens with `Q8_0` or `Q4_K` take `metal-grouped`**: it needs no laying out and is up to 1.4 times faster. With DeepSeek-V3's sizes
   (`n=32 h=7168 ffn=2048`) that holds up to 4 tokens. From 64 tokens on, or 16 with those sizes, `metal-strips` takes 0.49 to 0.96 of its time.
+- With several tokens to an expert `metal-strips` splits activations into two float16, which hold their digits down to about 2^-17 of the largest in a row. Where that one meets only
+  zeros among the weights, results were off by 5e-6 with one of 10^6 among activations around 1, by 5e-5 with 10^7, and wrong altogether with 10^12; before `down` a few
+  rows of `gate` and `up` 3,000 times as large as the others were enough for 1e-4. It therefore takes out the largest activations of rows in which more than
+  three quarters of the others are less than 2^-18 of them, and multiplies these apart, in float32. Without such activations that takes 0 to 1% of the time, up to 4% for
+  experts of 512 x 1024. With one in each token a batch takes 4 to 41% longer. `metal-grouped` multiplies float32 activations and needs nothing of the kind.
 - `experts_f16` in `metal-strips` takes 0.54 to 0.63 of the time of `experts` at 256 and 1,024 tokens (`Q8_0`, `Q4_K`, 4-bit integers), and at 16 tokens a little more.
 
 **On Arm CPUs**, `cpu-neon-strips` does `experts` in 18 types (not FP8 and bfloat16) from the same strips on one thread. It is this repository's Arm product for
-grouped integers, called for each expert with its picks, up to 8 at a time, and takes as long as those products by themselves. Milliseconds on
-one thread of an M5 Ultra, `n=128 k=8 h=2048 ffn=768`:
+grouped integers, called for each expert with its picks, up to 8 at a time, and takes as long as those products by themselves. It holds activations as four 8-bit digits relative
+to the largest of up to 128 columns that share a scale. While at most twelve, a quarter of these and less than half of those that are not zero reach a 128th of the largest, it is taken out and multiplied
+in float32, so that the others keep their digits where it meets zeros. Without such activations that takes no time that could be measured. With one in each token NVFP4 takes 41 to 44% longer,
+`Q3_K`, MXFP4 and compressed-tensors with a scale for 32 columns 10 to 18%, and the others as long as before. Milliseconds on one thread of an M5 Ultra, `n=128 k=8 h=2048 ffn=768`:
 
 | Weights | m=1 | m=4 | m=16 | m=64 |
 |---|---|---|---|---|

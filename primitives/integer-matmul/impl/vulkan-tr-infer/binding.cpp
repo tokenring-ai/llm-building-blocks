@@ -23,6 +23,9 @@ SHADER(few)
 SHADER(tile)
 #include "tile.spv.inc"
     ;
+SHADER(taken)
+#include "taken.spv.inc"
+    ;
 SHADER(add)
 #include "add.spv.inc"
     ;
@@ -68,8 +71,8 @@ struct State {
     uint32_t sections[4];
     float x_scale = 1, x_zero = 0;
     bool tiled = false;
-    Buffer packed, x, sorted, ranges, parts, blocks, part, y;
-    std::unique_ptr<Pipeline> gather, range, prepare, multiply, add;
+    Buffer packed, x, sorted, ranges, parts, blocks, taken, part, y;
+    std::unique_ptr<Pipeline> gather, range, prepare, multiply, add, rest;
 
     template <size_t N>
     void make(std::unique_ptr<Pipeline>& p, const uint32_t (&code)[N], const std::vector<const Buffer*>& buffers, uint32_t push,
@@ -153,7 +156,9 @@ struct State {
         blocks.alloc(device, tiled ? groups16 * (k / 32) * 256 : op == MUL ? 4 : M * (k / 32) * 16);
         ranges.alloc(device, M * 8);
         if (op == HALF || (op == A8 && act < 2)) make(range, range_code, {from, &ranges}, 4, {}, 64);
-        if (tiled || op != MUL) make(prepare, prepare_code, {from, &ranges, &parts, &blocks}, 16, {op, tiled, act}, 0);
+        taken.alloc(device, tiled && op == MUL ? groups16 * (k / 32) * 64 : 4);
+        if (tiled || op != MUL) make(prepare, prepare_code, {from, &ranges, &parts, &blocks, &taken}, 16, {op, tiled, act}, 0);
+        if (tiled && op == MUL) make(rest, taken_code, {&packed, from, &taken, &y}, 28, matrix, 32);
         if (!tiled) {
             high = 16, wide = 1;
             while (wide < 8 && wide < m) wide *= 2;
@@ -200,6 +205,10 @@ struct State {
                 const uint32_t sizes[3] = {n, m, splits};
                 barrier(cb);
                 add->dispatch(cb, sizes, sizeof sizes, divide_up(n, 256), m);
+            }
+            if (rest) {
+                barrier(cb);
+                rest->dispatch(cb, push, sizeof push, divide_up(n, 256), divide_up(m, 16));
             }
         });
     }

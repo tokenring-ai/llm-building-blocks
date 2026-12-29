@@ -8,8 +8,9 @@
 //   number that float16 holds exactly, a code or, in most of the K formats, a code times its small scale; the scales in float16
 //   are applied to the sums. An activation is a sum of two float16, after a power of two that brings its token's largest between
 //   2^13 and 2^14: they are as close to it as a float32 is, down to 2^-16 of the largest, and closer than 2^-38 of the largest
-//   below that. What a group of columns has as an offset goes into the whole numbers as far as those can take it, and the rest is
-//   multiplied with the sum of the group's activations.
+//   below that. Activations so large that most others of their token would lose digits by this are left out and
+//   multiplied apart, in float32 (gs_peak). What a group of columns has as an offset goes into the whole numbers as far as those can
+//   take it, and the rest is multiplied with the sum of the group's activations.
 // - mul_f16: the same with weights and activations rounded to one float16 each.
 //
 // Compile with -fmetal-math-mode=safe: mul_f16 defines its roundings, and the split needs its differences exact.
@@ -23,6 +24,7 @@ using namespace mpp::tensor_ops;
 constant int STEP [[function_constant(6)]];      // columns of a product
 constant int SUMS [[function_constant(7)]];      // columns of a sum of activations, 0 without
 constant bool ROUNDED [[function_constant(8)]];  // mul_f16
+constant bool LARGE_APART [[function_constant(9)]];  // see gs_peak
 constant bool FOLDED = TWO_PARTS && STEP == GS_COLUMNS && !ROUNDED;  // the small scale is in the weight
 
 // ---- Activations ----
@@ -31,29 +33,59 @@ inline float power(int e) { return as_type<float>(uint(e + 127) << 23); }  // 2^
 // 2^e v, for e that two factors can reach
 inline float4 times_power(float4 v, int e) { return v * power(e / 2) * power(e - e / 2); }
 
-// Each token's p: 2^13 <= 2^-p * largest < 2^14, or 0
-kernel void gs_peak(constant GsArgs& a [[buffer(0)]], device const float* x [[buffer(2)]], device int* exponents [[buffer(5)]],
+// Each token's p: 2^13 <= 2^-p * largest < 2^14, or 0. While more than three quarters of a token's activations that are not zero are
+// less than 2^-18 of the largest, too few digits would be left to them. So the largest ones are left out here and in gs_prepare,
+// and gs_tile multiplies them in float32.
+kernel void gs_peak(constant GsArgs& a [[buffer(0)]], device const float* x [[buffer(2)]], device GsToken* info [[buffer(5)]],
                     uint token [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float all[32];
-    float4 high = 0.0f;
-    for (uint j = 4 * t; j < uint(a.k); j += 4096) high = max(high, abs(float4(*(device const packed_float4*)(x + size_t(token) * a.k + j))));
-    const float part = simd_max(max(max(high.x, high.y), max(high.z, high.w)));
+    threadgroup float2 all[32];
+    device const float* from = x + size_t(token) * a.k;
+    float high = 0.0f, low = INFINITY;  // the largest number, and the smallest of the largest of each four but 0
+    for (uint j = 4 * t; j < uint(a.k); j += 4096) {
+        const float4 v = abs(float4(*(device const packed_float4*)(from + j)));
+        const float most = max(max(v.x, v.y), max(v.z, v.w));
+        high = max(high, most);
+        if (LARGE_APART && most > 0.0f) low = min(low, most);
+    }
+    const float2 part(simd_max(high), LARGE_APART ? simd_min(low) : 0.0f);
     if (lane == 0) all[sg] = part;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg != 0) return;
-    const float peak = simd_max(all[lane]);
-    if (lane == 0) exponents[token] = peak > 0.0f ? int(as_type<uint>(peak) >> 23) - 127 - 13 : 0;
+    float peak = simd_max(all[lane].x), large = 0.0f;
+    // Were more than three quarters small, there would be four with nothing else: nearly always this saves counting them
+    if (LARGE_APART && simd_min(all[lane].y) < peak * 0x1p-18f && peak < INFINITY)
+        for (;;) {
+            int2 count = 0;  // of numbers that are not zero, and of small ones
+            float rest = 0.0f;
+            for (uint j = 4 * lane; j < uint(a.k); j += 128) {
+                const float4 v = abs(float4(*(device const packed_float4*)(from + j))), r = select(v, 0.0f, v >= peak * 0.125f);
+                const int4 there = int4(v > 0.0f), small = there & int4(v < peak * 0x1p-18f);
+                count += int2(there.x + there.y + there.z + there.w, small.x + small.y + small.z + small.w);
+                rest = max(rest, max(max(r.x, r.y), max(r.z, r.w)));
+            }
+            count = simd_sum(count);
+            if (4 * count.y <= 3 * count.x) break;
+            large = peak * 0.125f, peak = simd_max(rest);
+        }
+    if (lane == 0) info[token] = {peak > 0.0f ? int(as_type<uint>(peak) >> 23) - 127 - 13 : 0, large};
 }
 
 // A simdgroup takes 128 activations of a token. Behind those of all tokens come the sums of each SUMS of them.
 kernel void gs_prepare(constant GsArgs& a [[buffer(0)]], device const float* x [[buffer(2)]], device half* out [[buffer(4)]],
-                       device const int* exponents [[buffer(5)]], uint2 at [[threadgroup_position_in_grid]],
+                       device GsToken* info [[buffer(5)]], uint2 at [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
-    const int j = at.x * 128 + 4 * lane, e = exponents[at.y];
+    const int j = at.x * 128 + 4 * lane, e = info[at.y].exponent;
     if (j >= a.k) return;  // k is a multiple of 32, so every group of 8 lanes is here or not
     const size_t i = size_t(at.y) * a.k + j, plane = size_t(a.m) * a.k;
-    const float4 v = times_power(float4(*(device const packed_float4*)(x + i)), -e);
+    float4 v = float4(*(device const packed_float4*)(x + i));
+    if (LARGE_APART && info[at.y].large > 0.0f) {
+        const bool4 large = abs(v) >= info[at.y].large;
+        const uint steps = simd_or(any(large) ? 1u << lane / 4 : 0u);
+        if (lane == 0) ((device uint*)(info + a.m))[size_t(at.y) * GS_MASKS(a.k) + at.x] = steps;
+        v = select(v, 0.0f, large);
+    }
+    v = times_power(v, -e);
     const half4 first = half4(v);
     *(device packed_half4*)(out + i) = first;
     if (ROUNDED) return;
@@ -112,8 +144,9 @@ typedef tensor<threadgroup half, Size, tensor_inline> Right;
 
 // G simdgroups decode 32 rows by C columns together, and each multiplies them with T tokens.
 template <int G, int T, int C>
-kernel void gs_tile(constant GsArgs& a [[buffer(0)]], device const uchar* w [[buffer(1)]], device float* y [[buffer(3)]],
-                    device half* x_all [[buffer(4)]], device const int* exponents [[buffer(5)]], uint3 at [[threadgroup_position_in_grid]],
+kernel void gs_tile(constant GsArgs& a [[buffer(0)]], device const uchar* w [[buffer(1)]], device const float* x_float [[buffer(2)]],
+                    device float* y [[buffer(3)]], device half* x_all [[buffer(4)]], device const GsToken* info [[buffer(5)]],
+                    uint3 at [[threadgroup_position_in_grid]],
                     uint sg_ [[simdgroup_index_in_threadgroup]], uint lane_ [[thread_index_in_simdgroup]]) {
     constexpr int R = 32, UNITS = C / 16;
     const int sg = sg_, lane = lane_, r0 = at.x * R, rows = min(R, a.n - r0), t0 = (at.y * G + sg) * T, tokens = min(T, a.m - t0);
@@ -202,13 +235,51 @@ kernel void gs_tile(constant GsArgs& a [[buffer(0)]], device const uchar* w [[bu
         }
         BARRIER
     }
+    float apart[T];  // the products with the largest activations
+    UNROLL
+    for (ushort i = 0; i < T; ++i) apart[i] = 0.0f;
+    if (LARGE_APART) {
+        for (uint marked = simd_or(lane < tokens && info[t0 + lane].large > 0.0f ? 1u << lane : 0u); marked != 0; marked &= marked - 1) {
+            const int token = ctz(marked);
+            const float large = info[t0 + token].large;
+            device const float* activations = x_float + size_t(t0 + token) * a.k;
+            device const uint* masks = (device const uint*)(info + a.m) + size_t(t0 + token) * GS_MASKS(a.k);
+            float sum = 0.0f;
+            for (int c0 = begin / 128; c0 < GS_MASKS(end); c0 += 32) {  // each lane has the mask of 128 columns
+                const uint mask = c0 + lane < GS_MASKS(end) ? masks[c0 + lane] : 0;
+                for (uint lanes = simd_or(mask != 0 ? 1u << lane : 0u); lanes != 0; lanes &= lanes - 1) {
+                    const uint from = ctz(lanes);
+                    for (uint steps = simd_shuffle(mask, ushort(from)); steps != 0 && lane < rows; steps &= steps - 1) {
+                        const int step = (c0 + from) * 8 + ctz(steps);
+                        device const packed_float4* v = (device const packed_float4*)(activations + step * 16);
+                        const Group g = group_of(w, a.w, strip, row, step);
+                        const uint4 q = load_codes(codes + step * (32 * BITS), row);
+                        UNROLL
+                        for (int c = 0; c < 4; ++c) {
+                            const float4 u = float4(v[c]);
+                            sum += dot(weigh(g, whole<float4>(q[c])), select(0.0f, u, abs(u) >= large));
+                        }
+                    }
+                }
+            }
+            threadgroup float* shared = of_token[sg][0];  // no longer needed for the sums
+            shared[lane] = sum;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            UNROLL
+            for (ushort i = 0; i < T; ++i) {
+                const auto place = sums.get_multidimensional_index(i);
+                if (int(place[1]) == token) apart[i] = shared[place[0]];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
     device float* out = y + (at.z * size_t(a.m) + t0) * a.n + r0;
     UNROLL
     for (ushort i = 0; i < T; ++i) {
         const auto place = sums.get_multidimensional_index(i);
         if (int(place[0]) >= rows || int(place[1]) >= tokens) continue;
-        const int e = exponents[t0 + place[1]];
-        out[size_t(place[1]) * a.n + place[0]] = total[i] * power(e / 2) * power(e - e / 2);
+        const int e = info[t0 + place[1]].exponent;
+        out[size_t(place[1]) * a.n + place[0]] = total[i] * power(e / 2) * power(e - e / 2) + apart[i];
     }
 }
 

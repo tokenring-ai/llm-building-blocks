@@ -43,6 +43,32 @@ def store(v, scale_type):
     return v.astype(np.float16).view(np.uint16) if scale_type == F16 else (v.view(np.uint32) >> 16).astype(np.uint16)
 
 
+def balance(s, z):
+    """MLX's scales and codes, near the given ones, whose product every scale type holds exactly, so that a bias can undo it to the last bit."""
+    def four_bits(v):
+        part, exponent = np.frexp(np.asarray(v, np.float64))
+        return np.ldexp(np.floor(part * 16) / 16, exponent)
+
+    s = np.sign(s) * four_bits(abs(s))
+    return s, np.where(s == 0, 0, four_bits(z)).astype(np.int64)
+
+
+def silence(p, q, z, j):
+    """Makes the weights of column j zero in every row. GPTQ's stored zero points stand for one more. MLX's group loses its biases
+    (in `tensors`), and the column its codes; or, with `balanced`, the bias undoes the column's code."""
+    group, top = j // p["group"], (1 << p["bits"]) - 1
+    if p["format"] == GPTQ and p["zeros"]:
+        z[:, group] = np.minimum(z[:, group], top - 1)
+    q[:, j] = (z[:, group] if p.get("balanced") else 0) if p["format"] == MLX else (top + 1) // 2 if not p["zeros"] else z[:, group] + (p["format"] == GPTQ)
+
+
+def huge_columns(p):
+    """`idle`: how many huge activations a token has, close together, that meet nothing but zeros. `huge`: several that do meet
+    weights, next to each other and far apart in every way a kernel may split the columns."""
+    first, k = p["k"] // 3, p["k"]
+    return np.unique(np.array([1, first, first + 3, first + 40, first + 200, first + 700, k - 2]) % k) if p.get("huge") else first + np.array([0, 3, 5, 6, 9])[: p["idle"]]
+
+
 def tensors(op, p, rng):
     """Weights as a quantizer makes them in half of the rows and every code there is in the others; scales of
     very different sizes, some zero; activations with what makes real ones hard: tokens and groups
@@ -64,6 +90,12 @@ def tensors(op, p, rng):
     z[rng.integers(0, 16, (n, g)) == 0] = top
     if few:
         q, z = np.maximum(q, top // 2 + 1), z // 2
+    if p.get("balanced"):
+        groups = huge_columns(p) // p["group"]
+        s[:, groups], z[:, groups] = balance(s[:, groups], z[:, groups])
+    if p.get("idle"):
+        for j in huge_columns(p):
+            silence(p, q, z, j)
 
     t = {}
     if format == AWQ:
@@ -88,7 +120,11 @@ def tensors(op, p, rng):
         if not few:
             s = s * rng.choice([-1, 1], (n, g))
         t["W"], t["scales"] = pack(q, bits), s
-        t["biases"] = store(-s * z * rng.uniform(0.98, 1, (n, g)), p["scale_type"])
+        b = -s * z * rng.uniform(0.98, 1, (n, g))
+        if p.get("idle"):
+            groups = huge_columns(p) // p["group"]
+            b[:, groups] = -s[:, groups] * z[:, groups] if p.get("balanced") else 0
+        t["biases"] = store(b, p["scale_type"])
     if p.get("power"):  # small scales, which only bfloat16 and float32 hold with all their digits
         t["scales"] = t["scales"] * 2.0 ** p["power"]
     t["scales"] = store(t["scales"], p["scale_type"])
@@ -97,7 +133,10 @@ def tensors(op, p, rng):
     x *= np.exp(rng.normal(0, spread, (m, k // 16))).repeat(16, axis=1)
     if few:
         x = abs(x)
-    if spread:
+    if p.get("idle") or p.get("huge"):
+        columns = huge_columns(p)
+        x[:, columns] *= p["peak"] ** rng.uniform(0.4, 1, (m, len(columns))) if p.get("idle", 0) > 1 else p["peak"]
+    elif spread:
         x[:, k // 3] *= p["peak"]
     if op == "mul_a8" and p["act"] >= 2:  # calibrated on other data, so a few values are cut off
         size = np.quantile(abs(x), 0.999) * p["gain"]
@@ -193,6 +232,21 @@ TESTS = (
     # sizes of real models
     + [of(op, l, n, k, m) for op in OPS for l in MAIN for n, k, m in ((512, 4096, 1), (128, 12288, 2), (128, 7168, 16), (160, 4096, 256))]
     + [of(op, l, n, 4096, m) for op in OPS for l in (LAYOUTS[9], LAYOUTS[14]) for n, m in ((4096, 1), (512, 256))]
+)
+
+
+def hard(op, layout, n, k, m, peak, **which):
+    op, p = of(op, layout, n, k, m, spread=0.5, peak=peak)
+    return op, {**p, **which}
+
+
+TESTS += (
+    # huge activations that meet nothing but zeros, so that the others have to keep their digits
+    tuple(hard("mul", l, 200, 1280, m, v, idle=i) for l in LAYOUTS if not l[5] for m, v, i in ((1, 1e5, 1), (6, 1e12, 1), (20, 1e3, 1), (20, 1e5, 5), (130, 1e12, 3), (130, 1e7, 5), (1, 1e12, 5)))
+    # MLX's zeros are most often a code that the bias undoes
+    + tuple(hard("mul", l, 200, 1280, m, v, idle=i, balanced=1) for l in LAYOUTS if l[0] == MLX for m, v, i in ((1, 1e5, 1), (1, 1e12, 5), (6, 1e12, 1), (20, 1e5, 5), (130, 1e12, 3)))
+    # several that do meet weights: whoever multiplies them apart must not lose one
+    + tuple(hard("mul", l, 200, 1280, m, 1e6, huge=1) for l in LAYOUTS if not l[5] for m in (1, 20, 130))
 )
 BENCH = (  # 4096 x 4096: every format, then three of them, then a wide and a tall matrix
     [of(op, l, 4096, 4096, m) for op, ms in (("mul", (1, 16)), ("mul_q8x1", (1, 16)), ("mul_q8x1_offset", (1,))) for l in MAIN for m in ms]

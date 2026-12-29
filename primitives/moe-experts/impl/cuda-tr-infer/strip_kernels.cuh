@@ -428,7 +428,8 @@ struct alignas(16) ExactStage {
 };
 
 // The product to float32's precision, for items of more than `least` picks: the inputs as three bfloat16 numbers each, the
-// codes' numbers less the zero point as one, which holds them exactly. A bias times the sum of the inputs is added in float32.
+// codes' numbers less the zero point as one, which holds them exactly. A bias times the sum of the inputs is added in float32,
+// and the codes are less the one that stands for 0 then.
 // Every stage of 32 columns has its own sums, for the tensor cores' additions cut digits off; they are multiplied by the scale
 // and added to the total in float32. The tile is laid out as in tile_f16.
 template <int CODE>
@@ -448,7 +449,6 @@ __global__ void __launch_bounds__(THREADS) tile_f32(const Work work, const float
     if (tid < m) picks[tid] = plan.pick(item.first + tid);
     __syncthreads();
     const bool biases = INTEGER && w.offset == BIASES;
-    const float middle = biases ? float(1 << (CODE - 1)) : 0.f;  // codes less this are smaller, and so are the offsets
     float total[2][4][4];
     UNROLL for (int i = 0; i < 2; ++i)
         UNROLL for (int j = 0; j < 4; ++j)
@@ -481,11 +481,13 @@ __global__ void __launch_bounds__(THREADS) tile_f32(const Work work, const float
         }
         float q[16];
         decode_16<CODE>(codes, w.is_signed, q);
-        const float less = biases ? middle : offset;
+        // With biases the code nearest to weight 0 is taken off (without one, any code will do): the others are smaller then, and so is
+        // the offset. And a weight that is 0 is so in both terms, which under a huge input would not cancel to float32's precision.
+        const float less = biases ? fmaxf(0.f, fminf(float((1 << CODE % 32) - 1), rintf(__fdividef(-offset, scale)))) : offset;
         UNROLL for (int c = 0; c < 16; ++c) to.q[tid >> 1][half + c] = __float2bfloat16_rn(INTEGER ? q[c] - less : q[c]);
         if ((tid & 1) == 0) {
             to.scale[tid >> 1] = scale;
-            if (biases) to.offset[tid >> 1] = fmaf(scale, middle, offset);
+            if (biases) to.offset[tid >> 1] = fmaf(scale, less, offset);
         }
     };
     fetch(0);

@@ -64,6 +64,18 @@ const uint32_t tile8_mx_2_code[] =
 const uint32_t add_mx_code[] =
 #include "add_mx.spv.inc"
     ;
+const uint32_t taken0_code[] =
+#include "taken0.spv.inc"
+    ;
+const uint32_t taken8_code[] =
+#include "taken8.spv.inc"
+    ;
+const uint32_t taken4_mx_code[] =
+#include "taken4_mx.spv.inc"
+    ;
+const uint32_t taken8_mx_code[] =
+#include "taken8_mx.spv.inc"
+    ;
 const uint32_t add_code[] =
 #include "add.spv.inc"
     ;
@@ -120,8 +132,8 @@ struct State {
     uint32_t format, n, k, m, groups = 1, across = 1, high = 2, splits = 1;
     float x_scale = 1, last = 1;
     bool tiled = false;
-    Buffer W, scale, x, y, parts, scales, peak, part;
-    std::unique_ptr<Pipeline> peaks, prepare, multiply, add;
+    Buffer W, scale, x, y, parts, scales, peak, taken, part;
+    std::unique_ptr<Pipeline> peaks, prepare, multiply, add, rest;
 
     State(const lbb_case& c, int index)
         : device(index), quant(std::strcmp(c.op, "mul")), mx(lbb::param(c, "format") >= MXFP4), format(uint32_t(lbb::param(c, "format"))), n(uint32_t(lbb::param(c, "n"))),
@@ -169,7 +181,15 @@ struct State {
         const size_t segments = size_t(divide_up(m, 16)) * divide_up(k, 128);
         parts.alloc(device, segments * 4096 * (quant ? 1 : 2));
         scales.alloc(device, segments * (mx ? 256 : 64));
-        make(prepare, mx ? quant ? CODE(rounded_mx) : CODE(pairs_mx) : quant ? CODE(rounded) : CODE(pairs), {&x, &parts, &scales, &peak}, 12, {format});
+        std::vector<const Buffer*> split = {&x, &parts, &scales, &peak};
+        if (!quant) {
+            taken.alloc(device, size_t(divide_up(m, 16)) * divide_up(k, 32) * 64);
+            split.push_back(&taken);
+            std::vector<const Buffer*> some = {&W, &scale, &x, &taken, &y};
+            if (mx) some.push_back(&peak);
+            make(rest, mx ? fp4 ? CODE(taken4_mx) : CODE(taken8_mx) : fp4 ? CODE(taken0) : CODE(taken8), some, 16, {format, whole});
+        }
+        make(prepare, mx ? quant ? CODE(rounded_mx) : CODE(pairs_mx) : quant ? CODE(rounded) : CODE(pairs), split, 12, {format});
         const uint32_t tiles = divide_up(n, 64 * high / across) * divide_up(m, 16 * groups * across);
         splits = std::min(divide_up(nvidia && m > 32 ? 2 * TILES : TILES, tiles), divide_up(k, 256));
         if (splits > 1) {
@@ -217,6 +237,10 @@ struct State {
                 const uint32_t sizes[3] = {n, m, splits};
                 lbb::vk::barrier(cb);
                 add->dispatch(cb, sizes, sizeof sizes, divide_up(n, 256), m);
+            }
+            if (rest) {
+                lbb::vk::barrier(cb);
+                rest->dispatch(cb, &push, sizeof push, divide_up(n, 256), divide_up(m, 16));
             }
         });
     }

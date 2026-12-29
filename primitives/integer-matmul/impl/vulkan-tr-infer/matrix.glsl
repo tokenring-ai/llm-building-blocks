@@ -19,7 +19,8 @@ float number_at(uint base, uint i) {
 }
 
 // A weight is scale * (u - zero) + bias, where u is the code that `raw` gives: 0 to 2^BITS - 1, for signed codes with 128 added.
-// With biases, `zero` is the middle of the codes, which keeps both terms small.
+// With biases, `zero` is the middle of the codes, which keeps both terms small; for MUL the code nearest to a weight of 0, so that both terms are 0 where
+// the weight is, and a huge activation leaves nothing behind there.
 struct Group { float scale, zero, bias; };
 Group group_of(uint r, uint c) {
     const uint at = r / 16 * (p.k / GROUP) + c / GROUP, i = at * 16 + r % 16;
@@ -33,7 +34,9 @@ Group group_of(uint r, uint c) {
         if (32 % BITS != 0 && shift + BITS > 32) z |= words[p.offsets + bit / 32 + 1] << (32 - shift);
         g.zero += float(z & (1u << BITS) - 1);
     } else if (OFFSET == BIASES) {
-        g.bias = fma(g.scale, float(ADD), number_at(p.offsets, i));
+        const float bias = number_at(p.offsets, i);
+        if (OP == MUL && g.scale != 0.0) g.zero = clamp(roundEven(-bias / g.scale), 0.0, float(2 * ADD - 1));
+        g.bias = fma(g.scale, g.zero, bias);
     }
     return g;
 }

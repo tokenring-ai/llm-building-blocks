@@ -36,9 +36,11 @@ size_t scratch_bytes(int k, int m);
 // outputs to the next, at least n.
 //
 // The activations are held as three 8-bit digits, relative to the largest of each 32: about 24 bits, so one is off by at most
-// 2^-24 of that largest one. Where the largest meets a weight of zero, or a far smaller one than its neighbours do, that
-// error counts for more in the output than float32 rounding would. IQ4_NL, IQ4_XS and Q8_0, whose codes differ most, take four
-// digits and are off by 2^-31. x must be finite, and a group's largest value zero or between 1e-29 and 1e36.
+// 2^-24 of that largest one. IQ4_NL, IQ4_XS and Q8_0, whose codes differ most, take four digits and are off by 2^-31. Up to
+// four values of the 32 that are more than 32 times as large as the rest (Q8_0: 2048 times) are multiplied apart, in float32, for
+// the others would lose too much where the weights of these are zero. (Not in the IQ formats: none has a zero there but for all
+// 32.) With more than four such values the digits stay relative to the largest. x must be finite, and a group's largest value
+// zero or between 1e-29 and 1e36.
 void mul(Type type, const uint8_t* W, int n, int k, const float* x, int m, float* y, size_t ldy, void* scratch, bool i8mm);
 
 // The same with x first rounded to 8-bit integers, as llama.cpp does on a CPU. x must be finite.

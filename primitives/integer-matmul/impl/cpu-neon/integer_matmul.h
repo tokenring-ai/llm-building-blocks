@@ -18,8 +18,8 @@ bool i8mm_available();
 size_t scratch_bytes(const Layout& l, int m);
 
 // The activations as four 8-bit digits, relative to the largest of up to 128 columns that share a scale: one is off by at most
-// 2^-31 of that. Up to four values that are far above the rest of these columns are multiplied by themselves, in float32. x is
-// finite, and the largest value zero or between 1e-28 and 1e36.
+// 2^-31 of that. Values more than 128 times as large as the rest, if they are at most twelve and a quarter of the columns,
+// are multiplied by themselves, in float32. x is finite, and the largest value zero or between 1e-28 and 1e36.
 void mul(const Layout& l, const uint8_t* packed, const float* x, int m, float* y, size_t ldy, void* scratch, bool i8mm);
 
 // x rounded to 8-bit digits by 32 columns: one; two; two, the second with a scale of its own; or two of which the weights'

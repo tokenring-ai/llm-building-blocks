@@ -7,6 +7,8 @@
 //   while these are multiplied. A wave has a strip of gate and the same of up, and writes silu(gate x) * (up x).
 //     experts: a weight is the integer (or FP8) code - zero point, which float16 holds; an activation is the sum of two float16
 //              numbers, high + low / 2^11, times a power of two for each token and 64 columns. Scales come after the products.
+//              Activations so large that the others of the 64 would lose digits beside them are left out (it shows where they meet
+//              only zeros), and their products are added in float32.
 //     experts_f16: the scale is in the weight, the power of two is a whole row's.
 //   The instruction rounds its float32 sums, up to 16 times. So they begin anew after 64 columns at most.
 // - `combine` adds up each token's experts in the order of its picks.
@@ -170,8 +172,8 @@ struct Group {
         if (s.offset == ZEROS) zero += int(small(in.offset, s.offset_bits));
         if (s.offset < BIASES) return;
         bias = s.offset == BIASES ? number(in.offset, s.number) : -half_at(in.large_minimum) * float(small(in.offset, s.offset_bits));
-        if (RAW) zero = 0;
-        else bias = fmaf(scale, float(s.add), bias);
+        zero = RAW ? 0 : int(fmaxf(0.f, fminf(float(2 * s.add - 1), rintf(-bias / scale))));
+        if (!RAW) bias = fmaf(scale, float(zero), bias);
     }
 };
 
@@ -264,16 +266,18 @@ struct Segment {
             if (a.span == STEP) scale[j][1].template load<C>(a, expert[j], strip[j], min(c + 32, last));
         }
     }
+    // RAW: as for Group::decode
+    template <bool RAW>
     __device__ __forceinline__ void arrived(const Stack& a, int j, Group (&now)[2]) {
         codes[j][0].arrived(), codes[j][1].arrived();
         scale[j][0].arrived();
         Group own;
-        own.template decode<C, O == HALF>(a, scale[j][0]);
+        own.template decode<C, RAW>(a, scale[j][0]);
         if (a.span == STEP) {
             now[0] = own;
             scale[j][1].arrived();
             scale[j][1].large = scale[j][0].large, scale[j][1].large_minimum = scale[j][0].large_minimum;
-            now[1].template decode<C, O == HALF>(a, scale[j][1]);
+            now[1].template decode<C, RAW>(a, scale[j][1]);
         } else {
             const bool odd = threadIdx.x >> 4 & 1;
             const Group other = {across<16>(own.scale), across<16>(own.bias), across<16>(own.zero)};
@@ -346,8 +350,8 @@ __global__ void __launch_bounds__(N_MAX) group(const int* __restrict__ idx, int 
 
 // ---- Activations for the tiles ----
 
-// By rows and 64 columns: the float16 numbers, PAIR's high ones before the low ones, and behind them PAIR's five facts: the
-// power of two, and the sums of each 16 columns. In units of 16 bytes
+// By rows and 64 columns: the float16 numbers, PAIR's high ones before the low ones, and behind them PAIR's seven facts: the
+// power of two, the sums of each 16 columns, and which numbers were left out, a bit each: see `column_of`. In units of 16 bytes
 struct Input {
     uint4* part;
     float* power;  // HALF: what a row's numbers are to be multiplied by
@@ -355,9 +359,72 @@ struct Input {
 __host__ __device__ constexpr int units(Mode o) { return o == PAIR ? 18 : 8; }
 size_t input_bytes(Mode o, size_t rows, int columns) { return rows * (size_t(divide_up(columns, SEG)) * units(o) * 16 + (o == HALF ? 4 : 0)) + 15; }
 
+// The column of a lane's number i, or of bit `lane` of word i
+__device__ __forceinline__ int column_of(int lane, int i) { return lane / 2 * 4 + lane % 2 + 2 * i; }
+
+// The huge ones of a wave's 64 numbers: while more than half of those that are not 0 are smaller than 2^-20 of the largest, it is set
+// to 0 with what is close to it. (Two float16 hold all digits of a number down to 2^-27 of the largest.) But not if there are many like it, for where
+// most numbers are almost nothing, that makes no outliers of the others: for x no more than 8 may be at or above a 32nd of the largest. DOWN: see
+// take_together. `taken`: which ones.
+template <bool DOWN>
+struct Huge {
+    float (&v)[2];
+    float& peak;
+    uint32_t (&taken)[2];
+    static __device__ __forceinline__ int count(bool a, bool b) { return __builtin_popcount(__builtin_amdgcn_ballot_w32(a)) + __builtin_popcount(__builtin_amdgcn_ballot_w32(b)); }
+    __device__ __forceinline__ bool more() const {
+        const float limit = peak * 0x1p-20f;
+        const auto small = [&](float a) { return a != 0.f && fabsf(a) < limit; };
+        const int less = count(small(v[0]), small(v[1]));
+        if (!less || !(peak <= 3.4e38f)) return false;
+        return less > count(v[0] != 0.f, v[1] != 0.f) - less && (DOWN || count(fabsf(v[0]) >= peak * (1.f / 32), fabsf(v[1]) >= peak * (1.f / 32)) <= 8);
+    }
+    __device__ __forceinline__ void take() {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const bool large = fabsf(v[i]) >= peak * 0.125f;
+            taken[i] |= __builtin_amdgcn_ballot_w32(large);
+            if (large) v[i] = 0.f;
+        }
+        peak = largest(fmaxf(fabsf(v[0]), fabsf(v[1])));
+    }
+};
+// Before down a number is taken out only if no more than 4 of the 8 times 32 columns of four waves have one at or above a 32nd of it: in a pick whose
+// gates are nearly all below zero 32 columns have one or two ordinary numbers beside almost nothing, but so have their neighbours. The block's waves go
+// on together, as long as one of them took something out.
+__device__ __forceinline__ void take_together(Huge<true> huge) {
+    __shared__ float tops[WAVES];
+    __shared__ uint32_t beside[WAVES][4], on[WAVES];
+    const int lane = threadIdx.x & 31, wave = uniform(threadIdx.x >> 5), four = wave & ~3;
+    bool want = huge.more(), went = want;
+    for (;;) {
+        if (lane == 0) tops[wave] = want ? huge.peak : INFINITY, on[wave] = went;
+        barrier();
+        uint32_t any = 0;
+#pragma unroll
+        for (int i = 0; i < WAVES; ++i) any |= on[i];
+        if (!any) {
+            barrier();  // the next columns' tops come into the same place
+            return;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float least = tops[four + i] * (1.f / 32);
+            const uint32_t such = __builtin_amdgcn_ballot_w32(fabsf(huge.v[0]) >= least || fabsf(huge.v[1]) >= least);  // lanes 0 .. 15 have the first 32
+            if (lane == 0) beside[four + i][wave & 3] = ((such & 0xffff) != 0) + (such >> 16 != 0);
+        }
+        barrier();
+        uint32_t groups = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) groups += beside[wave][i];
+        went = want && groups <= 4;
+        if (went) huge.take(), want = huge.more();
+    }
+}
+
 // Grid (rows of x). Rows from `*rows` on are left out. A wave takes 64 columns, a lane two that lie side by side in the operand:
-// codes are decoded in the order 0 2 1 3 of each four columns.
-template <Mode O>
+// codes are decoded in the order 0 2 1 3 of each four columns. DOWN: x is what goes into down.
+template <Mode O, bool DOWN>
 __global__ void __launch_bounds__(THREADS) prepare(const float* __restrict__ x, int columns, const int* rows, Input out) {
     __shared__ float peaks[WAVES];
     const int lane = threadIdx.x & 31, wave = uniform(threadIdx.x >> 5), row = blockIdx.x, segments = divide_up(columns, SEG);
@@ -375,17 +442,27 @@ __global__ void __launch_bounds__(THREADS) prepare(const float* __restrict__ x, 
         up = peak > 0.f ? 13 - ilogbf(peak) : 0;
         if (threadIdx.x == 0) out.power[row] = __builtin_ldexpf(1.f, -up);
     }
-    for (int seg = wave; seg < segments; seg += WAVES) {
-        const int c = seg * SEG + lane / 2 * 4 + lane % 2;
-        const float v[2] = {c < columns ? x[c] : 0.f, c + 2 < columns ? x[c + 2] : 0.f};
+    // take_together needs all waves each time
+    constexpr bool TOGETHER = O == PAIR && DOWN;
+    for (int seg = wave; seg < (TOGETHER ? divide_up(segments, WAVES) * WAVES : segments); seg += WAVES) {
+        const int c = seg * SEG + column_of(lane, 0);
+        float v[2] = {c < columns ? x[c] : 0.f, c + 2 < columns ? x[c + 2] : 0.f};
         uint4* to = out.part + (size_t(row) * segments + seg) * units(O);
         if (O == PAIR) {
-            const float peak = largest(fmaxf(fabsf(v[0]), fabsf(v[1])));
+            float peak = largest(fmaxf(fabsf(v[0]), fabsf(v[1])));
+            uint32_t taken[2] = {};
+            Huge<TOGETHER> huge{v, peak, taken};
+            if constexpr (TOGETHER) {
+                take_together(huge);
+                if (seg >= segments) return;
+            } else {
+                while (huge.more()) huge.take();
+            }
             up = min(14 + 127 - int(__float_as_uint(peak) >> 23), 127);  // the largest into [2^14, 2^15), unless it is tiny
             float sum = v[0] + v[1];
             sum += across<1>(sum), sum += across<2>(sum), sum += across<4>(sum);
             float* facts = reinterpret_cast<float*>(to + 16);
-            if (lane == 0) facts[0] = __int_as_float(up);
+            if (lane == 0) facts[0] = __int_as_float(up), facts[5] = __uint_as_float(taken[0]), facts[6] = __uint_as_float(taken[1]);
             if (lane % 8 == 0) facts[1 + lane / 8] = sum;
         }
         Half2 high, low;
@@ -442,7 +519,7 @@ __global__ void __launch_bounds__(THREADS) rows(Stack a, Stack b, const int* __r
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             Group group[2];
-            now.arrived(a, j, group);
+            now.template arrived<O == HALF>(a, j, group);
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const Group& g = group[i];
@@ -520,12 +597,71 @@ __device__ __forceinline__ Float8 accumulate(const Eight& a, const Eight& b, Flo
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(Half16, a), __builtin_bit_cast(Half16, b), c);
 }
 
+// Weight c of a lane's row (lane % 16) of a strip, in float32
+template <Code C>
+__device__ __forceinline__ float weight_at(const Stack& w, const uint8_t* expert, int strip, int c) {
+    Codes<C> codes;
+    Loaded from;
+    Group g;
+    codes.load(w, expert, strip, c / STEP);
+    from.load_large(w, expert, strip, c);
+    from.template load<C>(w, expert, strip, c);
+    g.template decode<C, true>(w, from);
+    const uint32_t byte = codes.quad(c % STEP / 4, w.at.is_signed) >> c % 4 * 8 & 255u;
+    if (C == FP8) return g.scale * (half_at(fp8_halves(byte)) * float(1 << FP8_POWER));
+    return fmaf(g.scale, float(int(byte) - g.zero), g.bias);
+}
+
+// Adds to a lane's sums the products of what was left out of x. `steps`: bit s % 32 is set if there may be some in segment s. row_of [16 G]: the
+// tokens' rows of x and `values`. For a tile's threads.
+template <Code C, int G>
+__device__ __forceinline__ void add_large(const Stack& a, const uint8_t* const (&expert)[2], const int (&strip)[2], const Input& x, const float* values, const int* row_of,
+                                          int count, uint32_t steps, Float8 (&sum)[2][G]) {
+    __shared__ uint32_t of[WAVES];
+    const int lane = threadIdx.x & 31, odd = lane >> 4, segments = divide_up(a.columns, SEG);
+    const auto join = [](uint32_t v) {
+        v |= across<1>(v), v |= across<2>(v), v |= across<4>(v), v |= across<8>(v);
+        return v | across<16>(v);
+    };
+    steps = join(steps);
+    if (lane == 0) of[threadIdx.x >> 5] = steps;
+    barrier();
+#pragma unroll
+    for (const uint32_t w : of) steps |= w;
+    if (!steps) return;
+#pragma nounroll
+    for (int s = 0; s < segments; ++s) {
+        if (!(steps >> s % 32 & 1)) continue;
+        uint32_t bits[G][8][2], left[2] = {};
+#pragma unroll
+        for (int i = 0; i < G * 8; ++i) {
+            const int t = i / 8 * 16 + i % 8 * 2 + odd;
+            uint2 v = {};
+            if (t < count) v = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint32_t*>(x.part + (size_t(row_of[t]) * segments + s) * units(PAIR) + 17) + 1);
+            left[0] |= bits[i / 8][i % 8][0] = v.x, left[1] |= bits[i / 8][i % 8][1] = v.y;
+        }
+#pragma nounroll
+        for (int i = 0; i < 2; ++i)
+            for (uint32_t all = uniform(join(left[i])); all; all &= all - 1) {
+                const int bit = __builtin_ctz(all), c = s * SEG + column_of(bit, i);
+                const float w[2] = {weight_at<C>(a, expert[0], strip[0], c), weight_at<C>(a, expert[1], strip[1], c)};
+#pragma unroll
+                for (int e = 0; e < G * 8; ++e) {
+                    if (!(bits[e / 8][e % 8][i] >> bit & 1)) continue;
+                    const float v = values[size_t(row_of[e / 8 * 16 + e % 8 * 2 + odd]) * a.columns + c];
+                    sum[0][e / 8][e % 8] = fmaf(w[0], v, sum[0][e / 8][e % 8]), sum[1][e / 8][e % 8] = fmaf(w[1], v, sum[1][e / 8][e % 8]);
+                }
+            }
+    }
+}
+
 // Grid (strips / 8 of gate and up or / 16 of down, tiles), for tiles of up to 16 G tokens. A wave has two strips: GATED, one of a
 // and the same of b, else two of a. Lanes r and r + 16 bring their rows r, of two steps the first and the second, which they
 // exchange, and hold the outputs of those rows for the even and the odd tokens. While a segment is multiplied, the next is on
-// its way into registers. x is by tokens, or by slots; out [slot][rows].
+// its way into registers. x and what it was made of, `values`, are by tokens, or by slots; out [slot][rows].
 template <Code C, Mode O, bool GATED, int G>
-__global__ void __launch_bounds__(THREADS) tile(Stack a, Stack b, Plan plan, bool by_token, Input x, Ending ending, float* __restrict__ out) {
+__global__ void __launch_bounds__(THREADS) tile(Stack a, Stack b, Plan plan, bool by_token, Input x, const float* __restrict__ values, Ending ending,
+                                                   float* __restrict__ out) {
     constexpr int XP = O == PAIR ? 2 : 1, TOKENS = 16 * G, WIDE = 2 * SEG, UNITS = units(O), EACH = divide_up(TOKENS * UNITS, THREADS);
     if (int(blockIdx.y) >= plan.counts[0]) return;
     // The gaps keep the lanes off each other's banks.
@@ -563,6 +699,7 @@ __global__ void __launch_bounds__(THREADS) tile(Stack a, Stack b, Plan plan, boo
     // that a token's sums do not depend on its tile.
     const int start = int(blockIdx.x * 5 + e * 3) % segments;
     fetch(start);
+    uint32_t large = 0;  // the segments where this thread saw that activations were left out
     for (int n = 0; n < segments; ++n) {
         barrier();
 #pragma unroll
@@ -580,6 +717,7 @@ __global__ void __launch_bounds__(THREADS) tile(Stack a, Stack b, Plan plan, boo
                     to[2][t % 2][where] = __uint_as_float(next[i].z), to[3][t % 2][where] = __uint_as_float(next[i].w);
                 } else {
                     to[4][t % 2][where] = __uint_as_float(next[i].x);
+                    if (next[i].y | next[i].z) large |= 1u << (start + n) % segments % 32;
                 }
             }
         }
@@ -587,7 +725,7 @@ __global__ void __launch_bounds__(THREADS) tile(Stack a, Stack b, Plan plan, boo
         Group now[2][2];  // of the lane's two steps
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            ahead.arrived(a, j, now[j]);
+            ahead.template arrived<O == HALF>(a, j, now[j]);
 #pragma unroll
             for (int i = 0; i < 2; ++i) operands[j][i] = operand<O>(ahead.codes[j][i], now[j][i], a.at.is_signed);
         }
@@ -657,6 +795,7 @@ __global__ void __launch_bounds__(THREADS) tile(Stack a, Stack b, Plan plan, boo
             }
         }
     }
+    if constexpr (O == PAIR) add_large<C, G>(a, expert, strip, x, values, row_of, count, large, sum);
 #pragma unroll
     for (int g = 0; g < G; ++g)
 #pragma unroll
@@ -733,11 +872,11 @@ void run_tiles(const Call& c, const Room& room) {
     float *const f = reinterpret_cast<float*>(c.scratch + room.f), *const d = reinterpret_cast<float*>(c.scratch + room.d);
     const auto grid = [&](int strips) { return dim3(divide_up(strips, WAVES), room.tiles); };
     group<<<1, N_MAX, 0, c.s>>>(c.idx, room.picks, c.k, c.n, room.tokens, plan);
-    prepare<O><<<c.m, THREADS, 0, c.s>>>(c.x, c.h, nullptr, x);
-    if (c.limit == 0.f) tile<C, O, true, G><<<grid(c.ffn / ROWS), THREADS, 0, c.s>>>(c.gate, c.up, plan, true, x, {}, f);
-    else tile<C, O, false, G><<<grid(divide_up(c.ffn / ROWS, 2)), THREADS, 0, c.s>>>(c.up, c.up, plan, true, x, {c.limit}, f);
-    prepare<O><<<room.picks, THREADS, 0, c.s>>>(f, c.ffn, plan.counts + 1, fs);
-    tile<C, O, false, G><<<grid(divide_up(c.h / ROWS, 2)), THREADS, 0, c.s>>>(c.down, c.down, plan, false, fs, {}, d);
+    prepare<O, false><<<c.m, THREADS, 0, c.s>>>(c.x, c.h, nullptr, x);
+    if (c.limit == 0.f) tile<C, O, true, G><<<grid(c.ffn / ROWS), THREADS, 0, c.s>>>(c.gate, c.up, plan, true, x, c.x, {}, f);
+    else tile<C, O, false, G><<<grid(divide_up(c.ffn / ROWS, 2)), THREADS, 0, c.s>>>(c.up, c.up, plan, true, x, c.x, {c.limit}, f);
+    prepare<O, true><<<room.picks, THREADS, 0, c.s>>>(f, c.ffn, plan.counts + 1, fs);
+    tile<C, O, false, G><<<grid(divide_up(c.h / ROWS, 2)), THREADS, 0, c.s>>>(c.down, c.down, plan, false, fs, f, {}, d);
     combine<<<dim3(divide_up(c.h, THREADS), c.m), THREADS, 0, c.s>>>(d, plan.slot_of, c.idx, c.weight, c.n, c.k, c.h, c.y);
 }
 
@@ -746,10 +885,10 @@ void run_rows(const Call& c, const Room& room) {
     const Input x = input(O, c.scratch + room.x, c.m, c.h), fs = input(O, c.scratch + room.f_input, room.picks, c.ffn);
     float *const f = reinterpret_cast<float*>(c.scratch + room.f), *const d = reinterpret_cast<float*>(c.scratch + room.d);
     const auto grid = [&](int blocks) { return dim3(blocks, room.picks); };
-    if (O == HALF) prepare<O><<<c.m, THREADS, 0, c.s>>>(c.x, c.h, nullptr, x);
+    if (O == HALF) prepare<O, false><<<c.m, THREADS, 0, c.s>>>(c.x, c.h, nullptr, x);
     if (c.limit == 0.f) rows<C, O, true><<<grid(c.ffn / ROWS), THREADS, 0, c.s>>>(c.gate, c.up, c.idx, c.n, c.k, true, c.x, x, {}, f);
     else rows<C, O, false><<<grid(divide_up(c.ffn / ROWS, 2)), THREADS, 0, c.s>>>(c.up, c.up, c.idx, c.n, c.k, true, c.x, x, {c.limit}, f);
-    if (O == HALF) prepare<O><<<room.picks, THREADS, 0, c.s>>>(f, c.ffn, nullptr, fs);
+    if (O == HALF) prepare<O, true><<<room.picks, THREADS, 0, c.s>>>(f, c.ffn, nullptr, fs);
     rows<C, O, false><<<grid(divide_up(c.h / ROWS, 2)), THREADS, 0, c.s>>>(c.down, c.down, c.idx, c.n, c.k, false, f, fs, {}, d);
     combine<<<dim3(divide_up(c.h, THREADS), c.m), THREADS, 0, c.s>>>(d, nullptr, c.idx, c.weight, c.n, c.k, c.h, c.y);
 }

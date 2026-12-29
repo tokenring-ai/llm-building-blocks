@@ -111,12 +111,12 @@ class FakeSession:
 class Lossy(unittest.TestCase):
     LOSSY = {"why": "rounded", "limit": {"y": 0.1}, "median_limit": 0.05}
 
-    def judged(self, factor, lossy=True):
+    def judged(self, factor, lossy=True, **more):
         """runner.test of an implementation of moe-experts that is wrong by `factor`, on its first case."""
         good = next(i for i in manifest.implementations(ROOT) if i.primitive == "moe-experts" and i.name == "cuda-grouped")
         cases, ref = good.module("cases"), good.module("reference")
         case = next(c for c in cases.TESTS if c[0] == "experts")
-        impl = mock.Mock(lib="", manifest={"ops": {"experts": {}}, "lossy": {"experts": self.LOSSY} if lossy else {}})
+        impl = mock.Mock(lib="", manifest={"ops": {"experts": {}}, "lossy": {"experts": {**self.LOSSY, **more}} if lossy else {}})
         impl.module = lambda name: mock.Mock(wraps=cases, TESTS=[case], BOUNDS=cases.BOUNDS) if name == "cases" else ref
         with mock.patch.object(runner, "Session", FakeSession), mock.patch.object(FakeSession, "factor", factor):
             return runner.test(impl)
@@ -134,6 +134,13 @@ class Lossy(unittest.TestCase):
         for factor in (1.07, 0.0, float("nan")):  # 1.07 is only beyond the median token's limit
             self.assertTrue(self.judged(factor)["failures"], factor)
 
+    def test_an_exception_is_measured_and_held_to_no_limit_but_must_be_finite(self):
+        always = {"except": {"m": "each case has tokens"}}
+        r = self.judged(3.0, **always)
+        self.assertEqual((r["failures"], r["worst"], r["lossy"]), ([], {}, {}))
+        self.assertAlmostEqual(r["excepted"]["experts"], 2.0, places=4)
+        self.assertTrue(self.judged(float("nan"), **always)["failures"])
+
     def test_an_exact_implementation_may_not_be_called_lossy(self):
         self.assertIn("within the bound", self.judged(1.0)["failures"][0])
 
@@ -147,6 +154,7 @@ class LossyManifests(unittest.TestCase):
         bounds = good.module("cases").BOUNDS[op]
         whole = {"why": "x", "limit": {k: 0.1 for k in bounds}, "median_limit": 0.05}
         for lossy, count in ((whole, 0), ({**whole, "why": ""}, 1), ({**whole, "limit": {}}, 1), ({**whole, "median_limit": 0.2}, 1),
+                             ({**whole, "except": {"m": "x"}}, 0), ({**whole, "except": {"m": ""}}, 1),
                              ({**whole, "limit": bounds, "median_limit": 0}, 1)):
             def change(d):
                 m = json.loads((d / "impl.json").read_text())

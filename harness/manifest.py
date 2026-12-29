@@ -20,7 +20,7 @@ LICENCE_WORDS = {
     "GPL-3.0-or-later": "gnu general public license version 3",
 }
 LIMITS = ("min", "max", "multiple_of", "values")
-LOSSY = ("why", "limit", "median_limit")  # of an operation that knowingly misses its accuracy bound
+LOSSY = ("why", "limit", "median_limit")  # of an operation that knowingly misses its accuracy bound; "except" may be there too
 
 
 @dataclasses.dataclass
@@ -103,12 +103,14 @@ def problems(impl):
         bounds = impl.module("cases").BOUNDS.get(op, {})
         if op not in m["ops"]:
             out.append(f"lossy: {op!r} is not among its operations")
-        elif set(lossy) != set(LOSSY) or not lossy["why"] or set(lossy["limit"]) != set(bounds):
+        elif set(lossy) - {"except"} != set(LOSSY) or not lossy["why"] or set(lossy["limit"]) != set(bounds):
             out.append(f"lossy.{op}: needs 'why', a 'limit' for each of {', '.join(bounds)}, and a 'median_limit'")
         elif min(lossy["limit"].values()) < lossy["median_limit"]:
             out.append(f"lossy.{op}: the median token's limit is above the worst token's")
         elif any(lossy["limit"][k] <= bounds[k] for k in bounds):
             out.append(f"lossy.{op}: a limit within the accuracy bound is not lossy")
+        elif not all(lossy.get("except", {}).values()):
+            out.append(f"lossy.{op}.except: needs a reason for each parameter")
     if not any((impl.dir / f).is_file() for f in ("binding.cpp", "binding.mm")):
         out.append("no binding.cpp or binding.mm")
     if not (impl.dir / "CMakeLists.txt").is_file():

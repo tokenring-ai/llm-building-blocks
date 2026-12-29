@@ -1,10 +1,10 @@
 {
  "implementation": "cuda-strata-fp4",
- "source_sha256": "d32562092e96cefaa5d3e038fd86d7fdaa91ee1914bbc946bb48e361175695ed",
- "date": "2026-12-25",
+ "source_sha256": "a539c5ef0b57698cab648564ab7a04e51b21ceb19c0730b9e6d04e3be5fffeae",
+ "date": "2026-12-28",
  "hardware": {
   "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
-  "driver": "620.70.06"
+  "driver": "620.70.10"
  },
  "largest_error": {
   "experts": {
@@ -33,9 +33,9 @@
     "type": 100
    },
    "calls_per_batch": 512,
-   "median_us": 45.515,
-   "min_us": 45.502,
-   "max_us": 45.54,
+   "median_us": 46.02,
+   "min_us": 46.004,
+   "max_us": 46.04,
    "error": {
     "y": 0.12400597402924447
    },
@@ -52,9 +52,9 @@
     "type": 100
    },
    "calls_per_batch": 128,
-   "median_us": 204.516,
-   "min_us": 204.04,
-   "max_us": 205.026,
+   "median_us": 195.79,
+   "min_us": 195.261,
+   "max_us": 196.002,
    "error": {
     "y": 0.1748799361964651
    },
@@ -71,9 +71,9 @@
     "type": 100
    },
    "calls_per_batch": 64,
-   "median_us": 391.498,
-   "min_us": 391.165,
-   "max_us": 391.998,
+   "median_us": 387.662,
+   "min_us": 387.019,
+   "max_us": 388.119,
    "error": {
     "y": 0.3155556672376523
    },

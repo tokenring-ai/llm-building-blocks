@@ -381,27 +381,40 @@ __device__ __forceinline__ int flip(int token) { return token >> 2 & 1; }
 // The bits of the lanes for which `yes` holds
 __device__ __forceinline__ uint32_t lanes(bool yes) { return __builtin_amdgcn_ballot_w32(yes); }
 
-// Of a wave's N * 32 numbers: while the largest is more than TIMES times as large as more than half of those that are not 0, it is taken out with
-// what is close to it, and after that THEN times is enough. `there`: the numbers are to be written. Returns whether there was any.
 template <int N>
 __device__ __forceinline__ float largest(const float (&v)[N]) {
     float most = fabsf(v[0]);
     UNROLL for (int i = 1; i < N; ++i) most = fmaxf(most, fabsf(v[i]));
     return wave_max(most);
 }
-template <int TIMES, int THEN, int N>
-__device__ __forceinline__ bool take_large(float (&v)[N], float& peak, size_t at, int place, bool there, const Input& out) {
-    const int lane = threadIdx.x & 31;
-    uint32_t taken[N] = {};
+// The huge ones of a wave's N * 32 numbers. While the largest is more than TIMES times as large as more than half of those that are not 0, it is
+// taken out with what is close to it, and after that THEN times is enough. But not if there are many like it, for where most numbers are almost
+// nothing, that makes no outliers of the others: for x no more than 4 of 32 numbers, 8 of 64, may be at or above a 32nd of the largest. DOWN: see
+// take_together.
+template <int TIMES, int THEN, int N, bool DOWN>
+struct Huge {
+    float (&v)[N];
+    float& peak;
+    size_t at;
+    int place;
+    bool there;  // the numbers are to be written
+    const Input& out;
     int half = 0;
-    UNROLL for (int i = 0; i < N; ++i) half += __builtin_popcount(lanes(v[i] != 0.f));
-    half /= 2;
+    uint32_t taken[N] = {};
     bool any = false;
-    for (;;) {
+
+    __device__ __forceinline__ Huge(float (&v)[N], float& peak, size_t at, int place, bool there, const Input& out) : v(v), peak(peak), at(at), place(place), there(there), out(out) {
+        UNROLL for (int i = 0; i < N; ++i) half += __builtin_popcount(lanes(v[i] != 0.f));
+        half /= 2;
+    }
+    __device__ __forceinline__ bool more() const {
         const float below = peak * (any ? 1.f / THEN : 1.f / TIMES);
-        int small = 0;
-        UNROLL for (int i = 0; i < N; ++i) small += __builtin_popcount(lanes(v[i] != 0.f && fabsf(v[i]) < below));
-        if (small <= half || !(peak <= 3.4e38f)) break;
+        int small = 0, others = 0;
+        UNROLL for (int i = 0; i < N; ++i) small += __builtin_popcount(lanes(v[i] != 0.f && fabsf(v[i]) < below)), others += __builtin_popcount(lanes(fabsf(v[i]) >= peak * (1.f / 32)));
+        return small > half && (DOWN || others <= (N == 1 ? 4 : 8)) && peak <= 3.4e38f;
+    }
+    __device__ __forceinline__ void take() {
+        const int lane = threadIdx.x & 31;
         UNROLL for (int i = 0; i < N; ++i) {
             const bool large = fabsf(v[i]) >= peak * 0.125f;
             taken[i] |= lanes(large);
@@ -411,14 +424,47 @@ __device__ __forceinline__ bool take_large(float (&v)[N], float& peak, size_t at
         peak = largest(v);
         any = true;
     }
-    if (there && lane < N)
-        UNROLL for (int i = 0; i < N; ++i)
-            if (lane == i) out.taken[(at * N + i) * 16 + place] = taken[i];
-    return any;
+    // Returns whether there was any
+    __device__ __forceinline__ bool done() const {
+        const int lane = threadIdx.x & 31;
+        if (there && lane < N)
+            UNROLL for (int i = 0; i < N; ++i)
+                if (lane == i) out.taken[(at * N + i) * 16 + place] = taken[i];
+        return any;
+    }
+};
+
+// Before `down` a number is taken out only if no more than 4 of the 8 times 32 columns around it have one at or above a 32nd of it: in a token whose gates
+// are nearly all below zero 32 columns have one or two ordinary numbers beside almost nothing, but so have their neighbours. The block's waves go on
+// together, as long as one of them took something out.
+template <int TIMES, int THEN, int N>
+__device__ __forceinline__ void take_together(Huge<TIMES, THEN, N, true>& huge) {
+    constexpr int AROUND = 8 / N;  // waves
+    __shared__ float tops[WAVES];
+    __shared__ uint32_t beside[WAVES][AROUND], on[WAVES];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, first = wave / AROUND * AROUND;
+    bool want = huge.more(), went = want;
+    for (;;) {
+        if (lane == 0) tops[wave] = want ? huge.peak : INFINITY, on[wave] = went;
+        barrier();
+        uint32_t any = 0;
+        UNROLL for (uint32_t w : on) any |= w;
+        if (!any) return;
+        UNROLL for (int i = 0; i < AROUND; ++i) {
+            uint32_t such = 0;
+            UNROLL for (int n = 0; n < N; ++n) such |= lanes(fabsf(huge.v[n]) >= tops[first + i] * (1.f / 32));
+            if (lane == 0) beside[first + i][wave - first] = N == 1 ? such != 0 : ((such & 0xffff) != 0) + (such >> 16 != 0);
+        }
+        barrier();
+        uint32_t groups = 0;
+        UNROLL for (uint32_t w : beside[wave]) groups += w;
+        went = want && groups <= 4;
+        if (went) huge.take(), want = huge.more();
+    }
 }
 
 // Writes a block's SPREAD columns of token t: this thread has the EACH columns from j on, zeros from column k on.
-// TIMES: of integers, see take_large; with 16 for x ordinary ones were taken out too, and a batch of Q4_K took up to 1.6 times as long. Two float16 hold all digits of a number down to 2^-27 of the largest.
+// TIMES: of integers, see Huge; with 16 for x ordinary ones were taken out too, and a batch of Q4_K took up to 1.6 times as long. Two float16 hold all digits of a number down to 2^-27 of the largest.
 template <int F, bool ROUNDED, int TIMES>
 __device__ __forceinline__ void split(float (&v)[EACH<F>], int j, int t, int k, const Input& out) {
     const int lane = threadIdx.x & 31, token = t % 16, seg = j / SEG<F>, place = token % 2 * 8 + token / 2;
@@ -430,9 +476,16 @@ __device__ __forceinline__ void split(float (&v)[EACH<F>], int j, int t, int k, 
     } else if constexpr (F == BF16) {
         const uint32_t mine = max(__float_as_uint(fabsf(v[0])), __float_as_uint(fabsf(v[1])));
         const uint32_t bits = over_lanes(mine, [](uint32_t a, uint32_t b) { return max(a, b); });  // of a NaN too
-        if (j >= up(k, SEG<F>) * SEG<F>) return;  // whole waves
+        const bool there = j < up(k, SEG<F>) * SEG<F>;  // whole waves
         float peak = __uint_as_float(bits);
-        const bool large = take_large<1 << 20, 1 << 20>(v, peak, at, place, true, out);
+        Huge<1 << 20, 1 << 20, 2, (TIMES > 32)> huge(v, peak, at, place, there, out);
+        if constexpr (TIMES > 32) {
+            take_together(huge);
+        } else {
+            while (huge.more()) huge.take();
+        }
+        if (!there) return;
+        const bool large = huge.done();
         const int by = lift(__float_as_uint(peak));
         const Pair a = halves(__builtin_ldexpf(v[0], by)), b = halves(__builtin_ldexpf(v[1], by));
         uint32_t* to = reinterpret_cast<uint32_t*>(number) + token * (SEG<F> / 2) + lane;
@@ -454,7 +507,7 @@ __device__ __forceinline__ void split(float (&v)[EACH<F>], int j, int t, int k, 
         const auto plus = [](float a, float b) { return a + b; };
         const bool there = seg < up(k, SEG<F>);  // whole waves
         float top = four(wave_max(fabsf(v[0])), larger);
-        // take_large for a segment
+        // Huge for a segment
         const auto small = [&] { return float(__builtin_popcount(lanes(v[0] != 0.f && top <= 3.4e38f && fabsf(v[0]) < top * 0x1p-20f))); };
         uint32_t taken = 0;
         bool large = false;
@@ -470,14 +523,32 @@ __device__ __forceinline__ void split(float (&v)[EACH<F>], int j, int t, int k, 
         };
         if (either(count > 0.f)) {
             const float half = four(float(__builtin_popcount(lanes(v[0] != 0.f))), plus) / 2;
-            while (either(count > half)) {
-                const bool mine = count > half && fabsf(v[0]) >= top * 0.125f;
-                large |= count > half;
+            // Are there no more like the largest than Huge and take_together allow?
+            const auto few = [&] {
+                if constexpr (TIMES > 32) {
+                    if (lane == 0) most[threadIdx.x >> 5] = top;
+                    barrier();
+                    const uint32_t such = (lanes(fabsf(v[0]) >= most[0] * (1.f / 32)) != 0) | (lanes(fabsf(v[0]) >= most[4] * (1.f / 32)) != 0) << 1;
+                    if (lane == 0) of[threadIdx.x >> 5] = such;
+                    barrier();
+                    uint32_t groups = 0;
+                    UNROLL for (uint32_t w : of) groups += w >> (threadIdx.x >> 7) & 1;
+                    barrier();
+                    return groups <= 4;
+                } else {
+                    return four(float(__builtin_popcount(lanes(fabsf(v[0]) >= top * (1.f / 32)))), plus) <= 8.f;
+                }
+            };
+            bool more = few() && count > half;  // `few` has barriers
+            while (either(more)) {
+                const bool mine = more && fabsf(v[0]) >= top * 0.125f;
+                large |= more;
                 taken |= lanes(mine);
                 if (mine && there) out.large[(at * SEG<F> + j % SEG<F>) * 16 + place] = v[0];
                 if (mine) v[0] = 0.f;
                 top = four(wave_max(fabsf(v[0])), larger);
                 count = four(small(), plus);
+                more = few() && count > half;
             }
         }
         if (there && lane == 0) out.taken[(at * 4 + j % SEG<F> / 32) * 16 + place] = taken;
@@ -496,7 +567,13 @@ __device__ __forceinline__ void split(float (&v)[EACH<F>], int j, int t, int k, 
         // -2048 .. 2048
         const bool finite = !lanes(!isfinite(v[0]));
         float peak = wave_max(fabsf(v[0]));
-        const bool large = take_large<TIMES, 16>(v, peak, at, place, j < k, out);
+        Huge<TIMES, 16, 1, (TIMES > 32)> huge(v, peak, at, place, j < k, out);
+        if constexpr (TIMES > 32) {
+            take_together(huge);
+        } else {
+            while (huge.more()) huge.take();
+        }
+        const bool large = huge.done();
         const int e = min(126, peak > 0.f ? 22 - ilogbf(peak) : 0);
         const int X = min((1 << 23) - 1, int(rintf(scalbnf(v[0], e)))), low = ((X + 2048) & 4095) - 2048;
         const float by = finite ? scalbnf(1.f, -e) : NAN;

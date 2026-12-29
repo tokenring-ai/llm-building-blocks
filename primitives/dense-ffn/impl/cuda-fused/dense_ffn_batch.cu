@@ -83,19 +83,44 @@ __device__ __forceinline__ uint32_t any_step(uint32_t steps) {
     __syncthreads();
     return part[0] | part[1] | part[2] | part[3];
 }
+// In how many of the block's 8 groups of 32 a number reaches a 32nd of the warp's peak.
+__device__ __forceinline__ int groups_near(float v, float peak) {
+    __shared__ float peaks[8];
+    __shared__ int part[8][8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) peaks[warp] = peak;
+    __syncthreads();
+    UNROLL for (int w = 0; w < 8; ++w) {
+        const int n = __any_sync(0xffffffffu, fabsf(v) >= peaks[w] * 0x1p-5f);
+        if (lane == w) part[w][warp] = n;
+    }
+    __syncthreads();
+    int sum = 0;
+    UNROLL for (int w = 0; w < 8; ++w) sum += part[warp][w];
+    __syncthreads();
+    return sum;
+}
 // A warp has 32 columns. While the largest number is more than TIMES times as large as more than half of those that are not 0, it is taken out
 // with what is close to it, and after that 16 times is enough: the group costs its time already. Returns whether there was any.
+//
+// Only if no more than 4 of the 32 reach a 32nd of the largest: beside numbers that are nearly nothing the ordinary ones are no outliers. Before
+// down (TIMES > 32) a token can have so few gates above zero that a group has one to four ordinary numbers and nothing else. So there it is
+// instead: only if no more than 4 of the block's 8 groups have a number that reaches a 32nd of it.
 template <int TIMES>
 __device__ __forceinline__ bool take_large(float& v, float& peak, size_t place, bool there, const Large& out) {
     uint32_t taken = 0;
     const int half = __popc(__ballot_sync(0xffffffffu, v != 0.f)) / 2;
     for (;;) {
         const uint32_t small = __ballot_sync(0xffffffffu, v != 0.f && fabsf(v) < peak * (taken ? 0x1p-4f : 1.f / TIMES));
-        if (__popc(small) <= half || !(peak <= 3.4e38f)) {
-            if (there && (threadIdx.x & 31) == 0) out.mask[place] = taken;
-            return taken != 0;
+        bool go = __popc(small) > half && peak <= 3.4e38f;
+        if constexpr (TIMES > 32) {
+            if (!__syncthreads_or(go)) break;
+            go &= groups_near(v, peak) <= 4;
+            if (!__syncthreads_or(go)) break;
+        } else {
+            if (!go || __popc(__ballot_sync(0xffffffffu, fabsf(v) >= peak * 0x1p-5f)) > 4) break;
         }
-        const bool large = fabsf(v) >= peak * 0.125f;
+        const bool large = go && fabsf(v) >= peak * 0.125f;
         taken |= __ballot_sync(0xffffffffu, large);
         if (large) {
             if (there) out.value[place * 32 + (threadIdx.x & 31)] = v;
@@ -103,8 +128,10 @@ __device__ __forceinline__ bool take_large(float& v, float& peak, size_t place, 
         }
         peak = warp_max(fabsf(v));
     }
+    if (there && (threadIdx.x & 31) == 0) out.mask[place] = taken;
+    return taken != 0;
 }
-// The same for a segment of 128 columns and 2^20. Two float16 have all digits of a number down to 2^-27 of the largest, and few below.
+// The same for a segment of 128 columns, 8 of them and 2^20. Two float16 have all digits of a number down to 2^-27 of the largest, and few below.
 __device__ __forceinline__ bool take_large_of_segment(float& v, float& top, size_t place, bool there, const Large& out) {
     const auto small = [&] { return v != 0.f && top <= 3.4e38f && fabsf(v) < top * 0x1p-20f; };
     const int lane = threadIdx.x & 31, word = threadIdx.x % 128 / 32;
@@ -114,6 +141,7 @@ __device__ __forceinline__ bool take_large_of_segment(float& v, float& top, size
         const float half = segment_sum(v != 0.f ? 0.5f : 0.f);
         for (bool again = true; __syncthreads_or(again);) {
             again = segment_sum(small() ? 1.f : 0.f) > half;
+            again &= segment_sum(fabsf(v) >= top * 0x1p-5f ? 1.f : 0.f) <= 8.f;
             const bool large = again && fabsf(v) >= top * 0.125f;
             taken |= __ballot_sync(0xffffffffu, large);
             if (large) {
@@ -259,7 +287,7 @@ __global__ void __launch_bounds__(256) middle(Middle p, const float* __restrict_
         }
     }
     // Products of a gate and a value differ by much more than hidden states do; with 32 numbers would be taken out all the time.
-    split<F, PARTS, 512>(a, j, t, p.ffn, p.m, out);
+    split<F, PARTS, 128>(a, j, t, p.ffn, p.m, out);
 }
 
 template <int PARTS, bool ROUNDED>

@@ -5,6 +5,9 @@
 //   without DOWN   the hidden state of the slot's token, for gate and up
 //   -DDOWN         silu(gate) * up of the slot
 //
+// An activation far larger than the others of its 32 would take their digits, which shows where it meets only zeros: such ones are taken out, and
+// expert_taken.comp multiplies them.
+//
 // Needs subgroups of exactly 32. A workgroup takes 256 columns of a slot. Dispatch (ceil(cols / 256), slots, 1).
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -12,31 +15,100 @@
 #extension GL_GOOGLE_include_directive : require
 #include "math.glsl"
 layout(local_size_x = 256) in;
+// How many times as large as most of its group an activation is that is taken out; 0: none is. No single weight of IQ4_NL is zero.
+layout(constant_id = 0) const uint TIMES = 32;
 layout(push_constant) uniform Push { uint cols; } p;
 layout(set = 0, binding = 0) readonly buffer X { float x[]; };          // [m][cols], or DOWN: [slots][gate, up][cols]
 layout(set = 0, binding = 1) readonly buffer TokenOf { int token_of[]; };
 layout(set = 0, binding = 2) writeonly buffer Digits { uint digits[]; };  // [slots / 16][cols / 32][3][16 slots][32 columns], bytes
 layout(set = 0, binding = 3) writeonly buffer Scales { float scales[]; };  // [slots / 16][cols / 32][2][16 slots]: scale, and scale * sum of X
+// What was taken out: [slots / 16][cols / 32][16 slots], a bit for each column
+layout(set = 0, binding = 4) writeonly buffer Taken { uint taken[]; };
+
+uint most(uint v) {
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) v = max(v, subgroupShuffleXor(v, o));
+    return v;
+}
+uint count(bool yes) {
+    uint v = yes ? 1 : 0;
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) v += subgroupShuffleXor(v, o);
+    return v;
+}
+uint size_of(float v) { return floatBitsToUint(v) & 0x7fffffffu; }
+
+// Is the largest of these 32 more than `ratio` times as large as more than half of those that are not 0, and are no more than `limit` at or above a 32nd of it?
+bool far(float v, uint top, float ratio, uint limit) {
+    const float largest = uintBitsToFloat(top);
+    const uint less = count(v != 0.0 && abs(v) * ratio < largest), others = count(v != 0.0) - less, near = count(abs(v) >= largest * (1.0 / 32.0));
+    return top < 0x7f800000u && less > others && near <= limit;
+}
+// Sets the largest to 0, with what is close to it, and returns which ones
+uint take(inout float v, inout uint top) {
+    const bool large = abs(v) >= uintBitsToFloat(top) * 0.125;
+    uint these = large ? 1u << gl_SubgroupInvocationID : 0u;
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) these |= subgroupShuffleXor(these, o);
+    if (large) v = 0.0;
+    top = most(size_of(v));
+    return these;
+}
+#ifdef DOWN
+shared uint tops[8], on[8], beside[8];
+#endif
 
 void main() {
     const uint lane = gl_SubgroupInvocationID, slot = gl_WorkGroupID.y, j = gl_WorkGroupID.x * 256 + gl_SubgroupID * 32 + lane;
-    if (token_of[slot] < 0 || j >= p.cols) return;  // whole subgroups
+    if (token_of[slot] < 0) return;
 #ifdef DOWN
     const uint row = slot * 2 * p.cols;
-    const float v = silu(x[row + j]) * x[row + p.cols + j];
+    float v = 0.0;
+    if (j < p.cols) v = silu(x[row + j]) * x[row + p.cols + j];
 #else
-    const float v = x[uint(token_of[slot]) * p.cols + j];
+    if (j >= p.cols) return;  // whole subgroups
+    float v = x[uint(token_of[slot]) * p.cols + j];
 #endif
-    float peak = abs(v);
-    [[unroll]] for (uint o = 1; o < 32; o *= 2) peak = max(peak, subgroupShuffleXor(peak, o));
+    uint top = most(size_of(v));  // of a NaN or an infinity too
+    if (TIMES != 0) {
+        // While the largest is more than TIMES times as large as more than half of those that are not 0, it is taken out with what is close to it, and
+        // after that 16 times is enough: the group costs its time already. But not if there are many like it, for where most numbers are almost nothing,
+        // that makes no outliers of the others.
+        uint bits = 0;
+#ifndef DOWN
+        // No more than 4 of the 32 may be at or above a 32nd of the largest
+        for (float ratio = float(TIMES); far(v, top, ratio, 4); ratio = 16.0) bits |= take(v, top);
+#else
+        // No more than 4 of the workgroup's 8 groups may have a number at or above a 32nd of the largest: in a slot whose gates are nearly all below
+        // zero a group has one or two ordinary numbers, but so have its neighbours. The groups go on together, as long as one of them took something out.
+        bool want = far(v, top, float(TIMES), 32), went = want;
+        while (true) {
+            if (lane == 0) tops[gl_SubgroupID] = want ? top : 0, on[gl_SubgroupID] = went ? 1 : 0;
+            barrier();
+            uint any_ = 0;
+            [[unroll]] for (uint i = 0; i < 8; ++i) any_ |= on[i];
+            if (any_ == 0) break;
+            // For which groups' largest is there such a number among these 32?
+            uint such = 0;
+            [[unroll]] for (uint i = 0; i < 8; ++i) such |= tops[i] != 0 && abs(v) >= uintBitsToFloat(tops[i]) * (1.0 / 32.0) ? 1u << i : 0u;
+            [[unroll]] for (uint o = 1; o < 32; o *= 2) such |= subgroupShuffleXor(such, o);
+            if (lane == 0) beside[gl_SubgroupID] = such;
+            barrier();
+            uint groups = 0;
+            [[unroll]] for (uint i = 0; i < 8; ++i) groups += beside[i] >> gl_SubgroupID & 1;
+            went = want && groups <= 4;
+            if (went) {
+                bits |= take(v, top);
+                want = far(v, top, 16.0, 32);
+            }
+        }
+#endif
+        if (lane == 0 && j < p.cols) taken[(slot / 16 * (p.cols / 32) + j / 32) * 16 + slot % 16] = bits;
+    }
+    if (j >= p.cols) return;  // whole subgroups
+    const float peak = top < 0x7f800000u ? uintBitsToFloat(top) : 0.0;
     int e = min(126, 22 - (int(floatBitsToUint(peak) >> 23) - 127));
     if (roundEven(peak * uintBitsToFloat(uint(e + 127) << 23)) > 8355711.0) --e;  // 0x7f7f7f, the most three digits hold
     int X = int(roundEven(v * uintBitsToFloat(uint(e + 127) << 23)));
     float scale = uintBitsToFloat(uint(127 - e) << 23);
-    // max() may drop a NaN, so ask every value
-    uint wrong = (floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u ? 1 : 0;
-    [[unroll]] for (uint o = 1; o < 32; o *= 2) wrong |= subgroupShuffleXor(wrong, o);
-    if (wrong != 0) {
+    if (top >= 0x7f800000u) {
         X = 0;
         scale = uintBitsToFloat(0x7fc00000u);
     }

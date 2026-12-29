@@ -6,6 +6,7 @@
 #include <type_traits>
 
 #include "arm_cpu.h"
+#include "gguf_blocks.h"
 #include "gguf_matmul.h"
 #include "iq_tables.h"
 
@@ -44,6 +45,8 @@ template <Type T>  // what the decoder leaves on the codes, for the products to 
 constexpr int ZERO = T == Q6_K ? 32 : T == Q3_K ? 4 : 0;
 template <Type T>
 constexpr int DIGITS = T == Q8_0 || T == IQ4_NL || T == IQ4_XS ? 4 : 3;  // of an activation in mul
+template <Type T>  // the formats in which one column of 32 can have a weight of zero and the others not, see take_large
+constexpr bool APART = T < IQ2_XXS;
 
 template <class T>
 INLINE T read(const uint8_t* p) {
@@ -333,16 +336,45 @@ void round32(const float* x, int columns, Token<1>& t) {
     }
 }
 
+// The few activations of 32 beside which the others would lose digits: 0 in `v` then, and add_large multiplies them. While at most
+// four of those that are not 0, and less than half, reach `small` times the largest, it is taken out with what is close to it. (More
+// than four are no outliers but values spread wide, as those between a feed-forward layer's matrices, and each costs a column.)
+// Returns which ones, one bit each, and the largest of the others in `peak`.
+INLINE uint32_t take_large(float32x4_t (&v)[8], float& peak, float small) {
+    uint32_t taken = 0;
+    while (peak < __builtin_inff()) {
+        uint32x4_t high = vdupq_n_u32(0), zeros = high;  // minus their numbers
+        UNROLL for (int i = 0; i < 8; ++i) high = vaddq_u32(high, vcageq_f32(v[i], vdupq_n_f32(peak * small)));
+        const int count = -int32_t(vaddvq_u32(high));
+        if (__builtin_expect(count > 4, 1)) break;
+        UNROLL for (int i = 0; i < 8; ++i) zeros = vaddq_u32(zeros, vceqzq_f32(v[i]));
+        if (2 * count >= 32 + int32_t(vaddvq_u32(zeros))) break;
+        const float close = peak * 0.125f;
+        float32x4_t most = vdupq_n_f32(0);
+        for (int i = 0; i < 8; ++i) {
+            const uint32x4_t bits = {1, 2, 4, 8}, these = vcgeq_f32(vabsq_f32(v[i]), vdupq_n_f32(close));
+            taken |= vaddvq_u32(vandq_u32(these, bits)) << 4 * i;
+            v[i] = vbslq_f32(these, vdupq_n_f32(0), v[i]);
+            most = vmaxq_f32(most, vabsq_f32(v[i]));
+        }
+        peak = vmaxvq_f32(most);
+    }
+    return taken;
+}
+
 // x = scale * (q[0] + q[1] / BASE + q[2] / BASE^2 ...), a scale for each 32 columns. Each digit rounds what the ones before left.
-template <int D, bool TOTAL16>
-void digits(const float* x, int columns, Token<D>& t) {
+// APART: taken[b] tells which of the 32 are not in the digits. An activation is off by at most 2^-24 of the largest, so several
+// that reach a 32nd of it have 19 bits left for where the largest meets a zero; with four digits 2^-31, and 20 for a 2048th.
+template <int D, bool TOTAL16, bool APART>
+void digits(const float* x, int columns, Token<D>& t, uint32_t* taken) {
     if (columns < 256) std::memset(&t, 0, sizeof t);
     for (int b = 0; b < columns / 32; ++b, x += 32) {
-        const float peak = vmaxvq_f32(largest(x, 32));
-        float scale = peak / 127.f, inverse = peak > 0 ? 127.f / peak : 0.f;
-        t.scale[b] = scale;
+        float peak = vmaxvq_f32(largest(x, 32));
         float32x4_t rest[8];
         UNROLL for (int i = 0; i < 8; ++i) rest[i] = vld1q_f32(x + 4 * i);
+        if constexpr (APART) taken[b] = take_large(rest, peak, D == 3 ? 0x1p-5f : 0x1p-11f);
+        float scale = peak / 127.f, inverse = peak > 0 ? 127.f / peak : 0.f;
+        t.scale[b] = scale;
         float total[2] = {}, worth = 1;
         for (int d = 0; d < D; ++d) {
             UNROLL for (int h = 0; h < 2; ++h) {
@@ -594,10 +626,68 @@ I8MM INLINE void product4(const TwoRows* r, const TwoTokens<D>* t, float32x4_t (
         }
 }
 
+// ---- Activations that are not in the digits
+
+struct Large {
+    int column;
+    uint32_t tokens;  // one bit each
+};
+struct Larges {
+    const Large* at;
+    int count;
+    const float* x;  // of the tokens, [k] each
+};
+
+// Adds to `at` the columns of 32 that any of m tokens has left out: bit j of taken[8 t] is column j's.
+int list_large(const uint32_t* taken, int m, int first, Large* at) {
+    uint32_t any = 0;
+    int count = 0;
+    for (int t = 0; t < m; ++t) any |= taken[8 * t];
+    for (; any; any &= any - 1) {
+        const int j = __builtin_ctz(any);
+        at[count] = {first + j, 0};
+        for (int t = 0; t < m; ++t) at[count].tokens |= (taken[8 * t] >> j & 1) << t;
+        ++count;
+    }
+    return count;
+}
+
+// The weight in column c of a row's bytes, rounded once.
+template <Type T>
+INLINE float weight(const uint8_t* row, int c) {
+    const uint8_t* w = row + c / block_columns(T) * block_bytes(T);
+    c %= block_columns(T);
+    if constexpr (T == Q8_0) {
+        return half(w) * float(int8_t(w[2 + c]));
+    } else if constexpr (!SUPER<T>) {
+        return __builtin_fmaf(half(w), float(code<T>(w, c) - (T == Q4_0 ? 8 : T == Q5_0 ? 16 : 0)), OFFSET<T> ? half(w + 2) : 0.f);
+    } else {
+        constexpr int AT = T == Q2_K ? 80 : T == Q3_K ? 108 : T == Q6_K ? 208 : 0;
+        const int u = c / (256 / UNITS<T>);
+        const float whole = float(scale<T>(w, u) * (code<T>(w, c) - ZERO<T>));
+        if constexpr (OFFSET<T>) return __builtin_fmaf(half(w + AT), whole, -half(w + AT + 2) * float(minimum<T>(w, u)));
+        return half(w + AT) * whole;
+    }
+}
+
+// Adds their products with one row to the row's outputs, in float32.
+template <Type T>
+INLINE void add_large(const uint8_t* row, int k, const Larges& large, float* y, size_t ldy) {
+    if constexpr (APART<T>)
+        for (int i = 0; i < large.count; ++i) {
+            const Large& l = large.at[i];
+            const float w = weight<T>(row, l.column);
+            for (uint32_t left = l.tokens; left; left &= left - 1) {
+                const size_t t = size_t(__builtin_ctz(left));
+                y[t * ldy] = __builtin_fmaf(w, large.x[t * k + l.column], y[t * ldy]);
+            }
+        }
+}
+
 // ---- Whole matrices
 
 template <Type T, int D, bool ONE>
-DOTPROD void one_token(const uint8_t* W, int n, int k, const Token<D>* x, float* y) {
+DOTPROD void one_token(const uint8_t* W, int n, int k, const Token<D>* x, const Larges& large, float* y) {
     for (int r = 0; r < n; ++r) {
         float32x4_t sum = vdupq_n_f32(0);
         for (int p = 0; p < (k + 255) / 256; ++p) {
@@ -607,11 +697,12 @@ DOTPROD void one_token(const uint8_t* W, int n, int k, const Token<D>* x, float*
             sum = product.added_to(sum);
         }
         y[r] = vaddvq_f32(sum);
+        add_large<T>(W + r * row_bytes(T, k), k, large, y + r, 0);
     }
 }
 
 template <Type T, int D, bool ONE>
-DOTPROD void several_tokens(const uint8_t* W, int n, int k, const Token<D>* x, int m, float* y, size_t ldy) {
+DOTPROD void several_tokens(const uint8_t* W, int n, int k, const Token<D>* x, int m, const Larges& large, float* y, size_t ldy) {
     for (int r0 = 0; r0 < n; r0 += ROWS) {
         const int count = least(ROWS, n - r0);
         float32x4_t sum[TOKENS][ROWS];
@@ -629,12 +720,13 @@ DOTPROD void several_tokens(const uint8_t* W, int n, int k, const Token<D>* x, i
         }
         for (int t = 0; t < m; ++t)
             for (int r = 0; r < count; ++r) y[t * ldy + r0 + r] = vaddvq_f32(sum[t][r]);
+        for (int r = 0; r < count; ++r) add_large<T>(W + (r0 + r) * row_bytes(T, k), k, large, y + r0 + r, ldy);
     }
 }
 
 // m is the number of pairs; if `odd`, the last pair has one token twice, and so has the last pair of rows if n is odd.
 template <Type T, int D, bool ONE>
-I8MM void token_pairs(const uint8_t* W, int n, int k, const TwoTokens<D>* x, int m, bool odd, float* y, size_t ldy) {
+I8MM void token_pairs(const uint8_t* W, int n, int k, const TwoTokens<D>* x, int m, bool odd, const Larges& large, float* y, size_t ldy) {
     for (int r0 = 0; r0 < n; r0 += ROWS) {
         const int count = least(ROWS, n - r0), pairs = (count + 1) / 2;
         float32x4_t sum[TOKENS / 2][ROWS / 2];
@@ -663,32 +755,50 @@ I8MM void token_pairs(const uint8_t* W, int n, int k, const TwoTokens<D>* x, int
                 y[2 * t * ldy + r0 + r] = v[r % 2 * 2];
                 if (t < m - 1 || !odd) y[(2 * t + 1) * ldy + r0 + r] = v[r % 2 * 2 + 1];
             }
+        for (int r = 0; r < count; ++r) add_large<T>(W + (r0 + r) * row_bytes(T, k), k, large, y + r0 + r, ldy);
     }
 }
 
+size_t digits_bytes(int k, int m) {
+    const size_t parts = (size_t(k) + 255) / 256, pairs = (size_t(least(m, TOKENS)) + 1) / 2;
+    return parts * pairs * sizeof(TwoTokens<4>);
+}
+
+// round(x, columns, digits, taken) of up to 256 columns, see `digits`.
 template <Type T, int D, bool ONE, class Round>
 void all(const uint8_t* W, int n, int k, const float* x, int m, float* y, size_t ldy, void* scratch, bool i8mm, Round round) {
     const int parts = (k + 255) / 256;
+    auto* listed = reinterpret_cast<Large*>(static_cast<char*>(scratch) + digits_bytes(k, m));
     for (int t0 = 0; t0 < m; t0 += TOKENS, x += size_t(TOKENS) * k, y += TOKENS * ldy) {
         const int count = least(TOKENS, m - t0);
+        uint32_t taken[TOKENS][8] = {};
+        Larges large{listed, 0, x};
+        const auto list = [&](int p) {
+            if constexpr (APART<T> && !ONE)
+                for (int b = 0; b < least(8, k / 32 - 8 * p); ++b) large.count += list_large(taken[0] + b, count, 256 * p + 32 * b, listed + large.count);
+        };
         if (count == 1 || !i8mm) {
             auto* a = static_cast<Token<D>*>(scratch);
-            for (int p = 0; p < parts; ++p)
-                for (int t = 0; t < count; ++t) round(x + size_t(t) * k + 256 * p, least(256, k - 256 * p), a[size_t(p) * count + t]);
-            if (count == 1) one_token<T, D, ONE>(W, n, k, a, y);
-            else several_tokens<T, D, ONE>(W, n, k, a, count, y, ldy);
+            for (int p = 0; p < parts; ++p) {
+                for (int t = 0; t < count; ++t) round(x + size_t(t) * k + 256 * p, least(256, k - 256 * p), a[size_t(p) * count + t], taken[t]);
+                list(p);
+            }
+            if (count == 1) one_token<T, D, ONE>(W, n, k, a, large, y);
+            else several_tokens<T, D, ONE>(W, n, k, a, count, large, y, ldy);
             continue;
         }
         const int pairs = (count + 1) / 2;
         auto* a = static_cast<TwoTokens<D>*>(scratch);
-        for (int p = 0; p < parts; ++p)
+        for (int p = 0; p < parts; ++p) {
             for (int t = 0; t < pairs; ++t) {
                 Token<D> two[2];
                 const int second = 2 * t + 1 < count;
-                for (int i = 0; i <= second; ++i) round(x + size_t(2 * t + i) * k + 256 * p, least(256, k - 256 * p), two[i]);
+                for (int i = 0; i <= second; ++i) round(x + size_t(2 * t + i) * k + 256 * p, least(256, k - 256 * p), two[i], taken[2 * t + i]);
                 pair_tokens<T, D, ONE>(two[0], two[second], a[size_t(p) * pairs + t]);
             }
-        token_pairs<T, D, ONE>(W, n, k, a, pairs, count % 2, y, ldy);
+            list(p);
+        }
+        token_pairs<T, D, ONE>(W, n, k, a, pairs, count % 2, large, y, ldy);
     }
 }
 
@@ -709,21 +819,20 @@ bool available() { return arm_cpu::dotprod(); }
 bool i8mm_available() { return arm_cpu::dotprod() && arm_cpu::i8mm(); }
 
 size_t scratch_bytes(int k, int m) {
-    const size_t parts = (size_t(k) + 255) / 256, pairs = (size_t(least(m, TOKENS)) + 1) / 2;
-    return parts * pairs * sizeof(TwoTokens<4>);
+    return digits_bytes(k, m) + size_t(k) * sizeof(Large);
 }
 
 void mul(Type type, const uint8_t* W, int n, int k, const float* x, int m, float* y, size_t ldy, void* scratch, bool i8mm) {
     with_type(type, [&](auto t) {
         constexpr Type T = t();
-        all<T, DIGITS<T>, false>(W, n, k, x, m, y, ldy, scratch, i8mm, digits<DIGITS<T>, BY16<T>>);
+        all<T, DIGITS<T>, false>(W, n, k, x, m, y, ldy, scratch, i8mm, digits<DIGITS<T>, BY16<T>, APART<T>>);
     });
 }
 
 void mul_q8(Type type, const uint8_t* W, int n, int k, const float* x, int m, float* y, size_t ldy, void* scratch, bool i8mm) {
     with_type(type, [&](auto t) {
         constexpr Type T = t();
-        all<T, 1, SUPER<T>>(W, n, k, x, m, y, ldy, scratch, i8mm, [](const float* from, int columns, Token<1>& to) {
+        all<T, 1, SUPER<T>>(W, n, k, x, m, y, ldy, scratch, i8mm, [](const float* from, int columns, Token<1>& to, uint32_t*) {
             if constexpr (SUPER<T>) round256(from, to);
             else round32(from, columns, to);
         });

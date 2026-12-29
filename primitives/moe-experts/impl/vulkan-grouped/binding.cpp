@@ -43,6 +43,18 @@ const uint32_t tile12_code[] =
 const uint32_t tile20_code[] =
 #include "tile20.spv.inc"
     ;
+const uint32_t taken_first8_code[] =
+#include "taken_first8.spv.inc"
+    ;
+const uint32_t taken_first12_code[] =
+#include "taken_first12.spv.inc"
+    ;
+const uint32_t taken_down8_code[] =
+#include "taken_down8.spv.inc"
+    ;
+const uint32_t taken_down12_code[] =
+#include "taken_down12.spv.inc"
+    ;
 const uint32_t combine_code[] =
 #include "combine.spv.inc"
     ;
@@ -93,8 +105,8 @@ struct State {
     uint32_t high = 2, step = 2;    // times 64 rows of a tile; blocks of 32 columns staged. high * step is at least 4
     uint32_t slots = 0, tiles = 0;            // that there is room for
     Buffer logits, bias, idx, weight;
-    Buffer W[3], x, slot_of, token_of, tile_list, digits, scales, both, digits_f, scales_f, part, y, counts;
-    std::unique_ptr<Pipeline> router, group, digits_first, digits_down, multiply[3], single[3], combine;
+    Buffer W[3], x, slot_of, token_of, tile_list, digits, scales, both, digits_f, scales_f, taken, taken_f, part, y, counts;
+    std::unique_ptr<Pipeline> router, group, digits_first, digits_down, multiply[3], single[3], rest[3], combine;
     struct Route {
         uint32_t m, n, k, sigmoid, norm;
         float eps, scale;
@@ -171,9 +183,16 @@ struct State {
         scales.alloc(device, places / 16 * (h / 32) * 128 + 128 * (h / 32));
         digits_f.alloc(device, places / 16 * (ffn / 32) * 1536 + 1536 * (ffn / 32));
         scales_f.alloc(device, places / 16 * (ffn / 32) * 128 + 128 * (ffn / 32));
-        make(digits_first, CODE(digits_first), {&x, &token_of, &digits, &scales}, 4, {});
-        make(digits_down, CODE(digits_down), {&both, &token_of, &digits_f, &scales_f}, 4, {});
-        counts.alloc(device, 6 * 12);
+        const bool takes = type != 20;  // see expert_digits.comp
+        taken.alloc(device, takes ? (places / 16 + 1) * (h / 32) * 64 : 4);
+        taken_f.alloc(device, takes ? (places / 16 + 1) * (ffn / 32) * 64 : 4);
+        // Products of a gate and a value differ by more than hidden states do: so before down only larger ones are taken out.
+        make(digits_first, CODE(digits_first), {&x, &token_of, &digits, &scales, &taken}, 4, {takes ? 32u : 0u});
+        make(digits_down, CODE(digits_down), {&both, &token_of, &digits_f, &scales_f, &taken_f}, 4, {takes ? 128u : 0u});
+        for (uint32_t i = 0; takes && i < 3; ++i)
+            make(rest[i], i < 2 ? type == 8 ? CODE(taken_first8) : CODE(taken_first12) : type == 8 ? CODE(taken_down8) : CODE(taken_down12),
+                 {&W[i], i < 2 ? &x : &both, &token_of, i < 2 ? &taken : &taken_f, &tile_list, out[i]}, 16, {TILE / 16});
+        counts.alloc(device, 8 * 12);
         make(group, CODE(group), {&idx, &slot_of, &token_of, &tile_list, &counts}, 28, {TILE, FEW});
         for (uint32_t i = 0; i < 3; ++i)
             make(single[i], type == 8 ? CODE(few8) : type == 12 ? CODE(few12) : CODE(few20),
@@ -189,9 +208,10 @@ struct State {
     }
 
     // Matrix i of all picks or tiles
-    void products(VkCommandBuffer cb, uint32_t i) {
+    void products(VkCommandBuffer cb, uint32_t i, bool rests = false) {
         const uint32_t rows = i < 2 ? ffn : h, cols = i < 2 ? h : ffn;
         const uint32_t push[6] = {rows, cols, i < 2 ? 2 * ffn : h, i == 1 ? ffn : 0, n, k};
+        if (rests) return rest[i]->dispatch_indirect(cb, push, 16, counts, i < 2 ? 72 : 84);
         if (tiled) {
             multiply[i]->dispatch_indirect(cb, push, 16, counts, i < 2 ? 24 : 36);
             single[i]->dispatch_indirect(cb, push, 24, counts, i < 2 ? 48 : 60);
@@ -217,12 +237,21 @@ struct State {
             products(cb, 0);
             products(cb, 1);
             lbb::vk::barrier(cb);
+            if (rest[0]) {
+                products(cb, 0, true);
+                products(cb, 1, true);
+                lbb::vk::barrier(cb);
+            }
             if (tiled) {
                 digits_down->dispatch_indirect(cb, &ffn, 4, counts, 12);
                 lbb::vk::barrier(cb);
             }
             products(cb, 2);
             lbb::vk::barrier(cb);
+            if (rest[2]) {
+                products(cb, 2, true);
+                lbb::vk::barrier(cb);
+            }
             const uint32_t push[3] = {h, k, n};
             combine->dispatch(cb, push, sizeof push, divide_up(h, 256), m);
         });

@@ -34,7 +34,8 @@ void pack(Type type, const uint8_t* W, int n, int k, uint8_t* packed);
 // The four operations of SPEC.md, which differ in how x is rounded. In all of them it becomes signed 8-bit digits by 32
 // columns, whose products with the codes are summed exactly.
 //   MUL: four digits, so that an activation is off by at most 2^-29 of the largest of its 32, and not at all if it has more
-//        than a 32nd of that one's size. The largest: zero or between 1e-29 and 1e36.
+//        than a 32nd of that one's size. The largest: zero or between 1e-29 and 1e36. Beside one that is more than 128 times
+//        as large as most of the 32, the others would lose too much where its weight is zero: it is multiplied apart, in float32.
 //   Q8: one digit, as llama.cpp rounds on a CPU. Q8X1, Q8X2: one digit or two by 32 columns.
 enum Rounding { MUL, Q8, Q8X1, Q8X2 };
 

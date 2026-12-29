@@ -4,8 +4,8 @@
 //
 // The codes of W are 8-bit integers already, or stand for some (IQ4_NL). The products of 32 columns add up exactly in int32;
 // then the digits' sums are put together and scaled in float32.
-// An activation is off by at most 2^-23 of the largest of its 32. So where outliers thousands of times larger than their neighbours
-// meet small weights, a token's y can be off by more than 3e-6: 3.8e-6 was the most seen.
+// An activation is off by at most 2^-23 of the largest of its 32. For Q8_0 and Q4_K expert_digits.comp sets those to 0 that are far
+// larger than most of the 32, and expert_taken.comp adds their products.
 //
 // A workgroup takes ROWS rows. Its four subgroups share the decoded rows; each multiplies 16 * HIGH rows by all the tokens.
 // While a step is multiplied, the bytes of the next are on their way; they wait in registers, not in a second half of the

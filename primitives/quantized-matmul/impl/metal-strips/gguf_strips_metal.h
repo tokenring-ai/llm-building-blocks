@@ -3,9 +3,10 @@
 //
 // `pack_gguf` in gguf_strips.h writes the strips once, on the CPU. x must be finite.
 // Fill GsArgs with gs_plan and set the function constants from GsFormat: 0 (int) bits, 1 (int) code, 2 (bool) is_signed,
-// 3 (int) scale, 4 (int) offset, 5 (bool) two_parts, 6 (int) step, 7 (int) sums, 8 (bool) whether the operation is mul_f16. Bind
+// 3 (int) scale, 4 (int) offset, 5 (bool) two_parts, 6 (int) step, 7 (int) sums, 8 (bool) whether the operation is mul_f16,
+// 9 (bool) large_apart. Bind
 //     0 GsArgs, 1 the strips, 2 x, 3 y [m][n], and scratch: 4 half [digits][m][k] and behind them float [m][k / sums],
-//     5 int [m], 6 float [pieces][m][n]
+//     5 GsToken [m] and behind them uint [m][GS_MASKS(k)], 6 float [pieces][m][n]
 // Up to GS_FEW tokens, for mul only (`few`):
 //   gs_few_<m>_<rows>, threadgroups (ceil(n / rows)) of 128 threads. No scratch.
 // Else, with a barrier after each:
@@ -26,6 +27,13 @@ struct GsArgs {
     int32_t piece, pieces;   // columns of a piece, a multiple of GS_COLUMNS, and pieces of a row
 };
 
+struct GsToken {
+    int32_t exponent;  // of the power of two that its activations are divided by
+    float large;       // activations of this size and more are multiplied apart, in float32; 0 if there are none
+};
+
+#define GS_MASKS(k) (((k) + 127) / 128)  // each has a bit for every 16 columns: whether there are such activations
+
 #define GS_COLUMNS 128  // of a tile at most, the number that is decoded at a time
 
 #ifndef __METAL_VERSION__
@@ -37,6 +45,7 @@ struct GsArgs {
 struct GsFormat {
     int32_t bits, code, scale, offset, step, sums;  // step: columns of a product; sums: columns of a sum of activations, or 0
     bool is_signed, two_parts;
+    bool large_apart;  // whether to look for activations so large that the others would lose digits
 };
 inline GsFormat gs_format(int type, bool rounded) {
     using namespace gguf_strips;
@@ -58,6 +67,7 @@ inline GsFormat gs_format(int type, bool rounded) {
     const bool folded = f.two_parts && type != Q6_K && type != IQ4_XS;
     g.step = rounded || folded ? GS_COLUMNS : f.group;
     g.sums = !rounded && f.offset_bits ? f.group : 0;
+    g.large_apart = !rounded;
     return g;
 }
 

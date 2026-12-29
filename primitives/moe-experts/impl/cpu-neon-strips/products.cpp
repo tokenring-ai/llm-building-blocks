@@ -438,28 +438,27 @@ void round_block(const float* x, int columns, int8_t* q, Token& to) {
 // ---- Values far above the rest of their block, which would leave too few digits for it: they are taken out, and their columns
 // multiplied in float32
 
-// Moves them from x to `to`; gives their number.
+// Moves them from x to `to`; gives their number. While at most twelve, a quarter of the columns and less than half of the values
+// that are not 0 reach a 128th of the largest, it is taken out with what is close to it. The digits are off by up to 2^-31 of the
+// largest, so a 128th still has 24 bits. (With biases these are needed: where a weight is zero, its code's product and the bias are
+// each far from it.) More than so many are no outliers but values spread wide, as those before `down` in an expert are.
+// Infinities always are taken out: as digits they would become NaN.
 int take_singles(float* x, int columns, Single* to) {
     int found = 0;
-    for (; found < MOST_SINGLES; ++found) {
-        const float peak = peak_of(x, columns);
-        // The digits are off by up to 2^-31 of the peak, 2^-24 of this. They will do if the others reach it here and there: an
-        // eighth of them, or more of them half of it. The sum is of cut values, for x may be near the largest float32.
-        const float32x4_t limit = vdupq_n_f32(peak / 128);
-        float32x4_t sum = vdupq_n_f32(0);
-        int at = 0;
-        for (int j = 0; j < columns; ++j)
-            if (x[j] == peak || x[j] == -peak) at = j;
-        const float value = x[at];
-        x[at] = 0;
-        for (int j = 0; j < columns; j += 4) sum = vaddq_f32(sum, vminq_f32(vabsq_f32(vld1q_f32(x + j)), limit));
-        if (peak == 0 || !(vaddvq_f32(sum) < peak / 128 * float(columns) / 8)) {
-            x[at] = value;
-            break;
+    while (true) {
+        const float peak = peak_of(x, columns), close = peak * 0.125f;
+        const float32x4_t small = vdupq_n_f32(peak / 128);
+        uint32x4_t some = vdupq_n_u32(0), high = some;  // minus their numbers
+        for (int j = 0; j < columns; j += 4) {
+            const float32x4_t a = vabsq_f32(vld1q_f32(x + j));
+            const uint32x4_t is = vcgtzq_f32(a);
+            some = vaddq_u32(some, is), high = vaddq_u32(high, vandq_u32(is, vcgeq_f32(a, small)));
         }
-        to[found] = {0, at, value};
+        const int count = -int32_t(vaddvq_u32(high));  // 0 if one is a NaN
+        if (count == 0 || (peak < __builtin_inff() && (count > least(columns / 4, 12) || 2 * count >= -int32_t(vaddvq_u32(some))))) return found;
+        for (int j = 0; j < columns; ++j)
+            if (x[j] >= close || x[j] <= -close) to[found++] = {0, j, x[j]}, x[j] = 0;
     }
-    return found;
 }
 
 template <int KIND>
@@ -515,7 +514,7 @@ bool i8mm_available() { return arm_cpu::dotprod() && arm_cpu::i8mm(); }
 
 size_t rounded_bytes(const Strips& s, int columns) {
     const size_t blocks = size_t(s.groups) * ((s.group + BLOCK - 1) / BLOCK);
-    return aligned(blocks * TOKENS * sizeof(Token)) + aligned(blocks * (LINES / 2) * sizeof(Pair)) + aligned(blocks * TOKENS * MOST_SINGLES * sizeof(Single)) + size_t(columns) * LINES;
+    return aligned(blocks * TOKENS * sizeof(Token)) + aligned(blocks * (LINES / 2) * sizeof(Pair)) + aligned(size_t(columns) * TOKENS * sizeof(Single)) + size_t(columns) * LINES;
 }
 
 Rounded round(const Strips& s, int columns, const float* x, int count, void* memory, bool i8mm) {
@@ -524,7 +523,7 @@ Rounded round(const Strips& s, int columns, const float* x, int count, void* mem
     Rounded r{count, int(blocks), 0, i8mm && count > 1, nullptr, nullptr, nullptr, nullptr};
     r.tokens = reinterpret_cast<Token*>(free), free += aligned(blocks * TOKENS * sizeof(Token));
     r.two = reinterpret_cast<Pair*>(free), free += aligned(blocks * (LINES / 2) * sizeof(Pair));
-    r.singles = reinterpret_cast<Single*>(free), free += aligned(blocks * TOKENS * MOST_SINGLES * sizeof(Single));
+    r.singles = reinterpret_cast<Single*>(free), free += aligned(size_t(columns) * TOKENS * sizeof(Single));
     r.q = reinterpret_cast<int8_t*>(free);
     const int lines = count * DIGITS;
     Token* token = r.tokens;

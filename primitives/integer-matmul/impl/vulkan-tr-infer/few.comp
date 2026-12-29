@@ -32,11 +32,13 @@ void main() {
         const Raw raw = load(r, 32 * b);
         const Group g = group_of(r, 32 * b);
         if (OP == MUL) {
+            const float bias = OFFSET == BIASES ? number_at(p.offsets, (r / 16 * (p.k / GROUP) + 32 * b / GROUP) * 16 + row) : 0.0;
             vec4 w[8];
             [[unroll]] for (uint i = 0; i < 8; ++i) {
                 const uint q = bytes_of(raw, i);
-                w[i] = vec4(q & 255, q >> 8 & 255, q >> 16 & 255, q >> 24) - g.zero;
-                if (OFFSET == BIASES) w[i] = fma(vec4(g.scale), w[i], vec4(g.bias));
+                w[i] = vec4(q & 255, q >> 8 & 255, q >> 16 & 255, q >> 24);
+                // With a bias from code 0 on, so that a weight of zero is zero
+                w[i] = OFFSET == BIASES ? fma(vec4(g.scale), w[i], vec4(bias)) : w[i] - g.zero;
             }
             [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
                 if (t0 + t >= p.m) continue;

@@ -34,6 +34,10 @@ def tensors(op, p, rng):
         b = rng.standard_normal((n, rows, r), np.float32) * np.exp(rng.normal(0, p["spread"] / 2, (n, rows, 1)))
         a, b = a * cols**-0.5, b * r**-0.5 * (30 if p["adapter"] == LARGE else 1)
         b[rng.random(n) < 0.1] = 0
+        if p.get("idle"):  # the huge activations meet nothing but zeros here, too
+            before_down = p["idle"] == MOE["BEFORE_DOWN"]
+            if (name == "down") == before_down:
+                a[:, :, cols // 3 + (np.arange(4) if before_down else np.array([0, 3, 5]))] = 0
         if p["adapter"] == ZERO:
             b[:] = 0
         if not p["parts"] & {"gate": 1, "up": 2, "down": 4}[name]:
@@ -82,4 +86,10 @@ BENCH = (
     [experts(t, F16, 16, m, **QWEN3_30B) for t in TYPES for m in (1, 16, 256)]
     + [experts(Q4_K, F16, 64, m, **QWEN3_30B) for m in (1, 256)]
     + [experts(Q4_K, F16, 16, 1, **DEEPSEEK_V3)]
+)
+TESTS += (
+    # huge activations that meet nothing but zeros, so that the others have to keep their digits
+    [MOE["idle"](experts(t, F16, 8, m, 6, 2, 512, 768, spread=0.5, peak=v), 1) for t in (Q8_0, Q4_K) for m in (1, 40) for v in (1e3, 1e5, 1e7, 1e12)]
+    + [MOE["idle"](experts(t, F32, 8, 40, 6, 2, 512, 768, spread=0.5, peak=v), 3) for t in (Q8_0, Q4_K) for v in (1e5, 1e12)]
+    + [MOE["idle"](experts(t, BF16, 8, m, 6, 2, 512, 768, spread=0.5, peak=1.0, adapter=a), MOE["BEFORE_DOWN"]) for t in (Q8_0, Q4_K) for m in (1, 40) for a in (BASE, ZERO)]
 )

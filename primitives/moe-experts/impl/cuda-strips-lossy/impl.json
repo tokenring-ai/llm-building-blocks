@@ -51,7 +51,8 @@
       "limit": {
         "y": 0.085
       },
-      "median_limit": 0.085
+      "median_limit": 0.085,
+      "except": {"idle": "beside a huge activation the others of its 32 columns are lost", "huge": "the same"}
     }
   }
 }

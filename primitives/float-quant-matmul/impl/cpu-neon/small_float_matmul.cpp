@@ -253,8 +253,8 @@ void by_digits(const Matrix& w, float x_scale, const float* x, int m, float* y, 
 
 size_t rounded_at(int k, int m) {  // where the scratch has room for the rounded activations
     const size_t floats = sizeof(Panel) + size_t(m) * ROWS * 4 + size_t(m) * ((size_t(k) + 15) & ~size_t(15)) * 4;
-    const size_t digits = digits_bytes(k, m);
-    return aligned(floats > digits ? floats : digits);
+    const size_t digits = digits_bytes(k, m), three = digits_bytes(k, 0) + (size_t(k) + 1) * sizeof(Large);
+    return aligned(floats > digits && floats > three ? floats : digits > three ? digits : three);
 }
 
 }  // namespace
@@ -268,9 +268,10 @@ void mul(const Matrix& w, const float* x, int m, float* y, size_t ldy, void* scr
     if (m > FEW) return panels(w, x, m, y, ldy, static_cast<char*>(scratch));
     if (w.format == NVFP4 || w.format == MXFP4) {
         auto* a = static_cast<Digits<3>*>(scratch);
+        auto* large = reinterpret_cast<Large*>(static_cast<char*>(scratch) + digits_bytes(w.k, 0));
         for (int t = 0; t < m; ++t) {
             const float* from = x + size_t(t) * w.k;
-            if (three_digits(w, from, a)) one_token<3>(w, a, y + t * ldy), divide(w, 1, y + t * ldy, ldy);
+            if (three_digits(w, from, a, large)) one_token<3>(w, a, y + t * ldy, large), divide(w, 1, y + t * ldy, ldy);
             else panels(w, from, 1, y + t * ldy, ldy, static_cast<char*>(scratch));
         }
         return;

@@ -4,6 +4,9 @@
 // A subgroup takes a block of 32 columns of one token. For few.comp (TILED = false), digits are bytes, four a word, the second ones
 // behind all first ones; for tile.comp every number is a float16. What belongs to a block goes to `blocks`.
 //
+// An activation far larger than the others of its 32 would take their digits, which shows where it meets only zeros. Such ones are taken out for `mul`, and
+// taken.comp multiplies them.
+//
 // Vulkan does not define a division to the last bit: `divide` does. Dispatch (ceil(k / 256), m; for tiles m rounded up to
 // a multiple of 16). Needs subgroups of exactly 32.
 #extension GL_KHR_shader_subgroup_basic : require
@@ -19,6 +22,7 @@ layout(set = 0, binding = 0) readonly buffer X { float x[]; };           // [m][
 layout(set = 0, binding = 1) readonly buffer Range { vec2 range[]; };    // [m], from range.comp
 layout(set = 0, binding = 2) writeonly buffer Parts { uint parts[]; };   // [2][m][k / 4], or [m / 16][k / 32][PARTS][16 tokens][16]
 layout(set = 0, binding = 3) writeonly buffer Blocks { vec4 blocks[]; };  // [m][k / 32], or [m / 16][k / 32][16 tokens]
+layout(set = 0, binding = 4) writeonly buffer Taken { uint taken[]; };    // for tiles of MUL: [m / 16][k / 32][16 tokens], a bit for each column
 
 const uint MUL = 0, Q8X1 = 1, Q8X1_OFFSET = 2, Q8X2 = 3, Q8X2_OWN = 4, HALF = 5, A8 = 6;
 const uint PARTS = OP == MUL || OP == Q8X2 || OP == Q8X2_OWN ? 2 : 1;  // for tiles
@@ -56,6 +60,7 @@ float divide(float a, float b) {
 
 float power(int e) { return uintBitsToFloat(uint(e + 127) << 23); }
 int exponent(float v) { return int(floatBitsToUint(v) >> 23 & 255) - 127; }
+uint size_of(float v) { return floatBitsToUint(v) & 0x7fffffffu; }
 // The nearest float16, halves to the even one
 float half_of(float v) {
     const int unit = max(exponent(v), -14) - 10;
@@ -67,11 +72,25 @@ void main() {
     const uint t = gl_WorkGroupID.y, j = gl_GlobalInvocationID.x, lane = gl_SubgroupInvocationID, block = j / 32;
     if (block >= p.k / 32) return;  // whole subgroups
     const bool there = t < p.m;
-    const float v = there ? x[t * p.k + j] : 0.0;
+    float v = there ? x[t * p.k + j] : 0.0;
     float a = 0.0, b = 0.0;   // the numbers
     vec4 with = vec4(0.0);  // for tiles: the factors of a and b, the sum of what they stand for, and mul_q8x1_offset's rest
     if (OP == MUL) {
-        const int e = clamp(14 - exponent(subgroupMax(abs(v))), -126, 126);
+        // While the largest is more than 2^20 times as large as more than half of those that are not 0, it is taken out with what is close to it
+        // (two float16 hold all digits of a number down to 2^-27 of the largest). But no more than 4 may be at or above a 32nd of the largest: where
+        // the others are nearly nothing, that makes no outliers of many.
+        uint top = subgroupMax(size_of(v)), bits = 0;  // of a NaN or an infinity too
+        while (top < 0x7f800000u) {
+            const float peak = uintBitsToFloat(top);
+            const uint less = subgroupAdd(v != 0.0 && abs(v) < peak * power(-20) ? 1u : 0u), others = subgroupAdd(v != 0.0 ? 1u : 0u) - less;
+            if (less <= others || subgroupAdd(abs(v) >= peak * power(-5) ? 1u : 0u) > 4) break;
+            const bool large = abs(v) >= peak * 0.125;
+            bits |= subgroupOr(large ? 1u << lane : 0u);
+            if (large) v = 0.0;
+            top = subgroupMax(size_of(v));
+        }
+        if (lane == 0) taken[(t / 16 * (p.k / 32) + block) * 16 + t % 16] = bits;
+        const int e = clamp(14 - (int(top >> 23) - 127), -126, 126);
         precise const float scaled = v * power(e), high = half_of(scaled), low = scaled - high;  // exact
         a = high;
         b = low * 2048.0;

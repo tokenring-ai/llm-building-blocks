@@ -51,7 +51,9 @@ activations are first multiplied with a power of two that brings the largest of 
 But an activation far below the largest of its group loses digits then, which counts where the largest one meets only zeros
 among the weights. With one of 10^12 among ordinary ones results were off by 0.0001 to 0.001, and in a `mul_bf16` whose one float16 holds the 8 bits,
 but not the range, by half. The implementations that split activations so therefore look for groups in which most numbers lose digits, and compute
-such a token again in float32.
+such a token again in float32. `rocm-wmma` and `vulkan-tr-infer` do so only if no more than 8 numbers of the group (64 or 128) reach a 32nd of its largest: what this gives up is groups with more huge activations than that, all
+meeting only zeros, where the others still lose digits. Without the limit a batch in which half of the activations are nearly nothing took up to 8 times as long,
+and one in which nine of ten are still takes up to 8 times as long; the results are right.
 
 ### `mul_bf16`
 
@@ -148,7 +150,7 @@ Tiles where more than three quarters of 128 activations are below 2^-17 of the l
 digits. If that is so in every token, 4096 x 4096 takes 2.4 to 2.9 times as long with 64 and 256 tokens; one such token among them costs up to 2%.
 
 **What it costs to compute tokens again in float32**, where activations are split into float16 (see `mul`): looking for such tokens takes up to 2% of the
-time of a small matrix (512 x 576, 10 to 60 microseconds) and less than 1% of a large one. If all of 64 tokens have to be computed again, a bfloat16 matrix of 2560 x 9728 takes
+time of a small matrix (512 x 576, 10 to 60 microseconds) and less than 1% of a large one, but up to 9% for 16 tokens of bfloat16 of 4096 x 4096 with `vulkan-tr-infer` on the Radeon 8060S. If all of 64 tokens have to be computed again, a bfloat16 matrix of 2560 x 9728 takes
 10 times as long with `rocm-wmma` on a Radeon 8060S, and 3.7 times (the same GPU) or 3.5 times (RTX 4070) with `vulkan-tr-infer`.
 
 **On an NVIDIA Thor the times at 4096 x 4096 have two levels**, up to 2.5 times apart, and one program stays on one of them for a

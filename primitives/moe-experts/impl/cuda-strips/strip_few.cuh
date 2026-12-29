@@ -99,7 +99,6 @@ DEVICE void decode_16(uint4 v, float* q) {
 
 // ---- Products
 
-DEVICE float gated(float g, float u) { return g / (1.f + expf(-g)) * u; }
 DEVICE float dot_4(const float* w, float4 x) { return w[0] * x.x + w[1] * x.y + w[2] * x.z + w[3] * x.w; }
 
 // y[pick] = w x, or with PAIR silu(w x) * (second x), for the strip blockIdx.x and the pick blockIdx.y, whose input is row pick / per of x.

@@ -67,13 +67,14 @@ void main() {
             slot_of[i] = -1;
         }
     }
-    // Workgroups: prepare.comp for the columns of gate and up, of down; tile.comp for their rows; few.comp; act.comp for all slots
-    if (id < 7) {
+    // Workgroups: prepare.comp for the columns of gate and up, of down; tile.comp for their rows; few.comp; act.comp for all slots; taken.comp
+    if (id < 9) {
         const uint rows = id % 2 == 0 ? p.ffn : p.h, columns = id % 2 == 0 ? p.h : p.ffn;
         const uvec2 n = id < 2   ? uvec2((columns + 255) / 256, all.x)
                         : id < 4 ? uvec2((rows + p.high - 1) / p.high, all.y)
                         : id < 6 ? uvec2(rows / 16, all.w)
-                                 : uvec2(all.x + all.z, 1);
+                        : id < 7 ? uvec2(all.x + all.z, 1)
+                                 : uvec2(((id == 7 ? p.ffn : p.h) + 255) / 256, all.y);
         counts[3 * id] = n.x;
         counts[3 * id + 1] = n.y;
         counts[3 * id + 2] = 1;

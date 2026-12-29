@@ -53,6 +53,14 @@ def tensors(op, p, rng):
         t["scale"] = scale
         t["global_scale"] = rng.uniform(1e3, 3e4, parts)
     embed, hidden = states(rng, (m, k), peak), states(rng, (m, streams, k), peak)
+    if p.get("idle"):  # a huge activation that meets nothing but zeros
+        j = k // 3 + 1
+        embed[:, j], hidden[:, :, j] = p["idle"], -p["idle"]
+        for c in (j,) if p["separate"] else (j, k + j):
+            if p["format"] == BF16:
+                t["W"][:, :, c] = 0
+            else:
+                t["W"][:, :, c // 2] &= 0x0F if c % 2 else 0xF0
     if few:
         embed, hidden = abs(embed), abs(hidden)
     embed, hidden = embed * p["gain"], hidden * p["gain"]
@@ -101,4 +109,9 @@ BENCH = (
     + [case("fuse", f, 4096, 4096, m, 4, 1) for f in (NVFP4, BF16) for m in (1, 4, 256)]
     + [case("fuse", NVFP4, 2560, 2560, m, 4, 1, ALL) for m in (1, 4)]
     + [case("gated", f, 4096, 4096, 1) for f in (NVFP4, BF16)]
+)
+TESTS += tuple(
+    # so that the others have to keep their digits
+    (op, {**p, "idle": v}) for f in (NVFP4, BF16) for form in (FORMS[0], FORMS[3]) for m in (1, 5, 33) for v in (1e3, 1e7, 1e9, 1e12)
+    for op, p in (case("fuse", f, 130, 1072, m, *form),)
 )

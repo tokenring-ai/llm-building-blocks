@@ -43,12 +43,8 @@ uint small_at(uint base, uint bits, uint i) {
 const uint SMALL_BITS = NUMBER == U4 ? 4 : NUMBER == U6 || NUMBER == S6 ? 6 : 8;
 
 // A weight is scale * (u - zero) + bias, where u is what `number_of` gives: the code's integer, 0 to 255, or FP8's number times 2^7.
-// With biases and minima, `zero` is the middle of the codes, which keeps both terms small; with FROM_ZERO it is 0.
-#ifdef FROM_ZERO
-const uint MIDDLE = 0;
-#else
-#define MIDDLE ADD
-#endif
+// With biases and minima, `zero` is the middle of the codes, which keeps both terms small; for PAIR the code nearest to a weight of 0, so that both
+// terms are 0 where the weight is, and a huge activation leaves nothing behind there. With FROM_ZERO it is 0.
 struct Group { float scale, zero, bias; };
 Group group_of(uint from, uint r, uint c) {
     const uint row = r % 16;
@@ -60,7 +56,7 @@ Group group_of(uint from, uint r, uint c) {
         return g;
     }
     const uint at = r / 16 * GROUPS + c / GROUP, large = (r / 16 * (p.columns / 256) + c / 256) * 16 + row;
-    g.zero = KIND != INTEGERS || SIGNED ? 128.0 : HAS_BIAS ? float(MIDDLE) : float(ADD);
+    g.zero = KIND != INTEGERS || SIGNED ? 128.0 : float(ADD);
     if (NUMBER <= F32) {
         g.scale = number_at(from + p.scales, at * 16 + row);
     } else {
@@ -76,10 +72,18 @@ Group group_of(uint from, uint r, uint c) {
     }
     if (KIND != INTEGERS) return g;
     if (OFFSET == ZEROS) g.zero += float(small_at(from + p.offsets, BITS, at * 16 + row));
-    if (OFFSET == BIASES) g.bias = fma(g.scale, float(MIDDLE), number_at(from + p.offsets, at * 16 + row));
+    if (OFFSET == BIASES) g.bias = number_at(from + p.offsets, at * 16 + row);
     if (OFFSET == MINIMA) {
         const float d = half_at(words[from + p.large_minima + large / 2], large);
-        g.bias = fma(g.scale, float(MIDDLE), -d * float(small_at(from + p.offsets + at * (SMALL_BITS / 2), SMALL_BITS, row)));
+        g.bias = -d * float(small_at(from + p.offsets + at * (SMALL_BITS / 2), SMALL_BITS, row));
+    }
+    if (HAS_BIAS) {
+#ifdef FROM_ZERO
+        g.zero = 0.0;
+#else
+        if (OP == PAIR && g.scale != 0.0) g.zero = clamp(roundEven(-g.bias / g.scale), 0.0, float(2 * ADD - 1));
+        g.bias = fma(g.scale, g.zero, g.bias);
+#endif
     }
     return g;
 }

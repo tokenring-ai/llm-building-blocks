@@ -6,8 +6,8 @@
 //     mul: float16 operands. 64 columns of a row are brought into float16's range by a power of two, and so are 64 activations
 //          of a token. An activation is the sum of two float16 numbers, high + low / 2^11, and so is a float32 weight. A float16
 //          or bfloat16 weight is one. An activation far below the largest of its 64 loses digits then, which counts if the
-//          largest one meets only zeros. Where that concerns most of the 64, `prepare` makes them NaN, and `tile` computes every
-//          result that is not finite again, in float32.
+//          largest one meets only zeros. Where that concerns most of the 64, and no more than 8 are at or above a 32nd of the largest,
+//          `prepare` makes them NaN, and `tile` computes every result that is not finite again, in float32.
 //     mul_bf16, mul_bf16x2: bfloat16 operands, the weights as they are.
 //
 // The instruction rounds its float32 sums, up to 16 times, which adds up where one column is far larger than the others.
@@ -281,11 +281,14 @@ __global__ void __launch_bounds__(THREADS) prepare(const float* __restrict__ x, 
     for (int p = 0; p < PARTS; ++p) reinterpret_cast<uint32_t*>(out.part + group * group_numbers(PARTS) + (p * 16 + token) * SEG)[lane] = bits[p];
     if (A == EXACT) {
         // Numbers below 2^-15, but not zero, may lose digits. NaN if more than half of all are smaller than 2^21 times the root of the
-        // mean square of what they are off by
+        // mean square of what they are off by. But not if more than 8 are at or above a 32nd of the largest: then the others are nearly
+        // nothing beside many, as after an activation function, and need no digits of their own.
         const uint32_t least = min(__float_as_uint(fabsf(v[0])) - 1u, __float_as_uint(fabsf(v[1])) - 1u);
         if (__builtin_expect(!__builtin_amdgcn_ballot_w32(least < uint32_t(max(112 - up, 0)) << 23), 1)) return;
         const auto count = [](bool yes) { return __builtin_popcount(__builtin_amdgcn_ballot_w32(yes)); };
         const float a = __builtin_ldexpf(v[0], up), b = __builtin_ldexpf(v[1], up);
+        const float near = over_lanes(max(fabsf(a), fabsf(b)), [](float a, float b) { return max(a, b); }) * (1.f / 32);
+        if (count(fabsf(a) >= near) + count(fabsf(b) >= near) > 8) return;
         const int some = count(v[0] != 0.f) + count(v[1] != 0.f);
         const float limit = over_lanes(loss(a, split(a)) + loss(b, split(b)), [](float a, float b) { return a + b; }) * 0x1p42f / some;
         if (2 * (count(v[0] != 0.f && a * a <= limit) + count(v[1] != 0.f && b * b <= limit)) > some)

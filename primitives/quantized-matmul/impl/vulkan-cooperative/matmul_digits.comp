@@ -3,7 +3,9 @@
 // subgroups of exactly 32.
 //
 //   -DDIGITS=3              each 32 columns become 24-bit integers X with x = X * scale. The scale is a power
-//                           of two, so the largest |X| is above 2^21. X = 65536 a + 256 b + c, digits in -128 .. 127
+//                           of two, so the largest |X| is above 2^21. X = 65536 a + 256 b + c, digits in -128 .. 127.
+//                           An activation far larger than the others of its 32 would take their digits, which shows where
+//                           it meets only zeros: such ones are taken out, and matmul_taken.comp multiplies them
 //   -DDIGITS=1 -DFORMAT=f   mul_q8's rounding for W in format 8 or 12, which is ggml's (MIT, see LICENSE)
 //   ... -DROUNDED           the same as float32, code * scale, for matmul_row.comp
 //
@@ -19,6 +21,21 @@ layout(set = 0, binding = 1) writeonly buffer Rounded { float rounded[]; };  // 
 #else
 layout(set = 0, binding = 1) writeonly buffer Digits { uint digits[]; };  // [m / 16][k / 32][DIGITS][16 tokens][32 columns], bytes
 layout(set = 0, binding = 2) writeonly buffer Scales { float scales[]; };  // [m / 16][k / 32][2][16 tokens]: scale, and scale * sum of X
+#endif
+#if DIGITS == 3
+// What was taken out: [m / 16][k / 32][16 tokens], a bit for each column
+layout(set = 0, binding = 3) writeonly buffer Taken { uint taken[]; };
+
+uint most(uint v) {
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) v = max(v, subgroupShuffleXor(v, o));
+    return v;
+}
+uint count(bool yes) {
+    uint v = yes ? 1 : 0;
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) v += subgroupShuffleXor(v, o);
+    return v;
+}
+uint size_of(float v) { return floatBitsToUint(v) & 0x7fffffffu; }
 #endif
 
 #if DIGITS == 1
@@ -47,23 +64,38 @@ void main() {
     const bool there = j < p.k && t < p.m;
     float v = x[min(t, p.m - 1) * p.k + min(j, p.k - 1)];
     v = there ? v : 0.0;
-    float peak = abs(v);
-    [[unroll]] for (uint o = 1; o < 32; o *= 2) peak = max(peak, subgroupShuffleXor(peak, o));
     int X;
     float scale;
 #if DIGITS == 3
+    // While the largest is more than 32 times as large as more than half of those that are not 0, it is taken out with what is close to it, and after
+    // that 16 times is enough: the group costs its time already. But no more than 4 may be at or above a 32nd of the largest: where the others are
+    // nearly nothing, that makes no outliers of many.
+    uint top = most(size_of(v)), bits = 0;  // of a NaN or an infinity too
+    const uint half_ = count(v != 0.0) / 2;
+    while (top < 0x7f800000u) {
+        const float largest = uintBitsToFloat(top);
+        if (count(v != 0.0 && abs(v) < largest * (bits != 0 ? 1.0 / 16.0 : 1.0 / 32.0)) <= half_ || count(abs(v) >= largest * (1.0 / 32.0)) > 4) break;
+        const bool large = abs(v) >= largest * 0.125;
+        uint these = large ? 1u << lane : 0u;
+        [[unroll]] for (uint o = 1; o < 32; o *= 2) these |= subgroupShuffleXor(these, o);
+        bits |= these;
+        if (large) v = 0.0;
+        top = most(size_of(v));
+    }
+    if (lane == 0 && j < p.k) taken[(t / 16 * (p.k / 32) + j / 32) * 16 + t % 16] = bits;
+    const float peak = top < 0x7f800000u ? uintBitsToFloat(top) : 0.0;
     int e = min(126, 22 - (int(floatBitsToUint(peak) >> 23) - 127));
     if (roundEven(peak * uintBitsToFloat(uint(e + 127) << 23)) > 8355711.0) --e;  // 0x7f7f7f, the most three digits hold
     X = int(roundEven(v * uintBitsToFloat(uint(e + 127) << 23)));
     scale = uintBitsToFloat(uint(127 - e) << 23);
-    // max() may drop a NaN, so ask every value
-    uint wrong = (floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u ? 1 : 0;
-    [[unroll]] for (uint o = 1; o < 32; o *= 2) wrong |= subgroupShuffleXor(wrong, o);
-    if (wrong != 0) {
+    if (top >= 0x7f800000u) {
         X = 0;
         scale = uintBitsToFloat(0x7fc00000u);
     }
-#elif FORMAT == 8
+#else
+    float peak = abs(v);
+    [[unroll]] for (uint o = 1; o < 32; o *= 2) peak = max(peak, subgroupShuffleXor(peak, o));
+#if FORMAT == 8
     const float a = divide(peak, 127.0);
     precise const float y = a > 0.0 ? v * divide(1.0, a) : 0.0;
     float q = trunc(y);
@@ -87,6 +119,7 @@ void main() {
         X = 0;
         scale = 0.0;
     }
+#endif
 #endif
     if (j >= p.k) return;  // whole subgroups
 #ifdef ROUNDED

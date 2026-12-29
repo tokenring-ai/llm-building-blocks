@@ -523,7 +523,6 @@ __global__ void __launch_bounds__(WM * WN * 32) tile_f32(Matrix w, const float* 
     const int t0 = blockIdx.y * BM, r0 = blockIdx.x * BN;
     const int first = blockIdx.z * split, last = min(w.k / 32, first + split);
     const bool biases = w.offset == BIASES;
-    const float middle = biases && !w.is_signed ? float(1 << (BITS - 1)) : 0.f;  // codes less this are smaller, and so are the offsets
     float total[MI][NI][4];
     UNROLL for (int i = 0; i < MI; ++i)
         UNROLL for (int j = 0; j < NI; ++j)
@@ -567,11 +566,13 @@ __global__ void __launch_bounds__(WM * WN * 32) tile_f32(Matrix w, const float* 
             if (u >= BN * 2) continue;
             float q[16];
             decode_16<BITS>(codes[i], w.is_signed, q);
-            const float less = biases ? middle : offset[i];
+            // With biases the code nearest to weight 0 is taken off (without one, any code will do): the others are smaller then, and so is
+            // the offset. And a weight that is 0 is so in both terms, which under a huge activation would not cancel to float32's precision.
+            const float less = biases ? fmaxf(0.f, fminf(float((1 << BITS) - 1), rintf(__fdividef(-offset[i], scale[i])))) : offset[i];
             UNROLL for (int c = 0; c < 16; ++c) to.q[u >> 1][(u & 1) * 16 + c] = __float2bfloat16_rn(q[c] - less);
             if ((u & 1) == 0) {
                 to.scale[u >> 1] = scale[i];
-                to.offset[u >> 1] = fmaf(scale[i], middle, offset[i]);
+                to.offset[u >> 1] = fmaf(scale[i], less, offset[i]);
             }
         }
     };

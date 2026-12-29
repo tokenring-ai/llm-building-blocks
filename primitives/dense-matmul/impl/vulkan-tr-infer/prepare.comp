@@ -7,7 +7,8 @@
 //
 // A segment with a NaN or an infinity has NaN for its scale. A token is flagged, for rows.comp to compute it again in float32, if
 // most numbers of 32 columns are so far below the segment's largest that they lose digits, which counts if that one meets nothing
-// but zeros. (And if it has a NaN or an infinity.)
+// but zeros. But not if more than 8 numbers of the segment are at or above a 32nd of its largest: then the others are nearly nothing
+// beside many, as after an activation function, and need no digits of their own. (A token with a NaN or an infinity is always flagged.)
 //
 // A workgroup takes 256 columns of one token. Dispatch (ceil(k / 256), m rounded up to a multiple of 16). Needs subgroups of
 // exactly 32.
@@ -24,7 +25,7 @@ layout(set = 0, binding = 1) writeonly buffer Parts { uint parts[]; };    // [m 
 layout(set = 0, binding = 2) writeonly buffer Scales { float scales[]; };  // [m / 16][k / 128][16 tokens]
 layout(set = 0, binding = 3) writeonly buffer Flags { uint groups[3], flags[]; };  // rows.comp's dispatch: its second number is 0 as long
                                                                                // as there are no flags. For each token the last call that flagged it
-shared uint tops[8];
+shared uint tops[8], near[8];
 
 void main() {
     const uint t = gl_WorkGroupID.y, j = gl_GlobalInvocationID.x, lane = gl_SubgroupInvocationID, c = j % 128;
@@ -36,7 +37,9 @@ void main() {
     if (lane == 0) tops[gl_SubgroupID] = top;
     barrier();
     const uint s = gl_SubgroupID / 4 * 4;
-    top = max(max(tops[s], tops[s + 1]), max(tops[s + 2], tops[s + 3])) >> 23;
+    top = max(max(tops[s], tops[s + 1]), max(tops[s + 2], tops[s + 3]));
+    const float peak = uintBitsToFloat(top);
+    top >>= 23;
     const bool bad = top == 255;
     const int e = clamp(14 - (int(top) - 127), -126, 126);
     float part[PARTS];
@@ -60,6 +63,11 @@ void main() {
         const float limit = subgroupAdd(off * off) * 4398046511104.0 / float(count);
         lost = 2 * subgroupBallotBitCount(subgroupBallot(some && a * a <= limit)) > count;
     }
+    // How many are about as large as the largest?
+    const uint large = subgroupAdd(!bad && abs(uintBitsToFloat(u)) >= peak * (1.0 / 32.0) ? 1u : 0u);
+    if (lane == 0) near[gl_SubgroupID] = large;
+    barrier();
+    if (near[s] + near[s + 1] + near[s + 2] + near[s + 3] > 8) lost = false;
     const uint segments = (p.k + 127) / 128;
     if (j / 128 >= segments) return;  // whole subgroups
     const uint at = t / 16 * segments + j / 128;

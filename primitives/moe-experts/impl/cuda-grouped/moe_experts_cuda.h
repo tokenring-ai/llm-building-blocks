@@ -30,7 +30,8 @@ size_t moe_experts_cuda_scratch_bytes(int type, int n, int k, int h, int ffn, in
 // later): each 32 activations become 24-bit integers times a power of two, relative to the largest of the
 // 32, and their products with the codes of the weights add up without rounding. An activation is off by at
 // most 2^-23 of that largest one. In a sum that the largest one takes part in, that is float32 rounding; in
-// a sum where its weight is zero it is not. Range: activations (x, and silu(gate x) * (up x)) below 1e-31
+// a sum where its weight is zero it is not, so activations more than 32 times as large as most of the 32 are
+// taken out, and their products added in float32. Range: activations (x, and silu(gate x) * (up x)) below 1e-31
 // lose precision, and above 1e33 the result is not finite.
 int moe_experts_cuda_experts(int type, const uint8_t* gate, const uint8_t* up, const uint8_t* down, int n, int h, int ffn,
                              const int* idx, const float* weight, int k, const float* x, int m, float* y, void* scratch,

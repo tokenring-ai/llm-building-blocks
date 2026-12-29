@@ -31,6 +31,6 @@ void main() {
             v = activate(p.act, p.limit, g, u);
         }
     }
-    // Products of a gate and a value differ by much more than hidden states do: with 256 a batch of Q4_K took up to 44% longer.
-    split(v, t, p.ffn, p.m, p.parts, p.scales, p.taken, p.call, 512.0);
+    // Products of a gate and a value differ by more than hidden states do, hence 128 and not 32. With 512 the others lost too many digits.
+    split(v, t, p.ffn, p.m, p.parts, p.scales, p.taken, p.call, 128.0);
 }

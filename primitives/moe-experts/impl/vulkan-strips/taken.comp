@@ -1,0 +1,64 @@
+#version 460
+// The products of the activations that prepare.comp took out of its groups, in float32: adds them to the tiles' results. Without any it only looks.
+// For experts.
+//
+// A workgroup takes 256 rows by a tile's tokens, an invocation a row. Needs subgroups of exactly 32. Dispatch (ceil(rows / 256), tiles)
+// after the tiles.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+#define FROM_ZERO  // so that a weight of zero is zero
+#include "matrix.glsl"
+layout(constant_id = 11) const uint TILE = 1;        // times 16 tokens in a tile, at most
+layout(constant_id = 12) const bool DOWN = false;    // a pick's activations are its own, not its token's
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };         // [tokens or slots][columns]
+layout(set = 0, binding = 2) readonly buffer TokenOf { int token_of[]; };
+layout(set = 0, binding = 3) readonly buffer Taken { uint taken[]; };   // [tokens or slots][columns / 32]
+layout(set = 0, binding = 4) readonly buffer Tiles { uvec4 tiles[]; };  // expert, first slot, tokens
+layout(set = 0, binding = 5) buffer Y { float y[]; };                  // [slots][stride]
+shared uint found[8];  // which of 256 blocks have any
+
+// Weight c of row r
+float weight(uint from, uint r, uint c) {
+    const uint q = bytes_of(load(from, r, c / 16 * 16), c % 16 / 4) >> c % 4 * 8 & 255;
+    const Group g = group_of(from, r, c);
+    if (KIND == FP8) return fp8_number(q) * g.scale;
+    return HAS_BIAS ? fma(g.scale, float(q), g.bias) : (float(q) - g.zero) * g.scale;
+}
+
+void main() {
+    const uvec4 tile = tiles[gl_WorkGroupID.y];
+    const uint id = gl_LocalInvocationIndex, r = gl_GlobalInvocationID.x, row = min(r, p.rows - 1), blocks_ = (p.columns + 31) / 32;
+    [[unroll]] for (uint g = 0; g < TILE; ++g) {
+        if (g * 16 >= tile.z) break;
+        const uint slot = tile.y + g * 16, tokens = min(tile.z - g * 16, 16);
+        uint line[16];
+        [[unroll]] for (uint t = 0; t < 16; ++t) line[t] = DOWN ? slot + t : t < tokens ? uint(token_of[slot + t]) : 0;
+        float sum[16];
+        [[unroll]] for (uint t = 0; t < 16; ++t) sum[t] = 0.0;
+        for (uint first = 0; first < blocks_; first += 256) {  // blocks of 32 columns, for each invocation one
+            uint some = 0;
+            if (first + id < blocks_) [[unroll]] for (uint t = 0; t < 16; ++t) some |= t < tokens ? taken[line[t] * blocks_ + first + id] : 0;
+            some = subgroupOr(some != 0 ? 1u << gl_SubgroupInvocationID : 0u);
+            if (gl_SubgroupInvocationID == 0) found[gl_SubgroupID] = some;
+            barrier();
+            [[unroll]] for (uint i = 0; i < 8; ++i)
+                for (uint left = found[i]; left != 0; left &= left - 1) {
+                    const uint b = first + i * 32 + findLSB(left);
+                    uint own[16], bits = 0;
+                    [[unroll]] for (uint t = 0; t < 16; ++t) own[t] = t < tokens ? taken[line[t] * blocks_ + b] : 0, bits |= own[t];
+                    for (; bits != 0; bits &= bits - 1) {
+                        const uint bit = findLSB(bits), c = b * 32 + bit;
+                        const float w = weight(tile.x * p.expert, row, c);
+                        [[unroll]] for (uint t = 0; t < 16; ++t)
+                            if ((own[t] >> bit & 1) != 0) sum[t] = fma(w, x[line[t] * p.columns + c], sum[t]);
+                    }
+                }
+            barrier();
+        }
+        if (r < p.rows) [[unroll]] for (uint t = 0; t < 16; ++t)
+            if (sum[t] != 0.0) y[(slot + t) * p.stride + p.offset + r] += sum[t];
+    }
+}

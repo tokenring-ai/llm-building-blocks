@@ -25,8 +25,8 @@ size_t moe_experts_rocm_scratch_bytes(int type, int n, int k, int h, int ffn, in
 // gate, up: [n][ffn][row bytes of h]; down: [n][h][row bytes of ffn]; x, y: [m][h]. n: at most 1024.
 //
 // One token multiplies in float32. In a batch each 32 activations become 24-bit integers times a power of two, relative to
-// the largest of the 32: an activation is off by at most 2^-23 of that one. So where outliers thousands of times larger than
-// their neighbours meet small weights, a token's y can be off by more than 3e-6: 3.8e-6 was the most seen. Activations (x, and
+// the largest of the 32: an activation is off by at most 2^-23 of that one. For Q8_0 and Q4_K activations more than 32 times
+// as large as most of the 32 (128 times before down), and no more than a few of them, are taken out first, and their products added in float32. Activations (x, and
 // silu(gate x) * (up x)) below 1e-31 lose precision, and above 1e33 the result is not finite.
 int moe_experts_rocm_experts(int type, const uint8_t* gate, const uint8_t* up, const uint8_t* down, int n, int h, int ffn, const int* idx,
                              const float* weight, int k, const float* x, int m, float* y, void* scratch, hipStream_t stream);

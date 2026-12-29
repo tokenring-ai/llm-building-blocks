@@ -36,7 +36,8 @@
       "limit": {
         "y": 0.02
       },
-      "median_limit": 0.01
+      "median_limit": 0.01,
+      "except": {"huge": "a huge gated activation can come from a gate that is a small difference of large sums, and then has the rounding of these"}
     }
   }
 }

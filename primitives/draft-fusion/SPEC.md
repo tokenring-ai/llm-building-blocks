@@ -92,6 +92,12 @@ The weights, 19 and 67 MB, stay in the card's L2 cache here; in the columns "fro
 - **On one CPU thread it makes no difference** beyond the noise of the measurement for few tokens and is up to a fifth slower for 64: on a Xeon Max 9470 a token takes 2.9 ms in one pass and 3.1 ms in steps (NVFP4), 4.4 ms in both (bfloat16), and with four streams 5.1 and 5.2 ms; 64 tokens take 20.7 and 16.9 ms (NVFP4), 16.9 and 15.9 ms (bfloat16).
   The CPU has no launches to save, and the norms are a hundredth of the time. `cpu-fused` is there for its small interface.
 
+**Huge activations.** `cuda-fused` holds the activations relative to the largest of 128 columns. Where that one meets only weights that are zero, the digits
+of the others are all that counts, and too few were left. So while more than half of the 128 that are not zero are less than 2^-20 of the largest, and no
+more than 8 of them reach a 32nd of it, it is taken out and multiplied apart, in float32. Looking takes 1 to 2% of the time, and up to 10% for 4 tokens. More than 8 huge ones in
+one group stay in the digits, and if they all meet zeros, `y` is less accurate. Where nine of ten activations are nearly nothing but not zero, the ordinary ones look
+like huge ones among them: the results are right, but took up to 7 times as long.
+
 ## Sources
 
 Checked in float64, by running their code, against vLLM at `89353a379f439ce2ea8daa0c12ed00c741290b37` (Apache-2.0; `Glm4MoeMultiTokenPredictorLayer.forward`), vLLM's Hy4 drafter at

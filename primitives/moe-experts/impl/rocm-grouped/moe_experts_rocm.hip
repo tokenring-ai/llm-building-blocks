@@ -6,7 +6,9 @@
 //   and lists the tiles: up to 32 tokens of one expert. So a matrix is read once for all of its tokens, and reading is what
 //   takes the time. `digits` splits the activations into two 12-bit digits in float16, and `tile` multiplies 256 rows by a
 //   tile's tokens on the matrix instructions (WMMA). The products of 32 columns, codes of at most 2^7 with digits of at most
-//   2^11, add up without rounding; only then come the scales, in float32.
+//   2^11, add up without rounding; only then come the scales, in float32. Activations far larger than the others of their 32
+//   columns would take those' digits, which shows where they meet only zeros: `digits` leaves them out, and `tile` adds their
+//   products in float32.
 // - `combine` adds up each token's experts in the order of its picks.
 // The number of tiles is known only on the GPU: the grids are as large as they could have to be, and blocks without work return.
 //
@@ -355,36 +357,111 @@ __global__ void __launch_bounds__(N_MAX) group(const int* __restrict__ idx, int 
 
 // By rows and 32 columns: two digits of 2 x 16 float16 numbers (half the columns, column), in the order of WMMA's operands,
 // but the middle two of each four columns swapped, as they come out of a word of W by masking. And a scale and scale * the sum
-// of the 32 integers.
+// of the 32 integers. `taken`: a bit for each column that was left out; the scale is negative where there is any.
 struct Digits {
     _Float16* digit;
     float2* scale;
+    uint32_t* taken;
 };
 constexpr int BLOCK = 8;  // of 16 bytes: the digits of a row and 32 columns
-size_t digits_bytes(size_t rows, int k) { return rows * (k / 32) * (BLOCK * 16 + sizeof(float2)); }
-Digits carve(uint8_t* p, size_t rows, int k) { return {reinterpret_cast<_Float16*>(p), reinterpret_cast<float2*>(p + rows * (k / 32) * BLOCK * 16)}; }
+size_t digits_bytes(size_t rows, int k) { return rows * (k / 32) * (BLOCK * 16 + sizeof(float2) + 4); }
+Digits carve(uint8_t* p, size_t rows, int k) {
+    float2* scale = reinterpret_cast<float2*>(p + rows * (k / 32) * BLOCK * 16);
+    return {reinterpret_cast<_Float16*>(p), scale, reinterpret_cast<uint32_t*>(scale + rows * (k / 32))};
+}
+
+// Number j of a row's k activations. For gate and up a row is a token; for down a slot, whose activations are silu(x[0 .. k-1]) * x[k ..].
+template <bool DOWN>
+__device__ __forceinline__ float activation(const float* x, int k, int row, int j) {
+    x += size_t(row) * k * (DOWN ? 2 : 1) + j;
+    return DOWN ? silu(x[0]) * x[k] : x[0];
+}
+
+// The bits of the lanes for which `yes` holds
+__device__ __forceinline__ uint32_t lanes(bool yes) { return __builtin_amdgcn_ballot_w32(yes); }
+
+// The huge ones of a wave's 32 numbers. While the largest is more than TIMES times as large as more than half of those that are not 0, it is set to
+// 0 with what is close to it, and after that 16 times is enough: the group costs its time already. But not if there are many like it, for where
+// most numbers are almost nothing, that makes no outliers of the others: for x no more than 4 may be at or above a 32nd of the largest. DOWN: see
+// take_together. `taken`: which ones, a bit each.
+template <int TIMES, bool DOWN>
+struct Huge {
+    float &v, &peak;
+    uint32_t taken = 0;
+    __device__ __forceinline__ bool more() const {
+        const int less = __builtin_popcount(lanes(v != 0.f && fabsf(v) < peak * (taken ? 1.f / 16 : 1.f / TIMES)));
+        const int others = __builtin_popcount(lanes(v != 0.f)) - less, near = __builtin_popcount(lanes(fabsf(v) >= peak * (1.f / 32)));
+        return less > others && (DOWN || near <= 4) && peak <= 3.4e38f;
+    }
+    __device__ __forceinline__ void take() {
+        const bool large = fabsf(v) >= peak * 0.125f;
+        taken |= lanes(large);
+        if (large) v = 0.f;
+        peak = over_lanes(fabsf(v), [](float a, float b) { return fmaxf(a, b); });
+    }
+};
+// Before down a number is taken out only if no more than 4 of the block's 8 groups of 32 columns have one at or above a 32nd of it: in a slot whose
+// gates are nearly all below zero a group has one or two ordinary numbers beside almost nothing, but so have its neighbours. The waves go on
+// together, as long as one of them took something out.
+template <int TIMES>
+__device__ __forceinline__ void take_together(Huge<TIMES, true>& huge) {
+    __shared__ float tops[8];
+    __shared__ uint32_t beside[8][8], on[8];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    bool want = huge.more(), went = want;
+    for (;;) {
+        if (lane == 0) tops[wave] = want ? huge.peak : INFINITY, on[wave] = went;
+        __syncthreads();
+        uint32_t any = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) any |= on[i];
+        if (!any) return;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const bool such = lanes(fabsf(huge.v) >= tops[i] * (1.f / 32)) != 0;
+            if (lane == 0) beside[i][wave] = such;
+        }
+        __syncthreads();
+        uint32_t groups = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) groups += beside[wave][i];
+        went = want && groups <= 4;
+        if (went) huge.take(), want = huge.more();
+    }
+}
 
 // Grid (k / 256, rows), a wave for each 32 columns: x = X * scale, X a 24-bit integer and scale a power of two, the largest
-// |X| at least 2^22; X = d0 * 4096 + d1, both within -2048 .. 2048. For gate and up a row is a token; for down a slot, whose
-// activations are silu(x[0 .. k-1]) * x[k ..], and slots without a token are left out.
-template <bool DOWN>
+// |X| at least 2^22; X = d0 * 4096 + d1, both within -2048 .. 2048. Slots without a token are left out. Products of a gate
+// and a value differ by more than hidden states do: so before down only larger ones are taken out. No single weight of IQ4_NL is zero.
+template <int F, bool DOWN>
 __global__ void __launch_bounds__(256) digits(const float* __restrict__ x, int k, Plan plan, Digits out) {
     const int lane = threadIdx.x & 31, row = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x;
-    if (j >= k) return;  // whole waves
+    if (!DOWN && j >= k) return;  // whole waves
     if (DOWN && (row >= plan.counts[1] || plan.token_of[row] < 0)) return;
-    float v = x[size_t(row) * k * (DOWN ? 2 : 1) + j];
-    if (DOWN) v = silu(v) * x[size_t(row) * k * 2 + k + j];
-    const float peak = over_lanes(fabsf(v), [](float a, float b) { return fmaxf(a, b); });
+    float v = j < k ? activation<DOWN>(x, k, row, j) : 0.f;
+    const bool finite = !lanes(!isfinite(v));
+    float peak = over_lanes(fabsf(v), [](float a, float b) { return fmaxf(a, b); });
+    uint32_t taken = 0;
+    if constexpr (F != IQ4_NL) {
+        Huge<DOWN ? 128 : 32, DOWN> huge{v, peak};
+        if constexpr (DOWN) {
+            take_together(huge);
+        } else {
+            while (huge.more()) huge.take();
+        }
+        taken = huge.taken;
+    }
+    if (j >= k) return;  // whole waves
     const int e = min(126, peak > 0.f ? 22 - ilogbf(peak) : 0);
     const int whole = min((1 << 23) - 1, int(rintf(scalbnf(v, e)))), low = ((whole + 2048) & 4095) - 2048;
-    const float scale = __builtin_amdgcn_ballot_w32(!isfinite(v)) ? NAN : scalbnf(1.f, -e);
+    const float scale = finite ? scalbnf(1.f, -e) : NAN;
     // Up to 29 bits: the float32 sum may round, by less than the products' own scaling does.
     const float sum = over_lanes(float(whole), [](float a, float b) { return a + b; });
     const size_t at = size_t(row) * (k / 32) + j / 32;
     const int p = lane & 3, column = (lane & 28) + (p == 1 ? 2 : p == 2 ? 1 : p);
     out.digit[at * BLOCK * 8 + column] = _Float16(float((whole - low) >> 12));
     out.digit[at * BLOCK * 8 + 32 + column] = _Float16(float(low));
-    if (lane == 0) out.scale[at] = make_float2(scale, scale * sum);
+    if (lane == 0) out.scale[at] = make_float2(taken ? -scale : scale, scale * sum), out.taken[at] = taken;
 }
 
 // ---- Tiles ----
@@ -468,12 +545,84 @@ __device__ __forceinline__ void decode(Raw& raw, int b, Half16 (&w)[2][2], float
     }
 }
 
+// Weight c of a row, in float32
+template <int F>
+__device__ __forceinline__ float weight_at(const uint8_t* row, int c) {
+    if constexpr (F == Q8_0) {
+        const uint8_t* block = row + size_t(c / 32) * 34;
+        return half_at(*reinterpret_cast<const uint16_t*>(block)) * float(int8_t(block[2 + c % 32]));
+    } else {
+        const uint8_t* block = row + size_t(c / 256) * 144;
+        uint32_t head[4];
+        load16(block, head);
+        float scale, minus;
+        q4k_scale(head, c % 256 / 32, scale, minus);
+        return fmaf(float(block[16 + c % 256 / 64 * 32 + c % 32] >> c % 64 / 32 * 4 & 15), scale, -minus);
+    }
+}
+// Adds to a lane's sums the products of what was left out of x. `steps`: bit i % 32 is set if there may be some in the `each` blocks from i * each
+// on; each * G <= 16. rows_of [16 G]: the tokens' rows of x and `values`, or -1. For a tile's threads.
+template <int F, int G>
+__device__ __forceinline__ void add_large(const uint8_t* row, bool there, int k, const Digits& x, const float* values, bool by_token, const int* rows_of, uint32_t steps,
+                                          int each, Float8 (&sum)[G]) {
+    __shared__ uint32_t of[T_WAVES];
+    const int lane = threadIdx.x & 31, odd = lane >> 4, nb = k / 32;
+    const auto join = [](uint32_t v) {
+        v |= across<1>(v), v |= across<2>(v), v |= across<4>(v), v |= across<8>(v);
+        return v | across<16>(v);
+    };
+    steps = join(steps);
+    if (lane == 0) of[threadIdx.x >> 5] = steps;
+    __syncthreads();
+#pragma unroll
+    for (uint32_t w : of) steps |= w;
+    if (!steps) return;
+    int from[G][8];
+#pragma unroll
+    for (int g = 0; g < G; ++g)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) from[g][e] = rows_of[g * 16 + 2 * e + odd];
+#pragma nounroll
+    for (int b0 = 0; b0 < nb; b0 += each) {
+        if (!(steps >> b0 / each % 32 & 1)) continue;
+        // Which blocks have any: the lanes look at them all at once, for each is waited for.
+        uint32_t some = 0;
+        const int here = min(each, nb - b0);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int look = lane % 16 % (16 / G), r = from[lane % 16 / (16 / G)][i];
+            if (r >= 0 && look < here && x.taken[size_t(r) * nb + b0 + look]) some |= 1u << look;
+        }
+        for (some = uniform(join(some)); some; some &= some - 1) {
+            const int b = b0 + __builtin_ctz(some);
+            uint32_t bits[G][8], left = 0;
+#pragma unroll
+            for (int g = 0; g < G; ++g)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) left |= bits[g][e] = from[g][e] >= 0 ? x.taken[size_t(from[g][e]) * nb + b] : 0;
+            for (left = uniform(join(left)); left; left &= left - 1) {
+                const int c = __builtin_ctz(left);
+                const float w = there ? weight_at<F>(row, b * 32 + c) : 0.f;
+#pragma unroll
+                for (int g = 0; g < G; ++g)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        if (!(bits[g][e] >> c & 1)) continue;
+                        const int r = from[g][e], j = b * 32 + c;
+                        sum[g][e] = fmaf(w, by_token ? activation<false>(values, k, r, j) : activation<true>(values, k, r, j), sum[g][e]);
+                    }
+            }
+        }
+    }
+}
 
 // 256 rows of an expert's matrices by the tokens of a tile. Grid (rows / 256, tiles). A wave takes 16 rows; lanes l and l + 16
 // hold row l, and its outputs for the even and the odd tokens. The activations go through shared memory. While 64 columns are
-// multiplied, the next are on their way. No tile has more than 16 G tokens. out [slot][rows of both matrices]
+// multiplied, the next are on their way. No tile has more than 16 G tokens. y [slot][rows of both matrices]. `values`: what x was
+// made of, by tokens or slots.
 template <int F, int G>
-__global__ void __launch_bounds__(T_THREADS) tile(Matrices W, int k, Plan plan, bool by_token, Digits x, float* __restrict__ y) {
+__global__ void __launch_bounds__(T_THREADS) tile(Matrices W, int k, Plan plan, bool by_token, Digits x, const float* __restrict__ values,
+                                                    float* __restrict__ y) {
     constexpr int CHUNK = 16 / G;  // blocks of 32 columns that are staged at a time
     __shared__ __align__(16) uint4 digit[G][CHUNK][2][2][16][2];  // [columns][digit][half the columns][token]
     __shared__ __align__(16) float scales[G][CHUNK][2][8], totals[F == Q4_K ? G : 1][CHUNK][2][8];  // tokens 2 i + {0, 1}
@@ -492,6 +641,7 @@ __global__ void __launch_bounds__(T_THREADS) tile(Matrices W, int k, Plan plan, 
     for (Float8& s : sum) s = Float8(0.f);
     Raw raw;
     load<F>(bytes, 0, nb, raw);
+    uint32_t large = 0;  // the steps where this thread saw that activations were left out
     for (int c0 = 0; c0 < nb; c0 += CHUNK) {
         __syncthreads();
         for (int i = tid; i < groups * 16 * CHUNK * BLOCK; i += T_THREADS) {
@@ -504,7 +654,8 @@ __global__ void __launch_bounds__(T_THREADS) tile(Matrices W, int k, Plan plan, 
             const int token = i / CHUNK, at = i % CHUNK, from = rows_of[token];
             float2 v = {};
             if (from >= 0 && c0 + at < nb) v = x.scale[size_t(from) * nb + c0 + at];
-            scales[token / 16][at][token % 2][token % 16 / 2] = v.x;
+            scales[token / 16][at][token % 2][token % 16 / 2] = F == IQ4_NL ? v.x : fabsf(v.x);
+            if (F != IQ4_NL && v.x < 0.f) large |= 1u << c0 / CHUNK % 32;
             if (F == Q4_K) totals[token / 16][at][token % 2][token % 16 / 2] = v.y;
         }
         __syncthreads();
@@ -535,6 +686,7 @@ __global__ void __launch_bounds__(T_THREADS) tile(Matrices W, int k, Plan plan, 
             }
         }
     }
+    if constexpr (F != IQ4_NL) add_large<F, G>(bytes, row < W.both(), k, x, values, by_token, rows_of, large, CHUNK, sum);
     if (row >= W.both()) return;
 #pragma unroll
     for (int g = 0; g < G; ++g)
@@ -608,15 +760,15 @@ void run(const uint8_t* gate, const uint8_t* up, const uint8_t* down, int n, int
     const Plan plan = {ints, ints + 2, ints + 2 + l.picks, reinterpret_cast<Tile*>(ints + 2 + l.picks + l.slots)};
     const Digits xs = carve(at + l.x, m, h), fs = carve(at + l.f + aligned(size_t(l.slots) * 2 * ffn * 4), l.slots, ffn);
     group<<<1, N_MAX, 0, s>>>(idx, l.picks, k, n, l.slots, tile_tokens(m), plan);
-    digits<false><<<dim3(divide_up(h, 256), m), 256, 0, s>>>(x, h, plan, xs);
-    const auto tiles = [&](const Matrices& W, int k, bool by_token, const Digits& in, float* out) {
+    digits<F, false><<<dim3(divide_up(h, 256), m), 256, 0, s>>>(x, h, plan, xs);
+    const auto tiles = [&](const Matrices& W, int k, bool by_token, const Digits& in, const float* values, float* out) {
         const dim3 grid(divide_up(W.both(), T_ROWS), l.tiles);
-        if (tile_tokens(m) == 16) tile<F, 1><<<grid, T_THREADS, 0, s>>>(W, k, plan, by_token, in, out);
-        else tile<F, 2><<<grid, T_THREADS, 0, s>>>(W, k, plan, by_token, in, out);
+        if (tile_tokens(m) == 16) tile<F, 1><<<grid, T_THREADS, 0, s>>>(W, k, plan, by_token, in, values, out);
+        else tile<F, 2><<<grid, T_THREADS, 0, s>>>(W, k, plan, by_token, in, values, out);
     };
-    tiles(first, h, true, xs, both);
-    digits<true><<<dim3(divide_up(ffn, 256), l.slots), 256, 0, s>>>(both, ffn, plan, fs);
-    tiles(second, ffn, false, fs, d);
+    tiles(first, h, true, xs, x, both);
+    digits<F, true><<<dim3(divide_up(ffn, 256), l.slots), 256, 0, s>>>(both, ffn, plan, fs);
+    tiles(second, ffn, false, fs, both, d);
     combine<<<to_y, 256, 0, s>>>(d, plan.slot_of, idx, weight, n, k, h, y);
 }
 

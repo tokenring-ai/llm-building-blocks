@@ -32,7 +32,8 @@ size_t float_quant_matmul_cuda_scratch_bytes(const fqm_matrix* w, int m, bool qu
 // One token multiplies in float32. Two or more run on the tensor cores: every weight is exactly a
 // float16, and every activation the sum of two, relative to the largest of its 128 columns. What the
 // two do not hold is below 2^-23 of the activation itself down to 2^-26 of that largest one, and
-// below 2^-38 of the largest one beneath that.
+// below 2^-38 of the largest one beneath that. One that is more than 2^20 times as large as most of the
+// 128 is multiplied apart, in float32, so that they keep their digits where its weight is zero.
 // Range for two or more tokens: activations below 1e-33 lose precision, and above 1e34 the result may
 // not be finite. NaN or infinity in x makes outputs of that token NaN.
 int float_quant_matmul_cuda_mul(const fqm_matrix* w, const float* x, int m, float* y, size_t ldy, void* scratch,

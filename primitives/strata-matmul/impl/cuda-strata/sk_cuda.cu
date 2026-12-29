@@ -63,6 +63,8 @@ struct Job {
     const int32_t* to;       // the row of y of an entry
     int entries, rows, k;
     float* y;
+    const float* x;          // for tiles, or null: activations [entries][k] of which some are not in the pairs of float16,
+    const float* from_size;  // and for each 64 of them the magnitude from which on: see take_large
 };
 
 __host__ __device__ constexpr bool is_signed(int code) { return code < 2 || code > 6; }
@@ -491,6 +493,47 @@ struct Tile {
     static constexpr int kBytes = kEnd > kSums ? kEnd : kSums;
 };
 
+// Adds the products of the activations that were taken out to y, in float32. Most tiles have none and only look.
+template <int C>
+__device__ __noinline__ void add_large(const Job& j, const uint8_t* W, int first, int cnt, const uint32_t* tab, uint32_t* part) {
+    const int tid = threadIdx.x, groups = j.k >> 6, row = blockIdx.x * kTileRows + tid;
+    uint32_t which = 0;  // the groups of 64 columns, one bit each
+    for (int i = tid; i < cnt * groups / 2; i += 128) {
+        const float2 from = reinterpret_cast<const float2*>(j.from_size + static_cast<size_t>(first) * groups)[i];
+        const int g = 2 * i % groups;
+        which |= static_cast<uint32_t>(from.x < INFINITY) << (g & 31) | static_cast<uint32_t>(from.y < INFINITY) << ((g + 1) & 31);
+    }
+    if (!__syncthreads_or(which)) return;
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) which |= __shfl_xor_sync(0xffffffffu, which, off);
+    if (!(tid & 31)) part[tid >> 5] = which;
+    __syncthreads();
+    which = part[0] | part[1] | part[2] | part[3];
+    if (tid >= kTileRows || row >= j.rows) return;
+#pragma unroll 1
+    for (int g = 0; g < groups; ++g) {
+        if (!(which >> (g & 31) & 1)) continue;
+        const size_t at = static_cast<size_t>(row) * groups + g;
+        const uint8_t* blk = W + (at >> 2) * block_bytes(C);
+        const float eff = group_scale(C, blk, at & 3) * q_unit(C);
+#pragma unroll 1
+        for (int e = first; e < first + cnt; ++e) {
+            const float from = j.from_size[static_cast<size_t>(e) * groups + g];
+            if (!(from < INFINITY)) continue;
+            float sum = 0;
+#pragma unroll 1
+            for (int c = 0; c < 64; ++c) {
+                const float v = j.x[static_cast<size_t>(e) * j.k + g * 64 + c];
+                if (!(fabsf(v) >= from)) continue;
+                uint32_t w0, w1;
+                unpack8<C>(blk, (at & 3) * 8 + (c >> 3), tab, w0, w1);
+                sum = fmaf(flipped(whole(C, c & 4 ? w1 : w0) ^ 0x80808080u, (c & 3) * 8) * eff, v, sum);
+            }
+            put(j, e, row, sum, true);
+        }
+    }
+}
+
 // 64 rows by up to 32 entries. Every warp has 16 rows. x: codes with their scales, or pairs of float16 (all upper parts, then
 // all lower ones) with theirs.
 template <int C, bool A8>
@@ -660,6 +703,10 @@ __device__ __forceinline__ void tile_of(const Job& j, const void* __restrict__ x
         }
         __syncthreads();
     }
+    if constexpr (!A8) {
+        static_assert(T::kSums <= T::kTable, "the table is still there");
+        if (j.from_size) add_large<C>(j, a.W, first, cnt, s_tab, reinterpret_cast<uint32_t*>(smem));
+    }
 }
 
 // One matrix, or the experts of one format.
@@ -713,6 +760,39 @@ __device__ __forceinline__ void hadamard(float4& v, int lane) {
     v = make_float4(v.x * kNorm, v.y * kNorm, v.z * kNorm, v.w * kNorm);
 }
 
+// The few of 64 activations beside which the others would lose digits, for their float16 pairs hold those down to about 2^-15 of the largest. It
+// shows where a huge activation meets only zeros. While more than half of those that are not 0 are smaller than that, the largest is taken
+// out with what is close to it: 0 in `v`, and add_large multiplies them. Returns the smallest of them, from which on all were, or infinity.
+// Only if no more than 8 of the 64 reach a 32nd of the largest: beside numbers that are nearly nothing the ordinary ones are no outliers.
+// A warp has two times 64.
+__device__ __forceinline__ float take_large(float4& v) {
+    const auto of_half = [](float s, auto op) {
+#pragma unroll
+        for (int off = 8; off >= 1; off >>= 1) s = op(s, __shfl_xor_sync(0xffffffffu, s, off));
+        return s;
+    };
+    const auto most = [](float a, float b) { return fmaxf(a, b); };
+    const auto add = [](float a, float b) { return a + b; };
+    float from = INFINITY, some = 0;
+    for (bool first = true;; first = false) {
+        const float top = of_half(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))), most), low = top * 0x1p-15f;
+        const auto small = [&](float a) { return a != 0.0f && fabsf(a) < low ? 1.0f : 0.0f; };
+        float less = small(v.x) + small(v.y) + small(v.z) + small(v.w);
+        if (first && !__any_sync(0xffffffffu, less != 0.0f)) return from;
+        if (first) some = of_half((v.x != 0.0f) + (v.y != 0.0f) + (v.z != 0.0f) + (v.w != 0.0f), add);
+        less = of_half(less, add);
+        const float near = top * 0x1p-5f;
+        const float beside = of_half((fabsf(v.x) >= near) + (fabsf(v.y) >= near) + (fabsf(v.z) >= near) + (fabsf(v.w) >= near), add);
+        const bool again = top <= 3.4e38f && 2 * less > some && beside <= 8;
+        if (!__any_sync(0xffffffffu, again)) return from;
+        if (again) {
+            from = top * 0.125f;
+            v.x = fabsf(v.x) >= from ? 0.0f : v.x, v.y = fabsf(v.y) >= from ? 0.0f : v.y;
+            v.z = fabsf(v.z) >= from ? 0.0f : v.z, v.w = fabsf(v.w) >= from ? 0.0f : v.w;
+        }
+    }
+}
+
 // Writes the lane's four of the 128 numbers of block `block` in the form a product kernel reads. kA8: codes, a scale for 64. kSplit: for each 64
 // their upper parts as float16 and then the lower ones, after a power of two that brings the largest to 1024 .. 2048.
 template <Activations FORM>
@@ -748,14 +828,20 @@ __device__ __forceinline__ void write_x(float4 v, size_t block, int lane, void* 
     }
 }
 
-// x of a product or, if ROTATE, of the experts' first one. A warp has 128 numbers.
+// x of a product or, if ROTATE, of the experts' first one. A warp has 128 numbers. from_size: of kSplit without ROTATE, see take_large. (The
+// rotation spreads a huge activation over all 128, which are about as large then.)
 template <Activations FORM, bool ROTATE>
-__global__ void __launch_bounds__(128) k_activations(const float* __restrict__ x, size_t blocks, void* __restrict__ to, float* __restrict__ scales) {
+__global__ void __launch_bounds__(128) k_activations(const float* __restrict__ x, size_t blocks, void* __restrict__ to, float* __restrict__ scales,
+                                                          float* __restrict__ from_size) {
     const int lane = threadIdx.x & 31;
     const size_t block = static_cast<size_t>(blockIdx.x) * 4 + (threadIdx.x >> 5);
     if (block >= blocks) return;
     float4 v = reinterpret_cast<const float4*>(x)[block * 32 + lane];
     if (ROTATE) hadamard(v, lane);
+    if constexpr (FORM == kSplit && !ROTATE) {
+        const float from = take_large(v);
+        if (!(lane & 15)) from_size[block * 2 + (lane >> 4)] = from;
+    }
     write_x<FORM>(v, block, lane, to, scales);
 }
 
@@ -889,11 +975,11 @@ void tiles(const Job& j, const void* x, const float* xs, uint32_t formats, bool 
 }
 
 template <bool ROTATE>
-void activations(const float* x, size_t blocks, Activations form, void* to, float* scales, cudaStream_t stream) {
+void activations(const float* x, size_t blocks, Activations form, void* to, float* scales, float* from_size, cudaStream_t stream) {
     const int grid = static_cast<int>((blocks + 3) / 4);
-    if (form == kFloat) k_activations<kFloat, ROTATE><<<grid, 128, 0, stream>>>(x, blocks, to, scales);
-    else if (form == kA8) k_activations<kA8, ROTATE><<<grid, 128, 0, stream>>>(x, blocks, to, scales);
-    else k_activations<kSplit, ROTATE><<<grid, 128, 0, stream>>>(x, blocks, to, scales);
+    if (form == kFloat) k_activations<kFloat, ROTATE><<<grid, 128, 0, stream>>>(x, blocks, to, scales, from_size);
+    else if (form == kA8) k_activations<kA8, ROTATE><<<grid, 128, 0, stream>>>(x, blocks, to, scales, from_size);
+    else k_activations<kSplit, ROTATE><<<grid, 128, 0, stream>>>(x, blocks, to, scales, from_size);
 }
 
 struct Scratch {
@@ -937,7 +1023,7 @@ cudaError_t prepare() {
 
 size_t mul_scratch_bytes(int k, int m) {
     Scratch s{nullptr};
-    s.take<float>(static_cast<size_t>(m) * k), s.take<float>(static_cast<size_t>(m) * k / 64);
+    s.take<float>(static_cast<size_t>(m) * k), s.take<float>(static_cast<size_t>(m) * k / 64), s.take<float>(static_cast<size_t>(m) * k / 64);
     return s.used;
 }
 
@@ -948,7 +1034,9 @@ cudaError_t mul(int code, const uint8_t* W, int n, int k, const float* x, int m,
         Scratch s{static_cast<uint8_t*>(scratch)};
         float* to = s.take<float>(static_cast<size_t>(m) * k);
         float* scales = s.take<float>(static_cast<size_t>(m) * k / 64);
-        activations<false>(x, static_cast<size_t>(m) * k / 128, a8 ? kA8 : kSplit, to, scales, stream);
+        float* from_size = s.take<float>(static_cast<size_t>(m) * k / 64);
+        activations<false>(x, static_cast<size_t>(m) * k / 128, a8 ? kA8 : kSplit, to, scales, from_size, stream);
+        if (!a8) j.x = x, j.from_size = from_size;
         const int count = (m + kTileTokens - 1) / kTileTokens;
         if (a8) tiles<true>(j, to, scales, 1u << code, false, count, stream, AllCodes());
         else tiles<false>(j, to, scales, 1u << code, false, count, stream, AllCodes());
@@ -972,7 +1060,7 @@ cudaError_t experts(const Experts& e, const int32_t* idx, const float* weight, i
     const bool grouped = tiled || (m > 1 && 3 * entries > e.n);  // otherwise few entries would share an expert
     const Activations form = a8 ? kA8 : tiled ? kSplit : kFloat;
     if (grouped) k_group<<<1, 256, static_cast<size_t>(e.n) * 16, stream>>>(idx, entries, k, e.n, tiled, s.g);
-    activations<true>(x, static_cast<size_t>(m) * e.h / 128, form, s.x, s.xs, stream);
+    activations<true>(x, static_cast<size_t>(m) * e.h / 128, form, s.x, s.xs, nullptr, stream);
 
     Job j{};
     j.W = e.W, j.entries = entries;

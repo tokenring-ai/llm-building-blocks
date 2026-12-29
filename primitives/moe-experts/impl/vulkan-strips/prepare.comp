@@ -2,19 +2,26 @@
 // The activations of tokens, or of slots, as tile.comp takes them: one float16 number each for experts_f16, which act.comp has rounded; else two,
 // v = (high + low / 2^11) * a power of two for each row and 32 columns.
 //
+// An activation far larger than the others of its 32 would take their digits, which shows where it meets only zeros. Such ones are taken out for experts, and
+// taken.comp multiplies them.
+//
 // A subgroup takes 32 columns of one row. Dispatch (ceil(columns / 256), rows). Needs subgroups of exactly 32.
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 #include "math.glsl"
 layout(constant_id = 0) const bool ROUNDED = false;
+layout(constant_id = 1) const bool DOWN = false;  // x is what goes into down
 layout(push_constant) uniform Push { uint columns; } p;
 layout(set = 0, binding = 0) readonly buffer X { float x[]; };            // [rows][columns]
 layout(set = 0, binding = 1) writeonly buffer Parts { uint parts[]; };    // [rows][blocks][1 or 2][16]
 layout(set = 0, binding = 2) writeonly buffer Blocks { vec4 blocks[]; };  // [rows][blocks]: the power of two, and the sums of each 16 columns
+layout(set = 0, binding = 3) writeonly buffer Taken { uint taken[]; };    // [rows][blocks], a bit for each column
 
+uint size_of(float v) { return floatBitsToUint(v) & 0x7fffffffu; }
 // The nearest float16, halves to the even one
 float half_of(float v) {
     const int unit = max(exponent(v), -14) - 10;
@@ -22,14 +29,66 @@ float half_of(float v) {
     return r;
 }
 
+// Is the largest of these 32 more than 2^20 times as large as more than half of those that are not 0, and are no more than `limit` at or above a 32nd of it?
+bool far(float v, uint top, uint limit) {
+    const float peak = uintBitsToFloat(top);
+    const uint less = subgroupAdd(v != 0.0 && abs(v) < peak * power(-20) ? 1u : 0u), others = subgroupAdd(v != 0.0 ? 1u : 0u) - less, near = subgroupAdd(abs(v) >= peak * power(-5) ? 1u : 0u);
+    return top < 0x7f800000u && less > others && near <= limit;
+}
+// Sets the largest to 0, with what is close to it, and returns which ones
+uint take(inout float v, inout uint top) {
+    const bool large = abs(v) >= uintBitsToFloat(top) * 0.125;
+    const uint bits = subgroupOr(large ? 1u << gl_SubgroupInvocationID : 0u);
+    if (large) v = 0.0;
+    top = subgroupMax(size_of(v));
+    return bits;
+}
+shared uint tops[8], on[8], beside[8];
+
 void main() {
     const uint row = gl_WorkGroupID.y, j = gl_GlobalInvocationID.x, lane = gl_SubgroupInvocationID, block = j / 32, count = (p.columns + 31) / 32;
-    if (block >= count) return;  // whole subgroups
-    const float v = j < p.columns ? x[row * p.columns + j] : 0.0;
+    if (block >= count && (ROUNDED || !DOWN)) return;  // whole subgroups
+    float v = j < p.columns ? x[row * p.columns + j] : 0.0;
     float a = v, b = 0.0;
     vec4 with = vec4(0.0);
     if (!ROUNDED) {
-        const int e = clamp(14 - exponent(subgroupMax(abs(v))), -126, 126);
+        uint top = subgroupMax(size_of(v));  // of a NaN or an infinity too
+        // While the largest is more than 2^20 times as large as more than half of those that are not 0, it is taken out with what is close to it
+        // (two float16 hold all digits of a number down to 2^-27 of the largest). But not if there are many like it, for where most numbers are
+        // almost nothing, that makes no outliers of the others.
+        uint bits = 0;
+        if (!DOWN) {
+            // No more than 4 of the 32 may be at or above a 32nd of the largest
+            while (far(v, top, 4)) bits |= take(v, top);
+        } else {
+            // No more than 4 of the workgroup's 8 groups may have a number at or above a 32nd of the largest: in a pick whose gates are nearly all
+            // below zero a group has one or two ordinary numbers, but so have its neighbours. The groups go on together, as long as one of them took
+            // something out.
+            bool want = far(v, top, 32), went = want;
+            while (true) {
+                if (lane == 0) tops[gl_SubgroupID] = want ? top : 0, on[gl_SubgroupID] = went ? 1 : 0;
+                barrier();
+                uint any_ = 0;
+                [[unroll]] for (uint i = 0; i < 8; ++i) any_ |= on[i];
+                if (any_ == 0) break;
+                // For which groups' largest is there such a number among these 32?
+                uint such = 0;
+                [[unroll]] for (uint i = 0; i < 8; ++i) such |= tops[i] != 0 && abs(v) >= uintBitsToFloat(tops[i]) * power(-5) ? 1u << i : 0u;
+                such = subgroupOr(such);
+                if (lane == 0) beside[gl_SubgroupID] = such;
+                barrier();
+                uint groups = 0;
+                [[unroll]] for (uint i = 0; i < 8; ++i) groups += beside[i] >> gl_SubgroupID & 1;
+                went = want && groups <= 4;
+                if (went) {
+                    bits |= take(v, top);
+                    want = far(v, top, 32);
+                }
+            }
+        }
+        if (block >= count) return;  // whole subgroups
+        if (lane == 0) taken[row * count + block] = bits;
+        const int e = clamp(14 - (int(top >> 23) - 127), -126, 126);
         precise const float scaled = v * power(e), high = half_of(scaled), low = scaled - high;  // exact
         a = high;
         b = low * 2048.0;

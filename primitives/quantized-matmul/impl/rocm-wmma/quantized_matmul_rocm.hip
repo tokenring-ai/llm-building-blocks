@@ -6,6 +6,8 @@
 //   sides and int32 sums. `mul` uses the instruction for float16 with float32 sums, also on integers: codes
 //   of W of at most 2^7 and two digits of each activation of at most 2^11, whose 32 products stay within
 //   2^23. Digits of 8 bits would take three products of the same cost.
+// - Activations far larger than the others of their 32 columns would take those' digits, which shows where they meet only zeros.
+//   They are taken out, and the tiles add their products in float32.
 //
 // The block layouts, and the rounding of activations in mul_q8, are ggml's (MIT, see LICENSE).
 #include "quantized_matmul_rocm.h"
@@ -228,33 +230,60 @@ __global__ void __launch_bounds__(256) rounded_f32(const float* __restrict__ x, 
 // swapped, as they come out of a word of W by masking. And 16 scales with 16 sums over the 32 columns: a
 // lane's 8 tokens together.
 __host__ __device__ constexpr int block_bytes(int d) { return d == 1 ? 512 : 2048; }
+//
+// Two digits come with what was taken out: `taken` [block][token], a bit for each column, the tokens in the order of the scales. The scale is
+// negative where there is any.
 struct Digits {
     uint8_t* digit;
     float *scale, *total;
+    uint32_t* taken;
 };
 Digits carve(void* scratch, int k, int m, int d) {
     const size_t blocks = size_t(divide_up(m, 16)) * (k / 32);
     uint8_t* digit = static_cast<uint8_t*>(scratch);
     float* scale = reinterpret_cast<float*>(digit + blocks * block_bytes(d));
-    return {digit, scale, scale + blocks * 16};
+    return {digit, scale, scale + blocks * 16, reinterpret_cast<uint32_t*>(scale + blocks * 32)};
 }
-size_t digits_bytes(int k, int m, int d) { return size_t(divide_up(m, 16)) * (k / 32) * (block_bytes(d) + 128); }
+size_t digits_bytes(int k, int m, int d) { return size_t(divide_up(m, 16)) * (k / 32) * (block_bytes(d) + 128 + (d == 1 ? 0 : 64)); }
+
+// The bits of the lanes for which `yes` holds
+__device__ __forceinline__ uint32_t lanes(bool yes) { return __builtin_amdgcn_ballot_w32(yes); }
+
+// Of a wave's 32 numbers: while the largest is more than 32 times as large as more than half of those that are not 0, it is set to 0 with what is
+// close to it, and after that 16 times is enough: the group costs its time already. But no more than 4 may be at or above a 32nd of the
+// largest: where the others are nearly nothing, that makes no outliers of many. Returns which ones, a bit each.
+__device__ __forceinline__ uint32_t take_large(float& v, float& peak) {
+    const int half = __builtin_popcount(lanes(v != 0.f)) / 2;
+    uint32_t taken = 0;
+    for (;;) {
+        const uint32_t small = lanes(v != 0.f && fabsf(v) < peak * (taken ? 1.f / 16 : 1.f / 32));
+        if (__builtin_popcount(small) <= half || __builtin_popcount(lanes(fabsf(v) >= peak * (1.f / 32))) > 4 || !(peak <= 3.4e38f)) return taken;
+        const bool large = fabsf(v) >= peak * 0.125f;
+        taken |= lanes(large);
+        if (large) v = 0.f;
+        peak = over_lanes(fabsf(v), [](float a, float b) { return fmaxf(a, b); });
+    }
+}
 
 // A wave a token and 32 columns. D = 2: x = X * scale, X a 24-bit integer and scale a power of two, the
 // largest |X| at least 2^22; X = d0 * 4096 + d1, both within -2048 .. 2048.
 template <int F, int D>
 __global__ void __launch_bounds__(256) digits(const float* __restrict__ x, int k, int m, Digits out) {
-    const int lane = threadIdx.x & 31, t = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x;
-    const float v = j < k && t < m ? x[size_t(t) * k + j] : 0.f;
+    const int lane = threadIdx.x & 31, t = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x, place = t % 2 * 8 + t % 16 / 2;
+    const size_t at = size_t(t / 16) * (k / 32) + j / 32;
+    float v = j < k && t < m ? x[size_t(t) * k + j] : 0.f;
     float digit[D], scale, X;
+    uint32_t taken = 0;
     if constexpr (D == 1) {
         scale = round_q8<F>(v, digit[0]);
         X = digit[0];
     } else {
-        const float peak = over_lanes(fabsf(v), [](float a, float b) { return fmaxf(a, b); });
+        const bool finite = !lanes(!isfinite(v));
+        float peak = over_lanes(fabsf(v), [](float a, float b) { return fmaxf(a, b); });
+        taken = take_large(v, peak);
         const int e = min(126, peak > 0.f ? 22 - ilogbf(peak) : 0);
         const int whole = min((1 << 23) - 1, int(rintf(scalbnf(v, e)))), low = ((whole + 2048) & 4095) - 2048;
-        scale = __builtin_amdgcn_ballot_w32(!isfinite(v)) ? NAN : scalbnf(1.f, -e);
+        scale = finite ? scalbnf(1.f, -e) : NAN;
         digit[0] = float((whole - low) >> 12);
         digit[1] = float(low);
         X = float(whole);
@@ -262,7 +291,6 @@ __global__ void __launch_bounds__(256) digits(const float* __restrict__ x, int k
     if (j >= k) return;  // whole waves
     // Up to 29 bits: the float32 sum of the 32 may round, by less than the products' own scaling does.
     const float sum = over_lanes(X, [](float a, float b) { return a + b; });
-    const size_t at = size_t(t / 16) * (k / 32) + j / 32;
     uint8_t* block = out.digit + at * block_bytes(D);
     const int row = ((lane >> 4) * 16 + t % 16) * 16;
     if constexpr (D == 1) {
@@ -273,9 +301,9 @@ __global__ void __launch_bounds__(256) digits(const float* __restrict__ x, int k
         for (int d = 0; d < D; ++d) reinterpret_cast<_Float16*>(block)[d * 512 + row + column] = _Float16(digit[d]);
     }
     if (lane == 0) {
-        const size_t s = at * 16 + t % 2 * 8 + t % 16 / 2;
-        out.scale[s] = scale;
-        out.total[s] = scale * sum;
+        out.scale[at * 16 + place] = taken ? -scale : scale;
+        out.total[at * 16 + place] = scale * sum;
+        if (D > 1) out.taken[at * 16 + place] = taken;
     }
 }
 
@@ -367,11 +395,93 @@ __device__ __forceinline__ void decode(Raw& raw, int b, typename Matrix<D>::Code
     }
 }
 
+struct Eight {
+    uint32_t w[8];
+};
+// Weight c of a row, in float32
+template <int F>
+__device__ __forceinline__ float weight_at(const uint8_t* row, int c) {
+    if constexpr (F == Q8_0) {
+        const uint8_t* block = row + size_t(c / 32) * 34;
+        return half_at(*reinterpret_cast<const uint16_t*>(block)) * float(int8_t(block[2 + c % 32]));
+    } else {
+        const uint8_t* block = row + size_t(c / 256) * 144;
+        uint32_t head[4];
+        load16(block, head);
+        float scale, minus;
+        q4k_scale(head, c % 256 / 32, scale, minus);
+        return fmaf(float(block[16 + c % 256 / 64 * 32 + c % 32] >> c % 64 / 32 * 4 & 15), scale, -minus);
+    }
+}
+// Adds to a lane's sums the products of what was taken out of the blocks first .. last - 1. `steps`: bit i % 32 is set if there may be some in the
+// `each` blocks from first + i * each on; each * G <= 16. For a tile's threads.
+template <int F, int G>
+__device__ __forceinline__ void add_large(const uint8_t* row, bool there, int nb, const Digits& in, const float* x, uint32_t steps, int first, int last, int each, int g0, int m,
+                                          Float8 (&sum)[G]) {
+    __shared__ uint32_t of[T_WAVES];
+    const int lane = threadIdx.x & 31, odd = lane >> 4, groups = divide_up(m, 16);
+    const auto join = [](uint32_t v) {
+        v |= across<1>(v), v |= across<2>(v), v |= across<4>(v), v |= across<8>(v);
+        return v | across<16>(v);
+    };
+    steps = join(steps);
+    if (lane == 0) of[threadIdx.x >> 5] = steps;
+    __syncthreads();
+#pragma unroll
+    for (uint32_t w : of) steps |= w;
+    if (!steps) return;
+    // The masks of one half of 16 tokens
+    const auto masks = [&](int g, int b, int half, Eight& bits) {
+        bits = {};
+        if (g < groups) bits = *reinterpret_cast<const Eight*>(in.taken + (size_t(g) * nb + b) * 16 + half * 8);
+    };
+#pragma nounroll
+    for (int b0 = first; b0 < last; b0 += each) {
+        if (!(steps >> (b0 - first) / each % 32 & 1)) continue;
+        // Which blocks have any: the lanes look at them all at once, for each is waited for.
+        const int look = lane / (2 * G);
+        uint32_t some = 0;
+        if (look < min(each, last - b0)) {
+            Eight bits;
+            masks(g0 + lane / 2 % G, b0 + look, lane % 2, bits);
+#pragma unroll
+            for (uint32_t v : bits.w) some |= v;
+            some = some ? 1u << look : 0;
+        }
+        for (some = uniform(join(some)); some; some &= some - 1) {
+            const int b = b0 + __builtin_ctz(some);
+            Eight bits[G];
+            uint32_t left = 0;
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                masks(g0 + g, b, odd, bits[g]);
+#pragma unroll
+                for (uint32_t v : bits[g].w) left |= v;
+            }
+            for (left = uniform(join(left)); left; left &= left - 1) {
+                const int c = __builtin_ctz(left);
+                const float w = there ? weight_at<F>(row, b * 32 + c) : 0.f;
+#pragma unroll
+                for (int g = 0; g < G; ++g)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        if (bits[g].w[e] >> c & 1) sum[g][e] = fmaf(w, x[((size_t(g0 + g) * 16 + 2 * e + odd) * nb + b) * 32 + c], sum[g][e]);
+            }
+        }
+    }
+}
+// A staged scale without its sign, which goes to `seen`
+__device__ __forceinline__ float4 unsign(float4 v, bool& seen) {
+    seen |= v.x < 0.f || v.y < 0.f || v.z < 0.f || v.w < 0.f;
+    return make_float4(fabsf(v.x), fabsf(v.y), fabsf(v.z), fabsf(v.w));
+}
+
 // 128 rows by 16 * G tokens and the columns of split blockIdx.z. A wave takes 16 rows; lanes l and l + 16 hold
 // row l, and the outputs of that row for the even and the odd tokens. The activations go through shared
-// memory, `CHUNK` blocks of 32 columns at a time. While 64 columns are multiplied, the next are on their way.
+// memory, `CHUNK` blocks of 32 columns at a time. While 64 columns are multiplied, the next are on their way. `values`:
+// what x was made of.
 template <int F, int D, int G>
-__global__ void __launch_bounds__(T_WAVES * 32) tile(const uint8_t* __restrict__ W, int n, int k, Digits x, int m, int splits,
+__global__ void __launch_bounds__(T_WAVES * 32) tile(const uint8_t* __restrict__ W, int n, int k, Digits x, const float* __restrict__ values, int m, int splits,
                                                      float* __restrict__ y, size_t ldy) {
     using M = Matrix<D>;
     constexpr int BLOCK = block_bytes(D) / 16, CHUNK = D == 1 ? (G == 4 ? 16 : 32) : 16 / G, WORDS = G * CHUNK * BLOCK;
@@ -388,6 +498,7 @@ __global__ void __launch_bounds__(T_WAVES * 32) tile(const uint8_t* __restrict__
     for (int g = 0; g < G; ++g) sum[g] = Float8(0.f);
     Raw raw;
     load<F>(bytes, first, nb, raw);
+    uint32_t large = 0;  // the steps where this thread saw that activations were taken out
     for (int c0 = first; c0 < last; c0 += CHUNK) {
         __syncthreads();
         {
@@ -408,7 +519,13 @@ __global__ void __launch_bounds__(T_WAVES * 32) tile(const uint8_t* __restrict__
                 const int g = g0 + to / (CHUNK * 4), at = to % (CHUNK * 4);
                 if (g >= groups || c0 + at / 4 >= last) continue;
                 const size_t from = (size_t(g) * nb + c0) * 4 + at;
-                scales[to] = reinterpret_cast<const float4*>(x.scale)[from];
+                if constexpr (D == 1) {
+                    scales[to] = reinterpret_cast<const float4*>(x.scale)[from];
+                } else {
+                    bool seen = false;
+                    scales[to] = unsign(reinterpret_cast<const float4*>(x.scale)[from], seen);
+                    if (seen) large |= 1u << (c0 - first) / CHUNK % 32;
+                }
                 if (F == Q4_K) totals[to] = reinterpret_cast<const float4*>(x.total)[from];
             }
         }
@@ -457,6 +574,7 @@ __global__ void __launch_bounds__(T_WAVES * 32) tile(const uint8_t* __restrict__
             }
         }
     }
+    if constexpr (D > 1) add_large<F, G>(bytes, row < n, nb, x, values, large, first, last, CHUNK, g0, m, sum);
     if (row >= n) return;
     float* out = y + (splits > 1 ? size_t(blockIdx.z) * m * n : 0);
     const size_t ld = splits > 1 ? size_t(n) : ldy;
@@ -501,7 +619,7 @@ void run_tiles(const uint8_t* W, int n, int k, const float* x, int m, float* y, 
     digits<F, D><<<dim3(divide_up(k, 256), divide_up(m, 16) * 16), 256, 0, s>>>(x, k, m, in);
     const auto launch = [&](auto kernel) {
         kernel<<<dim3(divide_up(n, T_ROWS), divide_up(m, 16 * groups), splits), T_WAVES * 32, 0, s>>>(
-            W, n, k, in, m, splits, splits > 1 ? part : y, ldy);
+            W, n, k, in, x, m, splits, splits > 1 ? part : y, ldy);
     };
     if (groups == 1) launch(tile<F, D, 1>);
     else if (groups == 2) launch(tile<F, D, 2>);

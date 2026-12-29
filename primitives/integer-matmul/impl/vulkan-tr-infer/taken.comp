@@ -1,0 +1,53 @@
+#version 460
+// The products of the activations that prepare.comp took out of its groups, in float32: adds them to y. Without any it only looks.
+// For `mul`.
+//
+// A workgroup takes 256 rows by 16 tokens, an invocation a row. Needs subgroups of exactly 32. Dispatch (ceil(n / 256), ceil(m / 16))
+// after the tiles.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+#include "matrix.glsl"
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };        // [m][k]
+layout(set = 0, binding = 2) readonly buffer Taken { uint taken[]; };  // [m / 16][k / 32][16 tokens]
+layout(set = 0, binding = 3) buffer Y { float y[]; };                 // [m][n]
+shared uint found[8];  // which of 256 blocks have any
+
+// Weight c of row r
+float weight(uint r, uint c) {
+    const uint q = bytes_of(load(r, c / 32 * 32), c % 32 / 4) >> c % 4 * 8 & 255;
+    const Group g = group_of(r, c);
+    // With a bias from code 0 on, so that a weight of zero is zero
+    if (OFFSET == BIASES) return fma(g.scale, float(q), number_at(p.offsets, (r / 16 * (p.k / GROUP) + c / GROUP) * 16 + r % 16));
+    return (float(q) - g.zero) * g.scale;
+}
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, r = gl_GlobalInvocationID.x, row = min(r, p.n - 1), t0 = gl_WorkGroupID.y * 16, blocks_ = p.k / 32;
+    float sum[16];
+    [[unroll]] for (uint t = 0; t < 16; ++t) sum[t] = 0.0;
+    for (uint first = 0; first < blocks_; first += 256) {  // blocks of 32 columns, for each invocation one
+        uint some = 0;
+        if (first + id < blocks_) [[unroll]] for (uint t = 0; t < 16; ++t) some |= taken[(t0 / 16 * blocks_ + first + id) * 16 + t];
+        some = subgroupOr(some != 0 ? 1u << gl_SubgroupInvocationID : 0u);
+        if (gl_SubgroupInvocationID == 0) found[gl_SubgroupID] = some;
+        barrier();
+        [[unroll]] for (uint i = 0; i < 8; ++i)
+            for (uint left = found[i]; left != 0; left &= left - 1) {
+                const uint b = first + i * 32 + findLSB(left);
+                uint own[16], bits = 0;
+                [[unroll]] for (uint t = 0; t < 16; ++t) own[t] = taken[(t0 / 16 * blocks_ + b) * 16 + t], bits |= own[t];
+                for (; bits != 0; bits &= bits - 1) {
+                    const uint bit = findLSB(bits), c = b * 32 + bit;
+                    const float w = weight(row, c);
+                    [[unroll]] for (uint t = 0; t < 16; ++t)
+                        if ((own[t] >> bit & 1) != 0) sum[t] = fma(w, x[(t0 + t) * p.k + c], sum[t]);
+                }
+            }
+        barrier();
+    }
+    if (r < p.n) [[unroll]] for (uint t = 0; t < 16; ++t)
+        if (sum[t] != 0.0) y[(t0 + t) * p.n + r] += sum[t];
+}

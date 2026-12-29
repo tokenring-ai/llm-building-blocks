@@ -85,9 +85,10 @@ def tensors(op, p, rng):
                 silence(type, t[name], ffn, h, j)
     if p.get("idle") == IDLE_F:
         for name in ("gate", "up"):
-            louder(type, t, name, ffn, ffn // 3, 3000)
+            louder(type, t, name, ffn, ffn // 3, p.get("louder", 3000))
         for j in range(4):
             silence(type, t["down"], h, ffn, ffn // 3 + j)
+        x = x * p.get("gain", 1.0)
     t["x"] = x
     if p["norm"]:
         t["norm_weight"] = rng.uniform(0.2, 2.0, h)
@@ -173,6 +174,8 @@ TESTS = (
     # huge activations that meet nothing but zeros, so that the others have to keep their digits
     + [("ffn", {**ffn(t, m, 768, 1280, norm=n, add=0, spread=0.5, peak=v)[1], "idle": IDLE_X}) for t in TYPES for n in (0, 1) for m in (1, 6, 20, 130) for v in (1e7, 1e12)]
     + [("ffn", {**ffn(t, m, 768, 1280, norm=0, add=0, spread=0.5, peak=1.0)[1], "idle": IDLE_F}) for t in TYPES for m in (1, 6, 20, 130)]
+    # the same less far from the others, with small gates and with large ones, where half of the numbers before down are nearly nothing
+    + [("ffn", {**ffn(t, m, 768, 1280, norm=0, add=0, spread=0.5, peak=1.0)[1], "idle": IDLE_F, "louder": l, "gain": g}) for t in (Q8_0, Q4_K) for m in (20, 130) for l in (10, 100) for g in (1, 4, 64)]
     # ... and less huge ones, where it takes care to notice
     + [("ffn", {**ffn(t, 20, 768, 1280, norm=1, add=0, spread=0.5, peak=v)[1], "idle": IDLE_X}) for t in TYPES for v in (1e3, 1e4, 1e5)]
     # the same in rows so narrow that no 128 columns are without a huge one

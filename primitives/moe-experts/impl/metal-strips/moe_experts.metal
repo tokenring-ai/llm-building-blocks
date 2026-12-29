@@ -7,9 +7,10 @@
 //   decode 32 rows by 64 columns to float16 in threadgroup memory and multiply them with a tile by the tensor operations of the M5.
 //   A weight is a number that float16 holds exactly: a code less its zero point, in most of the K formats and NVFP4 times its small
 //   scale; the other scales are applied to the sums. An activation is a sum of two float16, after a power of two that brings its
-//   row's largest between 2^13 and 2^14 (moe_split): they are as close to it as a float32 is, down to 2^-16 of the largest. What a
-//   group of columns has as a bias goes into the whole numbers as far as those can take it, and the rest is multiplied with the
-//   sum of the group's activations. moe_combine adds up a token's picks, in their order.
+//   row's largest between 2^13 and 2^14 (moe_split): they are as close to it as a float32 is, down to 2^-16 of the largest.
+//   Activations so large that most others of their row would lose digits by this are left out and multiplied apart, in
+//   float32 (moe_peak). What a group of columns has as a bias goes into the whole numbers as far as those can take it, and the rest
+//   is multiplied with the sum of the group's activations. moe_combine adds up a token's picks, in their order.
 // - experts_f16: the same with weights and activations rounded to one float16 each.
 //
 // Compile with -fmetal-math-mode=safe: experts_f16 defines its roundings, and the split needs its differences exact.
@@ -25,6 +26,7 @@ constant int SUMS [[function_constant(7)]];      // columns of a sum of activati
 constant bool ROUNDED [[function_constant(8)]];  // experts_f16
 constant bool SQUARED [[function_constant(9)]];  // clamped squared ReLU, no gate
 constant bool GATHER [[function_constant(10)]];  // moe_split: the row of a slot is that of its token
+constant bool LARGE_APART [[function_constant(11)]];  // see moe_peak; of a tile: whether it has to look for such activations
 constant bool FOLDED = LARGE != LARGE_NONE && STEP == MOE_COLUMNS && !ROUNDED;  // the small scale is in the weight
 constant int MATRICES = SQUARED ? 1 : 2;         // up, and gate
 
@@ -64,33 +66,68 @@ inline float power(int e) { return as_type<float>(uint(e + 127) << 23); }  // 2^
 template <typename V>
 inline V times_power(V v, int e) { return v * power(e / 2) * power(e - e / 2); }
 
-// Each row's p: 2^13 <= 2^-p * largest < 2^14, or 0
-kernel void moe_peak(constant MoeSplit& s [[buffer(19)]], device const float* x [[buffer(20)]], device int* exponents [[buffer(21)]],
+// Each row's p: 2^13 <= 2^-p * largest < 2^14, or 0. While more than three quarters of a row's activations that are not zero are less
+// than 2^-18 of the largest, too few digits would be left to them. So the largest ones are left out here and in moe_split, and
+// `tile` multiplies them in float32.
+kernel void moe_peak(constant MoeArgs& a [[buffer(0)]], device MoeGrids& grids [[buffer(18)]], constant MoeSplit& s [[buffer(19)]],
+                     device const float* x [[buffer(20)]], device MoeRow* info [[buffer(21)]],
                      uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float all[32];
-    float4 high = 0.0f;
-    for (uint j = 4 * t; j < uint(s.columns); j += 4096)
-        high = max(high, abs(float4(*(device const packed_float4*)(x + size_t(row) * s.columns + j))));
-    const float part = simd_max(max(max(high.x, high.y), max(high.z, high.w)));
+    threadgroup float2 all[32];
+    device const float* from = x + size_t(row) * s.columns;
+    float high = 0.0f, low = INFINITY;  // the largest number, and the smallest of the largest of each four but 0
+    for (uint j = 4 * t; j < uint(s.columns); j += 4096) {
+        const float4 v = abs(float4(*(device const packed_float4*)(from + j)));
+        const float most = max(max(v.x, v.y), max(v.z, v.w));
+        high = max(high, most);
+        if (LARGE_APART && most > 0.0f) low = min(low, most);
+    }
+    const float2 part(simd_max(high), LARGE_APART ? simd_min(low) : 0.0f);
     if (lane == 0) all[sg] = part;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg != 0) return;
-    const float peak = simd_max(all[lane]);
-    if (lane == 0) exponents[row] = peak > 0.0f ? int(as_type<uint>(peak) >> 23) - 127 - 13 : 0;
+    float peak = simd_max(all[lane].x), large = 0.0f;
+    // Were more than three quarters small, there would be four with nothing else: nearly always this saves counting them
+    if (LARGE_APART && simd_min(all[lane].y) < peak * 0x1p-18f && peak < INFINITY)
+        for (;;) {
+            int2 count = 0;  // of numbers that are not zero, and of small ones
+            float rest = 0.0f;
+            for (uint j = 4 * lane; j < uint(s.columns); j += 128) {
+                const float4 v = abs(float4(*(device const packed_float4*)(from + j))), r = select(v, 0.0f, v >= peak * 0.125f);
+                const int4 there = int4(v > 0.0f), small = there & int4(v < peak * 0x1p-18f);
+                count += int2(there.x + there.y + there.z + there.w, small.x + small.y + small.z + small.w);
+                rest = max(rest, max(max(r.x, r.y), max(r.z, r.w)));
+            }
+            count = simd_sum(count);
+            if (4 * count.y <= 3 * count.x) break;
+            large = peak * 0.125f, peak = simd_max(rest);
+        }
+    if (LARGE_APART && large > 0.0f && lane == 0) {  // the tiles that look for these activations take the place of the others
+        device auto& tiles = grids.tiles[s.down];
+        atomic_store_explicit((device atomic_uint*)&tiles[0][0], 0u, memory_order_relaxed);
+        atomic_store_explicit((device atomic_uint*)&tiles[1][0], uint(((s.down ? a.h : a.ffn) + 31) / 32), memory_order_relaxed);
+    }
+    if (lane == 0) info[row] = {peak > 0.0f ? int(as_type<uint>(peak) >> 23) - 127 - 13 : 0, large};
 }
 
 // A simdgroup takes 128 activations of a row. Behind the numbers of all rows come the sums of each SUMS of them.
 kernel void moe_split(constant MoeArgs& a [[buffer(0)]], device const int* pair_of [[buffer(14)]], device const int2* groups [[buffer(16)]],
-                      constant MoeSplit& s [[buffer(19)]], device const float* x [[buffer(20)]], device const int* exponents [[buffer(21)]],
-                      device half* out [[buffer(22)]], device int* own [[buffer(23)]], uint2 at [[threadgroup_position_in_grid]],
+                      constant MoeSplit& s [[buffer(19)]], device const float* x [[buffer(20)]], device const MoeRow* info [[buffer(21)]],
+                      device half* out [[buffer(22)]], device MoeRow* own [[buffer(23)]], uint2 at [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_simdgroup]]) {
     const int row = at.y, j = at.x * 128 + 4 * lane;
     if (!a.few && row >= groups[a.n - 1].x + groups[a.n - 1].y) return;  // no such slot: picks outside the pool
-    const int from = GATHER ? pair_of[row] / a.k : row, e = exponents[from];
-    if (GATHER && j == 0) own[row] = e;
+    const int from = GATHER ? pair_of[row] / a.k : row, e = info[from].exponent;
+    if (GATHER && j == 0) own[row] = info[from];
     if (j >= s.columns) return;
-    const float4 v = times_power(float4(*(device const packed_float4*)(x + size_t(from) * s.columns + j)), -e);
+    float4 v = float4(*(device const packed_float4*)(x + size_t(from) * s.columns + j));
+    if (LARGE_APART && info[from].large > 0.0f) {
+        const bool4 large = abs(v) >= info[from].large;
+        const uint steps = simd_or(any(large) ? 1u << lane / 4 : 0u);
+        if (lane == 0) ((device uint*)(own + s.rows))[size_t(row) * MOE_MASKS(s.columns) + at.x] = steps;
+        v = select(v, 0.0f, large);
+    }
+    v = times_power(v, -e);
     const half4 first = half4(v);
     const size_t i = size_t(row) * s.columns + j, plane = size_t(s.rows) * s.columns;
     *(device packed_half4*)(out + i) = first;
@@ -142,7 +179,7 @@ inline float2 add_up(float2 sum, threadgroup float2 (&parts)[4][R], uint sg, uin
 template <int R>
 kernel void moe_pick_gate_up(constant MoeArgs& a [[buffer(0)]], device const uchar* gate [[buffer(1)]], device const uchar* up [[buffer(2)]],
                              device const int* idx [[buffer(4)]], device const float* x [[buffer(6)]], device float* f [[buffer(8)]],
-                             device const half* x_split [[buffer(9)]], device const int* exponents [[buffer(10)]],
+                             device const half* x_split [[buffer(9)]], device const MoeRow* info [[buffer(10)]],
                              uint2 at [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float2 parts[4][R];
@@ -159,14 +196,14 @@ kernel void moe_pick_gate_up(constant MoeArgs& a [[buffer(0)]], device const uch
     }
     sum = add_up(sum, parts, sg, lane);
     if (sg != 0 || lane >= uint(R)) return;
-    if (ROUNDED) sum = times_power(sum, exponents[token]);
+    if (ROUNDED) sum = times_power(sum, info[token].exponent);
     f[size_t(pair) * a.ffn + r] = activation(a, sum);
 }
 
 template <int R>
 kernel void moe_pick_down(constant MoeArgs& a [[buffer(0)]], device const uchar* down [[buffer(3)]], device const int* idx [[buffer(4)]],
                           device const float* weight [[buffer(5)]], device float* y [[buffer(7)]], device const float* f [[buffer(8)]],
-                          device const half* f_split [[buffer(11)]], device const int* exponents [[buffer(12)]],
+                          device const half* f_split [[buffer(11)]], device const MoeRow* info [[buffer(12)]],
                           uint2 at [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float2 parts[4][R];
@@ -178,7 +215,7 @@ kernel void moe_pick_down(constant MoeArgs& a [[buffer(0)]], device const uchar*
         float4 w[1][4];
         weights_of(down + expert * a.down.bytes, a.down, r, s, w[0]);
         float part = dots<1>(f, f_split, size_t(pair) * a.ffn + s * 16, w, 1).x;
-        if (ROUNDED) part = times_power(part, exponents[pair]);
+        if (ROUNDED) part = times_power(part, info[pair].exponent);
         sum = fma(weight[pair], part, sum);
     }
     const float all = add_up(sum, parts, sg, lane).x;
@@ -220,7 +257,7 @@ kernel void moe_tiles(constant MoeArgs& a [[buffer(0)]], device const int2* grou
         for (int i = 0; i < count; ++i) tiles[first + i] = int4(e, group.x + i * most, min(most, group.y - i * most), 0);
         total += simd_sum(count);
     }
-    if (lane == 0) grids = {{uint((a.ffn + 31) / 32), uint(total), 1}, {uint((a.h + 31) / 32), uint(total), 1}};
+    if (lane == 0) grids = {{{{uint((a.ffn + 31) / 32), uint(total), 1}, {0, uint(total), 1}}, {{uint((a.h + 31) / 32), uint(total), 1}, {0, uint(total), 1}}}};
 }
 
 typedef dextents<int, 2> Size;
@@ -239,10 +276,12 @@ struct Memory {
 };
 
 // G simdgroups decode 32 rows by C columns of COUNT matrices together, and each multiplies them with T tokens.
-// done(token, row, float2 sums) is called for each result, by the lane that has it.
-template <int COUNT, int T, typename Done>
+// done(token, row, float2 sums, float2 apart) is called for each result, by the lane that has it; `apart`: the products with the
+// largest activations, which it reads at from(token), before their scale.
+template <int COUNT, int T, typename From, typename Done>
 inline void tile(threadgroup Memory<COUNT>& memory, constant MatrixAt& at, device const uchar* const thread* W, int count, int r0,
-                 int tokens, device half* x, device const float* x_sums, size_t plane, int sg, int lane, Done done) {
+                 int tokens, device half* x, device const float* x_sums, size_t plane, device const MoeRow* info, device const uint* masks,
+                 int sg, int lane, From from, Done done) {
     const int rows = min(ROWS, at.rows - r0), width = min(STEP, C), r = r0 + lane, sums_of_row = (at.columns + SUMS - 1) / max(SUMS, 1);
     constexpr auto shape =
         matmul2d_descriptor(T, ROWS, int(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -320,15 +359,58 @@ inline void tile(threadgroup Memory<COUNT>& memory, constant MatrixAt& at, devic
             }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    float2 apart[T];
+    UNROLL
+    for (ushort i = 0; i < T; ++i) apart[i] = 0.0f;
+    if (LARGE_APART)
+        for (uint marked = simd_or(lane < tokens && info[lane].large > 0.0f ? 1u << lane : 0u); marked != 0; marked &= marked - 1) {
+            const int token = ctz(marked);
+            const float large = info[token].large;
+            device const float* activations = from(token);
+            device const uint* of_token = masks + size_t(token) * MOE_MASKS(at.columns);
+            float2 sum = 0.0f;
+            for (int c0 = 0; c0 < MOE_MASKS(at.columns); c0 += 32) {  // each lane has the mask of 128 columns
+                const uint mask = c0 + lane < MOE_MASKS(at.columns) ? of_token[c0 + lane] : 0;
+                for (uint lanes = simd_or(mask != 0 ? 1u << lane : 0u); lanes != 0; lanes &= lanes - 1) {
+                    const uint one = ctz(lanes);
+                    for (uint steps = simd_shuffle(mask, ushort(one)); steps != 0 && lane < rows; steps &= steps - 1) {
+                        const int step = (c0 + one) * 8 + ctz(steps);
+                        device const packed_float4* v = (device const packed_float4*)(activations + step * 16);
+                        UNROLL
+                        for (int w = 0; w < COUNT; ++w) {
+                            if (w >= count) break;
+                            const Group g = group_of(W[w], at, r, step);
+                            const uint4 q = load_codes(W[w] + at.codes + size_t(r / 16) * at.steps * (32 * BITS), step, r % 16);
+                            UNROLL
+                            for (int c = 0; c < 4; ++c) {
+                                const float4 u = float4(v[c]);
+                                sum[w] += dot(weigh(g, whole<float4>(q[c])), select(0.0f, u, abs(u) >= large));
+                            }
+                        }
+                    }
+                }
+            }
+            threadgroup float2* shared = (threadgroup float2*)memory.of_token[sg];  // no longer needed for the sums
+            shared[lane] = sum;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            UNROLL
+            for (ushort i = 0; i < T; ++i) {
+                const auto place = sums.get_multidimensional_index(i);
+                if (int(place[1]) == token) apart[i] = shared[place[0]];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
     UNROLL
     for (ushort i = 0; i < T; ++i) {
         const auto place = sums.get_multidimensional_index(i);
-        if (int(place[0]) < rows && int(place[1]) < tokens) done(int(place[1]), r0 + int(place[0]), float2(total[0][i], total[COUNT - 1][i]));
+        if (int(place[0]) < rows && int(place[1]) < tokens)
+            done(int(place[1]), r0 + int(place[0]), float2(total[0][i], total[COUNT - 1][i]), apart[i]);
     }
 }
 
 kernel void moe_tile_gate_up(constant MoeArgs& a [[buffer(0)]], device const uchar* gate [[buffer(1)]], device const uchar* up [[buffer(2)]],
-                             device float* f_all [[buffer(8)]], device half* x_all [[buffer(9)]], device const int* exponents [[buffer(10)]],
+                             device const float* x_float [[buffer(6)]], device float* f_all [[buffer(8)]], device half* x_all [[buffer(9)]],
+                             device const MoeRow* info [[buffer(10)]], device const int* pair_of [[buffer(14)]],
                              device const int4* tiles [[buffer(17)]], uint2 at [[threadgroup_position_in_grid]],
                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup Memory<2> memory;
@@ -338,15 +420,18 @@ kernel void moe_tile_gate_up(constant MoeArgs& a [[buffer(0)]], device const uch
     device const uchar* const W[2] = {up + first, gate + first};
     device half* x = x_all + size_t(slot) * a.h;
     device const float* sums = (device const float*)(x_all + 2 * plane) + size_t(slot) * ((a.h + SUMS - 1) / max(SUMS, 1));
-    const auto done = [&](int token, int row, float2 v) {
-        f_all[size_t(slot + token) * a.ffn + row] = activation(a, times_power(v, exponents[slot + token]));
+    device const uint* masks = (device const uint*)(info + a.m * a.k) + size_t(slot) * MOE_MASKS(a.h);
+    const auto from = [&](int token) { return x_float + size_t(pair_of[slot + token] / a.k) * a.h; };
+    const auto done = [&](int token, int row, float2 v, float2 apart) {
+        f_all[size_t(slot + token) * a.ffn + row] = activation(a, times_power(v, info[slot + token].exponent) + apart);
     };
-    if (t.z <= 16) tile<2, 16>(memory, a.in, W, MATRICES, at.x * ROWS, tokens, x, sums, plane, sg, lane, done);
-    else tile<2, 32>(memory, a.in, W, MATRICES, at.x * ROWS, tokens, x, sums, plane, sg, lane, done);
+    if (t.z <= 16) tile<2, 16>(memory, a.in, W, MATRICES, at.x * ROWS, tokens, x, sums, plane, info + slot, masks, sg, lane, from, done);
+    else tile<2, 32>(memory, a.in, W, MATRICES, at.x * ROWS, tokens, x, sums, plane, info + slot, masks, sg, lane, from, done);
 }
 
-kernel void moe_tile_down(constant MoeArgs& a [[buffer(0)]], device const uchar* down [[buffer(3)]], device half* f_all [[buffer(11)]],
-                          device const int* exponents [[buffer(12)]], device float* out [[buffer(13)]],
+kernel void moe_tile_down(constant MoeArgs& a [[buffer(0)]], device const uchar* down [[buffer(3)]],
+                          device const float* f_float [[buffer(8)]], device half* f_all [[buffer(11)]],
+                          device const MoeRow* info [[buffer(12)]], device float* out [[buffer(13)]],
                           device const int4* tiles [[buffer(17)]], uint2 at [[threadgroup_position_in_grid]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup Memory<1> memory;
@@ -356,11 +441,13 @@ kernel void moe_tile_down(constant MoeArgs& a [[buffer(0)]], device const uchar*
     device const uchar* const W[1] = {down + t.x * a.down.bytes};
     device half* f = f_all + size_t(slot) * a.ffn;
     device const float* sums = (device const float*)(f_all + 2 * plane) + size_t(slot) * ((a.ffn + SUMS - 1) / max(SUMS, 1));
-    const auto done = [&](int token, int row, float2 v) {
-        out[size_t(slot + token) * a.h + row] = times_power(v.x, exponents[slot + token]);
+    device const uint* masks = (device const uint*)(info + a.m * a.k) + size_t(slot) * MOE_MASKS(a.ffn);
+    const auto from = [&](int token) { return f_float + size_t(slot + token) * a.ffn; };
+    const auto done = [&](int token, int row, float2 v, float2 apart) {
+        out[size_t(slot + token) * a.h + row] = times_power(v.x, info[slot + token].exponent) + apart.x;
     };
-    if (t.z <= 16) tile<1, 16>(memory, a.down, W, 1, at.x * ROWS, tokens, f, sums, plane, sg, lane, done);
-    else tile<1, 32>(memory, a.down, W, 1, at.x * ROWS, tokens, f, sums, plane, sg, lane, done);
+    if (t.z <= 16) tile<1, 16>(memory, a.down, W, 1, at.x * ROWS, tokens, f, sums, plane, info + slot, masks, sg, lane, from, done);
+    else tile<1, 32>(memory, a.down, W, 1, at.x * ROWS, tokens, f, sums, plane, info + slot, masks, sg, lane, from, done);
 }
 
 kernel void moe_combine(constant MoeArgs& a [[buffer(0)]], device const int* idx [[buffer(4)]], device const float* weight [[buffer(5)]],

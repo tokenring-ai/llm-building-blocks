@@ -14,7 +14,7 @@ BF16, NVFP4, FP8_EXPERT, FP8_ROW, FP8_BLOCK, MXFP4 = (REF[name] for name in ("BF
 FP8 = (FP8_EXPERT, FP8_ROW, FP8_BLOCK)
 AWQ, GPTQ, CT_PACKED, CT_INT8, MLX = (REF[name] for name in ("AWQ", "GPTQ", "CT_PACKED", "CT_INT8", "MLX"))
 F16, BF16_SCALES, F32 = 0, 1, 2  # `scale_type`
-PACKING = runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1] / "integer-matmul" / "cases.py"))
+PACKING, GGUF, FLOAT_QUANT = (runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1] / name / "cases.py")) for name in ("integer-matmul", "quantized-matmul", "float-quant-matmul"))
 BLOCK = {Q8_0: (32, 34), Q4_K: (256, 144)}  # columns and bytes of a block
 # The other GGUF formats: columns and bytes of a block, where its scale and its offset are, the offset's
 # usual size in scales, and the size of a weight of random bits in scales.
@@ -246,6 +246,8 @@ def router(p, t, rng):
     bias = rng.normal(0, 0.05, n) if p["biased"] else np.zeros(n)
     if p["spread"]:
         w[:, h // 3] /= p["peak"]  # routers have learnt to live with their model's huge column
+    if p.get("idle"):  # whichever of the columns are huge
+        w[:, h // 3 + np.array([0, 3, 5])] = 0
     if data != LADDER:  # logits within some tens, as trained routers have them: no score that is taken leaves float32's range
         w *= min(1.0, 30 / abs(x @ w.T).max(initial=1.0))
     if data == SAME:  # the bias alone decides: every token takes the last k experts, the last one first
@@ -281,6 +283,103 @@ def table(p, rng):
         tokens = np.where(rng.random(m) < 0.4, rng.choice([rows, rows + 1, -1, -rows, 2**31 - 1, -(2**31)], m), tokens)
         tokens[m // 2] = rows
     return {"table": experts.astype(np.int32), "tokens": tokens.astype(np.int32)}
+
+
+BEFORE_DOWN = 2  # `idle`, `huge`: the huge activations are those before `down`; 1 and 3: see idle_columns
+
+
+def put_code(words, bits, j, code):
+    """Writes code j of every line of int32 words, laid out as PACKING's `pack` does it. code: one for each line."""
+    at, shift = j * bits // 32, j * bits % 32
+    two = words[:, at : at + 2].copy().view(np.uint32).astype(np.uint64)
+    both = two[:, 0] | (two[:, 1] << np.uint64(32) if two.shape[1] > 1 else 0)
+    both = both & ~np.uint64((1 << bits) - 1 << shift) | np.asarray(code).astype(np.uint64) << np.uint64(shift)
+    words[:, at] = (both & np.uint64(2**32 - 1)).astype(np.uint32).view(np.int32)
+    if two.shape[1] > 1:
+        words[:, at + 1] = (both >> np.uint64(32)).astype(np.uint32).view(np.int32)
+
+
+def silence_integers(p, t, name, rows, cols, j):
+    """`silence` for one expert's grouped integers: the column's codes become its zero points, or the middle without these. GPTQ's
+    stand for one more, so the largest of them become less first. MLX's group loses its biases, and the column its codes; or, with
+    `balanced`, the bias undoes the column's code."""
+    type, bits, group, w = p["type"], p["bits"], p["group"] or cols, t[name]
+    g, middle, zero = j // group, 1 << p["bits"] - 1, t.get(name + "_zero")
+    if type == MLX and p.get("balanced"):
+        scale, bias = (t[name + part].reshape(rows, -1)[:, g] for part in ("_scale", "_bias"))
+        s, b = (REF["INTEGER"]["scales_of"](p, v).astype(np.float64) for v in (scale, bias))
+        s, z = PACKING["balance"](s, np.clip(np.rint(-b / np.where(s == 0, np.inf, s)), 0, (1 << bits) - 1))
+        scale[:], bias[:] = (PACKING["store"](v, p["scale_type"]) for v in (s, -s * z))
+        put_code(w.reshape(rows, -1), bits, j, z)
+    elif type == MLX:
+        t[name + "_bias"].reshape(rows, -1)[:, g] = 0
+        put_code(w.reshape(rows, -1), bits, j, np.zeros(rows))
+    elif type == CT_INT8:
+        w.reshape(rows, cols)[:, j] = 0 if zero is None else zero.reshape(rows, -1)[:, g]
+    elif type == AWQ:
+        w.reshape(cols, -1)[j] = PACKING["pack_awq"](np.full((1, rows), middle)) if zero is None else zero.reshape(-1, rows // 8)[g]
+    else:
+        lines = w.reshape(-1, rows).T.copy() if type == GPTQ else w.reshape(rows, -1)
+        code = np.full(rows, middle)
+        if zero is not None:
+            unpack = REF["INTEGER"]["unpack"]
+            if type == GPTQ:
+                z = np.minimum(unpack(zero.reshape(cols // group, -1), bits, rows), (1 << bits) - 2)
+                zero[:] = PACKING["pack"](z, bits).reshape(-1)
+                code = z[g] + 1
+            else:
+                code = unpack(zero.reshape(-1, cols // group).T, bits, rows)[g]
+        put_code(lines, bits, j, code)
+        w[:] = lines.T.reshape(-1) if type == GPTQ else lines.reshape(-1)
+
+
+def silence(p, t, name, rows, cols, j):
+    """Makes the weights of column j zero in all n experts."""
+    type, w = p["type"], t[name]
+    if type < BF16:
+        GGUF["silence"](type, w, p["n"] * rows, cols, j)
+    elif type == BF16:
+        w.reshape(-1, cols)[:, j] = 0
+    elif type < AWQ:
+        FLOAT_QUANT["silence"](type - NVFP4, {"W": w}, p["n"] * rows, cols, j)
+    else:
+        parts = [part for part in t if part == name or part.startswith(name + "_")]
+        for e in range(p["n"]):
+            silence_integers(p, {part: t[part].reshape(p["n"], -1)[e] for part in parts}, name, rows, cols, j)
+
+
+def enlarge(p, t, name, rows):
+    """Makes the given rows of `gate` or `up` of every expert thousands of times larger than the others: by their scales, or
+    where the format's do not reach so far or are shared by the rows, by their codes and all others' too."""
+    type, n, ffn, w = p["type"], p["n"], p["ffn"], t[name]
+    if type < BF16:
+        size, at = (34, (0,)) if type == Q8_0 else (144, (0, 2)) if type == Q4_K else (BLOCKS[type][1], [i for i in BLOCKS[type][2:4] if i is not None])
+        for b in at:
+            d = w.reshape(n, ffn, -1, size)[:, rows, :, b : b + 2]
+            w.reshape(n, ffn, -1, size)[:, rows, :, b : b + 2] = (d.copy().view("<f2") * np.float16(3000)).view(np.uint8)
+    elif type == BF16:
+        w.reshape(n, ffn, -1)[:, rows] += (w.reshape(n, ffn, -1)[:, rows] & 0x7FFF > 0).astype(np.uint16) * np.uint16(11 << 7)
+    elif type == MXFP4:
+        t[name + "_scale"].reshape(n, ffn, -1)[:, rows] += 11
+    elif type < AWQ:  # E4M3 has eight numbers for each power of two
+        v = t[name + "_scale"] if type == NVFP4 else w
+        far = np.full((n, ffn, 1), -40)
+        far[:, rows] = 40
+        v = v.reshape(n, ffn, -1)
+        v[:] = np.clip((v & 127).astype(int) + far, 0, 126).astype(np.uint8) | v & 128
+    else:
+        for part in ("_scale", "_bias")[: 1 + (type == MLX)]:
+            v, kind = t[name + part].reshape(n, -1), p["scale_type"]
+            v = v.reshape(n, -1, ffn).transpose(0, 2, 1) if type in (AWQ, GPTQ) else v.reshape(n, ffn, -1)
+            v[:, rows] = PACKING["store"](REF["INTEGER"]["scales_of"](p, v[:, rows]) * 3000, kind)
+
+
+def idle_columns(cols, p, m, rng):
+    """`idle`: which huge activations meet nothing but zeros, one in each token or three close together, and how large these are."""
+    first = cols // 3
+    if p["idle"] == 1:
+        return np.array([first]), np.full((m, 1), p["peak"])
+    return first + np.array([0, 3, 5]), p["peak"] ** rng.uniform(0.4, 1, (m, 3))
 
 
 def tensors(op, p, rng):
@@ -322,7 +421,12 @@ def tensors(op, p, rng):
     # one huge column, and a token that is all zero.
     x = rng.normal(0.1, 1, (m, h)) * np.exp(rng.normal(0, spread, (m, 1)))
     x *= np.exp(rng.normal(0, spread, (m, -(-h // 32)))).repeat(32, axis=1)[:, :h]
-    if spread:
+    if p.get("idle", BEFORE_DOWN) != BEFORE_DOWN:
+        columns, size = idle_columns(h, p, m, rng)
+        x[:, columns] *= size
+    elif p.get("huge") == 1:
+        x[:, GGUF["huge_columns"](h)] *= p["peak"]
+    elif spread:
         x[:, h // 3] *= p["peak"]
     if m > 2:
         x[m // 3] = 0
@@ -339,6 +443,16 @@ def tensors(op, p, rng):
         t = {"idx": picks(p, rng).astype(np.int32), "weight": weight.astype(np.float32), "x": x.astype(np.float32)}
     for name, rows, cols in (("gate", ffn, h), ("up", ffn, h), ("down", h, ffn))[1 if p.get("act") else 0 :]:
         t.update(integer_weights(p, name, n, rows, cols, rng) if type >= AWQ else weights(type, name, n, rows, cols, spread, rng, p.get("power", 0)))
+    if BEFORE_DOWN in (p.get("idle"), p.get("huge")):  # four rows of gate and up are far larger, for `idle` with zeros in their columns of down
+        rows = ffn // 3 + np.arange(4)
+        for name in ("up",) if p.get("act") else ("gate", "up"):
+            enlarge(p, t, name, rows)
+        for j in rows if p.get("idle") else ():
+            silence(p, t, "down", h, ffn, j)
+    elif p.get("idle"):
+        for name in ("up",) if p.get("act") else ("gate", "up"):
+            for j in columns:
+                silence(p, t, name, ffn, h, j)
     if op == "experts_quant":
         t.update(activation_scales(p, t, rng))
     return t
@@ -764,6 +878,16 @@ def relu2(case, limit=16.0):
     return case[0], {**case[1], "act": 1, "limit": limit}
 
 
+def idle(case, how):
+    """The same case with huge activations that meet nothing but zeros."""
+    return case[0], {**case[1], "idle": how}
+
+
+def huge(case, how=1):
+    """The same case with several huge activations that do meet weights."""
+    return case[0], {**case[1], "huge": how}
+
+
 def step(type, m, n, k, h, ffn, score=SOFTMAX, shared=0, data=ROUTED, spread=1.0, peak=100.0, **p):
     q = {**route(m, n, k, score, **p)[1], **experts(type, m, n, k, h, ffn, data, spread, peak)[1], "shared": shared}
     return "step", q
@@ -1023,4 +1147,19 @@ BENCH = (
     + [relu2(experts_f16(MXFP4, m, **QWEN3_30B)) for m in (16, 256)]
     + [step(t, m, **QWEN3_30B) for t in STEP_SIZES for m in (1, 4, 16, 256)]
     + [step(t, m, **DEEPSEEK_V3, score=SIGMOID, shared=1) for t in (Q4_K, NVFP4) for m in (1, 32)]
+)
+OTHER_TYPES = (*BLOCKS, *LATER, *FP8, MXFP4, *INTEGERS, (GPTQ, 8, 32, F16, 1), (MLX, 2, 64, F16, 1), (CT_INT8, 8, 128, BF16_SCALES, 1))
+TESTS += (
+    # huge activations that meet nothing but zeros, so that the others have to keep their digits
+    [idle(f(t, m, 6, 2, 512, 768, spread=0.5, peak=v), 1) for f in (experts, step) for t in (Q8_0, Q4_K) for m in (1, 8, 40, 200) for v in (1e3, 1e5, 1e7, 1e12)]
+    + [idle(f(t, m, 6, 2, 512, 768, spread=0.5, peak=v), 3) for f in (experts, step) for t in (Q8_0, Q4_K) for m in (8, 40, 200) for v in (1e5, 1e12)]
+    + [idle(f(t, m, 6, 2, 512, 768, spread=0.5, peak=1.0), BEFORE_DOWN) for f in (experts, step) for t in (Q8_0, Q4_K) for m in (1, 8, 40, 200)]
+    + [idle(experts(t, m, 6, 2, 512, 768, spread=0.5, peak=v), i) for t in OTHER_TYPES for m, v, i in ((1, 1e5, 1), (8, 1e12, 1), (40, 1e5, 1), (200, 1e12, 1), (40, 1e12, 3), (1, 1.0, 2), (40, 1.0, 2))]
+    + [idle(step(t, m, 6, 2, 512, 768, spread=0.5, peak=v), i) for t in (Q6_K, NVFP4) for m, v, i in ((1, 1e5, 1), (40, 1e12, 3), (40, 1.0, 2))]
+    + [idle(relu2(experts(t, m, 6, 2, 512, 768, spread=0.5, peak=v)), i) for t in (MXFP4, FP8_ROW, INTEGERS[0]) for m, v, i in ((1, 1e5, 1), (40, 1e12, 3))]
+    # MLX's zeros are most often a code that the bias undoes
+    + [(op, {**p, "balanced": 1}) for op, p in (idle(experts(t, m, 6, 2, 512, 768, spread=0.5, peak=v), i) for t in (*INTEGERS, *OTHER_INTEGERS) if t[0] == MLX for m, v, i in ((1, 1e5, 1), (8, 1e12, 1), (40, 1e12, 3), (200, 1e12, 1), (1, 1.0, 2), (40, 1.0, 2)))]
+    # several that do meet weights: whoever multiplies them apart must not lose one
+    + [huge(experts(t, m, 6, 2, 2048, 768, spread=0.5, peak=1e6)) for t in (Q8_0, Q4_K, *OTHER_TYPES) for m in (1, 40)]
+    + [huge(experts(t, m, 6, 2, 512, 768, spread=0.5, peak=1.0), BEFORE_DOWN) for t in (Q8_0, Q4_K, Q6_K, NVFP4, INTEGERS[0]) for m in (1, 24)]
 )

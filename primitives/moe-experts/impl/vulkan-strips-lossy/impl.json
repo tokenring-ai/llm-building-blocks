@@ -31,7 +31,8 @@
       "limit": {
         "y": 0.025
       },
-      "median_limit": 0.008
+      "median_limit": 0.008,
+      "except": {"idle": "beside a huge activation the others of its row are lost"}
     }
   }
 }

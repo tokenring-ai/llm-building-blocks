@@ -32,8 +32,9 @@ size_t scratch_bytes(int k, int m);
 // All: y[t][r] for m rows of x [m][k]. `ldy`: floats from one token's outputs to the next, at least n.
 
 // mul. 4-bit weights with fewer than four tokens: the activations as three 8-bit digits relative to the largest of each group,
-// one off by at most 2^-24 of that. Where the largest meets a weight of zero, or a far smaller one than its neighbours do, that
-// error counts for more in the output than float32 rounding would. Everything else is in float32.
+// one off by at most 2^-24 of that. Up to four values of 32 (NVFP4: three of 16) that are more than 32 times as large as the
+// rest are multiplied apart, in float32, for the others would lose too much where the weights of these are zero. With more such
+// values the digits stay relative to the largest. Everything else is in float32.
 void mul(const Matrix& w, const float* x, int m, float* y, size_t ldy, void* scratch);
 
 // The same with x first rounded to NVFP4 or FP8. `x_scale`: the checkpoint's static scale of the activations, for NVFP4

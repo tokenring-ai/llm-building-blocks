@@ -36,6 +36,43 @@ def blocks(code, count, size, rng, wild):
     return b.reshape(-1)
 
 
+IDLE = (S1_25, S1_5, S2_E8P, S8)  # the formats in which a single weight can be zero: in the others q is never a whole number
+
+
+def silence(code, W, n, k, columns):
+    """Makes the weights of these columns zero in every row, if need be with others beside them. Rows are whole blocks."""
+    W = W.reshape(n, k // 256, BYTES[code])
+    for j in columns:
+        b, at = W[:, j // 256, 6:], j % 256
+        if code == S8:
+            b[:, at] = 0
+        elif code == S1_5:
+            digit = 3 ** (at % 5)
+            b[:, at // 5] += ((1 - b[:, at // 5] // digit % 3) * digit).astype(np.uint8)
+        else:  # a number stands for `size` weights
+            table = np.asarray(REF["TABLES"]["S125" if code == S1_25 else "E8P"])
+            size = table.shape[1]
+            places = [i % size for i in columns if i // size == j // size]
+            choice = np.resize(np.flatnonzero((table[:, places] == 0).all(axis=1)), n)
+            if code == S2_E8P:
+                b[:, at // 8 * 2] = choice
+            else:  # eight numbers of 5 bits in 5 bytes
+                word, shift, bytes = b[:, at // 32 * 5 :][:, :5], np.uint64(at // 4 % 8 * 5), np.arange(0, 40, 8, dtype=np.uint64)
+                v = (word.astype(np.uint64) << bytes).sum(axis=1)
+                v = v & ~(np.uint64(31) << shift) | choice.astype(np.uint64) << shift
+                word[:] = (v[:, None] >> bytes & np.uint64(255)).astype(np.uint8)
+
+
+def idle_columns(k, count):
+    """`idle`: how many huge activations a token has, close together, that meet nothing but zeros."""
+    return k // 3 + np.array([0, 3, 5])[:count]
+
+
+def huge_columns(k):
+    """`huge`: several that do meet weights, next to each other and far apart."""
+    return np.array([1, k // 3, k // 3 + 3, k // 3 + 40, k // 3 + 200, k // 3 + 700, k - 2]) % k
+
+
 def activations(m, k, rng, wild):
     x = rng.normal(0, 1, (m, k))
     if wild:  # tokens and groups of very different sizes, a huge column, a token of zeros and one half zero
@@ -51,7 +88,15 @@ def tensors(op, p, rng):
     m, n = p["m"], p["n"]
     if op in ("mul", "mul_a8"):
         W = blocks(p["code"], n * p["k"] // 256, p["k"] ** -0.5, rng, p["wild"])
-        return {"W": W, "x": activations(m, p["k"], rng, p["wild"])}
+        x = activations(m, p["k"], rng, p["wild"])
+        if p.get("idle"):
+            columns = idle_columns(p["k"], p["idle"])
+            silence(p["code"], W, n, p["k"], columns)
+            for j in columns:
+                x[:, j] *= p["peak"] ** rng.uniform(0.5, 1, m) if p["idle"] > 1 else p["peak"]
+        elif p.get("huge"):
+            x[:, huge_columns(p["k"])] *= p["peak"]
+        return {"W": W, "x": x}
     k, h, ffn, data = p["k"], p["h"], p["ffn"], p["data"]
     codes = np.stack([rng.integers(0 if p[c] == MIXED else p[c], 9 if p[c] == MIXED else p[c] + 1, n) for c in ("gate_up", "down")], axis=1)
     parts, at, end = [], np.zeros((n, 2), np.int64), 0
@@ -115,6 +160,10 @@ def mul(code, m, n, k, wild=1, op="mul"):
     return op, {"code": code, "m": m, "n": n, "k": k, "wild": wild}
 
 
+def hard(code, m, peak, **which):
+    return "mul", {**mul(code, m, 200, 1280)[1], "peak": peak, **which}
+
+
 def experts(m, n, k, h, ffn, gate_up=MIXED, down=MIXED, data=ROUTED, scaled=1, wild=1, op="experts"):
     p = {"m": m, "n": n, "k": k, "h": h, "ffn": ffn, "gate_up": gate_up, "down": down}
     return op, {**p, "data": data, "scaled": scaled, "wild": wild}
@@ -146,6 +195,12 @@ _EXPERTS = (
     + [experts(80, 4, 4, 256, 256), experts(130, 4, 2, 512, 256)]  # many places for few experts of several formats
 )
 TESTS = tuple((op, p) for name, cases in (("mul", _MUL), ("experts", _EXPERTS)) for op in (name, name + "_a8") for _, p in cases)
+TESTS += (
+    # huge activations that meet nothing but zeros, so that the others have to keep their digits
+    tuple(hard(c, m, v, idle=i) for c in IDLE for m, v, i in ((1, 1e5, 1), (1, 1e12, 3), (6, 1e12, 1), (20, 1e3, 1), (20, 1e7, 3), (40, 1e5, 1), (130, 1e12, 3)))
+    # several that do meet weights: whoever multiplies them apart must not lose one
+    + tuple(hard(c, m, 1e6, huge=1) for c in CODES for m in (1, 20, 130))
+)
 
 QWEN4_35B = {"n": 256, "k": 8, "h": 2048, "ffn": 512, "wild": 0}
 BENCH = (

@@ -107,6 +107,11 @@ y[t][r] = sum over j of w[r][j] * x[t][j]
 
 with the activations as they are. An implementation computes with about float32 precision and may order the sums as it likes.
 It may hold the activations of a group of 64 as two float16 numbers each, of 22 bits relative to the group's largest.
+But where that largest one meets only weights that are zero, the others' digits are all that counts: in `rocm-strata` one 10^7 times as
+large as they are made results wrong by 4e-5, and one 10^12 times by 0.2. It therefore takes out those more than 2^15 times as large as most
+of the 64 and adds their products in float32, as long as no more than 8 reach a 32nd of the largest. More than that stay, and can take the others' digits;
+without the limit a batch in which half of the activations are nearly nothing took up to 89 times as long. Where nine of ten are, the ordinary ones
+still look huge: the results are right, but took up to 96 times as long.
 
 ### `mul_a8`: `W, x` -> `y`
 
@@ -156,6 +161,12 @@ the first CPU, CUDA and ROCm implementations measured 6.1e-7 to 7.0e-7. A plain 
 case of that size has ordinary data for this reason.
 
 ## Speed
+
+**Huge activations.** `cuda-strata` holds the activations relative to the largest of 64 columns. Where that one meets only weights that are zero, the digits
+of the others are all that counts, and too few were left. So while more than half of the 64 that are not zero are less than 2^-15 of the largest, and no
+more than 8 of them reach a 32nd of it, it is taken out and multiplied apart, in float32. Looking takes 2% of the time, and at most 4%. More than 8 huge ones in
+one group stay in the digits, and if they all meet zeros, `y` is less accurate. Where nine of ten activations are nearly nothing but not zero, the ordinary ones look
+like huge ones among them: the results are right, but took up to 95 times as long.
 
 The recorded times are for the same weights again and again. One matrix of the benchmark has 4 to 17 MB and is read from a cache. The 256 experts have
 200 MB to 800 MB, but the tokens' experts are the same in every call: with few tokens most of what is read comes from a cache too, where a

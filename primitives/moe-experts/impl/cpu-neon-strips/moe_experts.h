@@ -2,8 +2,8 @@
 // (dotprod). Formulas and shapes: ../../SPEC.md. The strips: strips.h; all its types but FP8.
 //
 // The activations are held as four 8-bit digits, relative to the largest of up to 128 columns that share a scale: one is off by at
-// most 2^-31 of that. Up to four values that are far above the rest of these columns are multiplied by themselves, in float32. x is
-// finite, and a block's largest value zero or between 1e-28 and 1e36.
+// most 2^-31 of that. Values more than 128 times as large as the rest, if they are at most twelve and a quarter of the columns,
+// are multiplied by themselves, in float32. x is finite, and a block's largest value zero or between 1e-28 and 1e36.
 //
 // No allocation, no global state; the caller brings the memory. For several threads, share out the tokens or the experts.
 //

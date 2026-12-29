@@ -245,28 +245,70 @@ struct Sizes {
     size_t fragment, scale, square, sum;
 };
 
+// The largest of a segment's 128 columns.
+__device__ __forceinline__ float segment_max(float v) {
+    __shared__ float most[8];
+    UNROLL for (int o = 1; o < 32; o *= 2) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if ((threadIdx.x & 31) == 0) most[threadIdx.x >> 5] = v;
+    __syncthreads();
+    const float* q = most + (threadIdx.x >> 7) * 4;
+    v = fmaxf(fmaxf(q[0], q[1]), fmaxf(q[2], q[3]));
+    __syncthreads();
+    return v;
+}
+// The few activations of a segment beside which the others would lose digits: two float16 have all digits of a number down to 2^-26 of the
+// largest, and few far below. It shows where a huge activation meets only zeros. While more than half of those that are not 0 are less
+// than 2^-20 of the largest, it is taken out with what is close to it (0 in `v` then, and `top` the largest of the others), and the tiles
+// add its products in float32. Returns the smallest that was taken: all from there on were. Infinity: none.
+//
+// Only if no more than 8 of the 128 reach a 32nd of the largest: beside numbers that are nearly nothing the ordinary ones are no outliers.
+__device__ __forceinline__ float take_large(float& v, float& top) {
+    const auto small = [&] { return v != 0.f && top <= 3.4e38f && fabsf(v) < top * 0x1p-20f; };
+    float from = INFINITY;
+    if (!__syncthreads_or(small())) return from;
+    int some = 0;
+    for (bool first = true;; first = false) {
+        // How many are not 0, how many of these are small, and how many near the largest: 10 bits each
+        __shared__ uint32_t part[8];
+        const int warp = threadIdx.x >> 5;
+        const uint32_t n = __popc(__ballot_sync(0xffffffffu, v != 0.f)) | __popc(__ballot_sync(0xffffffffu, small())) << 10 |
+                           __popc(__ballot_sync(0xffffffffu, fabsf(v) >= top * 0x1p-5f)) << 20;
+        if ((threadIdx.x & 31) == 0) part[warp] = n;
+        __syncthreads();
+        const uint32_t all = part[warp & 4] + part[(warp & 4) + 1] + part[(warp & 4) + 2] + part[(warp & 4) + 3];
+        if (first) some = all & 1023;
+        const bool again = 2 * int(all >> 10 & 1023) > some && all >> 20 <= 8;
+        if (!__syncthreads_or(again)) break;
+        if (again) from = top * 0.125f;
+        if (again && fabsf(v) >= from) v = 0.f;
+        top = segment_max(fabsf(v));
+    }
+    return from;
+}
+
+// Number j < k of vector u as it is, and its gain. Vectors: the embeddings, filled up to `embeddings`, then the streams.
+__device__ __forceinline__ float2 number(const df_args& a, int embeddings, int u, int j) {
+    const int streams = a.norm == DF_MEAN ? 1 : a.streams, k = a.k, row = u - embeddings;
+    if (u < embeddings) return u < a.m ? make_float2(a.embed[size_t(u) * k + j], a.enorm[j]) : make_float2(0.f, 0.f);
+    if (row >= a.m * streams) return make_float2(0.f, 0.f);
+    float v = 0.f;
+    if (a.norm == DF_MEAN) {
+        for (int s = 0; s < a.streams; ++s) v += a.hidden[(size_t(row) * a.streams + s) * k + j];
+        v /= float(a.streams);
+    } else {
+        v = a.hidden[size_t(row) * k + j];
+    }
+    return make_float2(v, a.hnorm[(a.gains > 1 ? size_t(row % streams) * k : 0) + j]);
+}
+
 // Block (k / 256, vectors): a thread a column.
 // x * gain = (a + b / 2^11) * scale, a and b float16 and scale a power of two, with the largest a of the segment at least 2^14.
 __global__ void __launch_bounds__(256) prepare(df_args a, int embeddings, Work out) {
     PDL_WAIT();
     __shared__ float most[8];
-    const int streams = a.norm == DF_MEAN ? 1 : a.streams, k = a.k;
-    const int u = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x, c = j % SEG;
-    float v = 0.f, gain = 0.f;
-    if (j < k) {
-        if (u < embeddings) {
-            if (u < a.m) v = a.embed[size_t(u) * k + j], gain = a.enorm[j];
-        } else if (u - embeddings < a.m * streams) {
-            const int row = u - embeddings;
-            if (a.norm == DF_MEAN) {
-                for (int s = 0; s < a.streams; ++s) v += a.hidden[(size_t(row) * a.streams + s) * k + j];
-                v /= float(a.streams);
-            } else {
-                v = a.hidden[size_t(row) * k + j];
-            }
-            gain = a.hnorm[(a.gains > 1 ? size_t(row % streams) * k : 0) + j];
-        }
-    }
+    const int k = a.k, u = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x, c = j % SEG;
+    const float2 own = j < k ? number(a, embeddings, u, j) : make_float2(0.f, 0.f);
+    float v = own.x;
     float s = v * v;
     UNROLL for (int o = 1; o < 32; o *= 2) s += __shfl_xor_sync(0xffffffffu, s, o);
     if ((threadIdx.x & 31) == 0) most[threadIdx.x >> 5] = s;
@@ -278,13 +320,9 @@ __global__ void __launch_bounds__(256) prepare(df_args a, int embeddings, Work o
     }
     __syncthreads();
 
-    v *= gain;
-    float top = fabsf(v);
-    UNROLL for (int o = 1; o < 32; o *= 2) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
-    if ((threadIdx.x & 31) == 0) most[threadIdx.x >> 5] = top;
-    __syncthreads();
-    const float* q = most + (threadIdx.x >> 7) * 4;
-    top = fmaxf(fmaxf(q[0], q[1]), fmaxf(q[2], q[3]));
+    v *= own.y;
+    float top = segment_max(fabsf(v));
+    const float taken = take_large(v, top);
     // in two steps, for neither power of two need be a float32
     const int e = top > 0.f && top <= 3.4e38f ? 14 - ilogbf(top) : 0;
     const float z = scalbnf(v, e);
@@ -296,7 +334,7 @@ __global__ void __launch_bounds__(256) prepare(df_args a, int embeddings, Work o
     const int in = c % 16, to_lane = u % 8 * 4 + in % 8 / 2;  // a lane has two of each half of the 16 columns
     uint8_t* to = out.fragment + ((at * PRODUCTS + c / 16) * 32 + to_lane) * 8 * PARTS + in / 8 * 4 + in % 2 * 2;
     UNROLL for (int p = 0; p < PARTS; ++p) reinterpret_cast<uint16_t*>(to + 8 * p)[0] = part[p];
-    if (c == 0) out.scale[at * 16 + u % 8] = scalbnf(1.f, -e);
+    if (c == 0) out.scale[at * 16 + u % 8] = scalbnf(1.f, -e), out.scale[at * 16 + 8 + u % 8] = taken;
 }
 
 // c += a (16 rows) . b (8 vectors), over 16 columns. The layouts of the fragments are the PTX manual's for mma.m16n8k16.
@@ -364,6 +402,26 @@ __device__ __forceinline__ void decode(const Raw& raw, int r, int half, Stage& s
         const auto two = [&](uint32_t v) { return bits(__floats2half2_rn(__uint_as_float(v << 16) * by, __uint_as_float(v & 0xffff0000u) * by)); };
         UNROLL for (int i = 0; i < 8; ++i) to[i] = make_uint4(two(raw.q[i].x), two(raw.q[i].y), two(raw.q[i].z), two(raw.q[i].w));
     }
+}
+
+// The segments of a tile, one bit each, in which activations of any of its `groups` times 8 vectors were taken out. By a loop of its own,
+// for the loop over the segments has no registers to spare. part: shared memory for a word a warp.
+__device__ __forceinline__ uint32_t segments_taken(const float* scale, int g0, int groups, int segments, int first, int last, uint32_t* part) {
+    const int me = threadIdx.x;
+    uint32_t which = 0;
+    for (int i = me; i < groups * (last - first); i += 128) {
+        const int seg = first + i / groups;
+        const float4* from = reinterpret_cast<const float4*>(scale + (size_t(g0 + i % groups) * segments + seg) * 16 + 8);
+        const float4 a = from[0], b = from[1];
+        const float least = fminf(fminf(fminf(a.x, a.y), fminf(a.z, a.w)), fminf(fminf(b.x, b.y), fminf(b.z, b.w)));
+        which |= uint32_t(least < INFINITY) << (seg - first) % 32;
+    }
+    if (!__syncthreads_or(which)) return 0;
+#pragma unroll
+    for (int off = 16; off; off /= 2) which |= __shfl_xor_sync(0xffffffffu, which, off);
+    if ((me & 31) == 0) part[me >> 5] = which;
+    __syncthreads();
+    return part[0] | part[1] | part[2] | part[3];
 }
 
 // Block x: a row tile, a tile of vectors and a split of the columns, first all with the embeddings and then those with the
@@ -444,6 +502,37 @@ __global__ void __launch_bounds__(128) tile(df_args a, Sizes z, Work work) {
                     }
         }
         if (more) decode<F>(raw, my_row, my_half, stage[now ^ 1]);
+    }
+    // What was taken out: the segment's weights once more, and a product at a time.
+    __syncthreads();
+    const int g1 = g0 - warp % ACROSS * G;
+    const uint32_t which = segments_taken(work.scale, g1, min(ACROSS * G, groups - g1), segments, first, last, reinterpret_cast<uint32_t*>(stage[0].code));
+    _Pragma("unroll 1") for (int seg = which ? first : last; seg < last; ++seg) {
+        if (!(which >> (seg - first) % 32 & 1)) continue;
+        __syncthreads();
+        load<F, ALIGNED>(raw, w, n, k, r0 + my_row, seg * SEG + my_half * 64);
+        decode<F>(raw, my_row, my_half, stage[0]);
+        __syncthreads();
+        _Pragma("unroll 1") for (int e = 0; e < 2 * G; ++e) {
+            const int g = g0 + e / 2, u = g * 8 + (lane & 3) * 2 + e % 2;
+            const float from = g < groups ? work.scale[(size_t(g) * segments + seg) * 16 + 8 + u % 8] : INFINITY;
+            if (!(from < INFINITY)) continue;
+            _Pragma("unroll 1") for (int c = 0; c < min(SEG, k - seg * SEG); ++c) {
+                const float2 own = number(a, z.embeddings, u, seg * SEG + c);
+                const float v = own.x * own.y;
+                if (!(fabsf(v) >= from)) continue;
+                UNROLL for (int o = 0; o < 2 * H; ++o) {
+                    float code = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(stage[0].code[rows + 8 * o])[c]));
+                    if constexpr (F == BF16) {
+                        code *= stage[0].scale[rows + 8 * o];
+                    }
+                    UNROLL for (int i = 0; i < 2 * G; ++i) {
+                        float& to = sum[o / 2][i / 2][o % 2 * 2 + i % 2];
+                        if (i == e) to = fmaf(code, v, to);
+                    }
+                }
+            }
+        }
     }
     float* out = work.sum + size_t(split) * z.groups * 8 * n;
     UNROLL for (int h = 0; h < H; ++h)

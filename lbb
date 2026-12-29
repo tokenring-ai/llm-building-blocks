@@ -97,6 +97,8 @@ def test(impl, chosen, verbose):
             print(f"        the bound is " + ", ".join(f"{k} {v:.0e}" for k, v in m["bound"].items())
                   + f"; {m['cases_over_bound']} of {m['cases']} cases miss it; "
                   f"the median token of a case is off by up to {m['largest_median']:.1e}")
+        if op in r["excepted"]:
+            print(f"        held to no limit where impl.json makes an exception, and off by up to {r['excepted'][op]:.1e} there")
     return r
 
 

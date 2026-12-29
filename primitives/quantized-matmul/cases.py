@@ -136,6 +136,66 @@ def balance(type, b):
         b[:, 12:16] = (b[:, 12:16] & 15) * 17
 
 
+def silence(type, w, rows, cols, j):
+    """Makes the weights of column j zero in every row. In formats with an offset it becomes zero too, for all columns that share
+    it; in IQ4_XS, which has no code for zero, the scale of 32 columns does, and in the other IQ formats that of the whole block."""
+    columns, size = BLOCKS[type][:2] if type in BLOCKS else (32, 34) if type == Q8_0 else (256, IQ_BYTES.get(type, 144))
+    block, c = w.reshape(rows, -1, size)[:, j // columns], j % columns
+    half, b = c // 128, c // 32  # of 256 columns
+
+    def put(at, shift, bits, v):
+        mask = (1 << bits) - 1 << shift
+        block[:, at] = block[:, at] & (255 ^ mask) | v << shift
+
+    if type == Q8_0:
+        block[:, 2 + c] = 0
+    elif type in (Q4_0, Q4_1, Q5_0, Q5_1):
+        put(size - 16 + c % 16, c // 16 * 4, 4, 8 if type == Q4_0 else 0)
+        if type in (Q5_0, Q5_1):
+            put(size - 20 + c // 8, c % 8, 1, type == Q5_0)
+        if type in (Q4_1, Q5_1):
+            block[:, 2:4] = 0
+    elif type in (Q4_K, Q5_K):
+        block[:, (16 if type == Q4_K else 48) + c // 64 * 32 + c % 32] = 0  # and the code 32 columns from it
+        if type == Q5_K:
+            put(16 + c % 32, b, 1, 0)
+        put(8 + b % 4, *((0, 6) if b < 4 else (6, 2)), 0)  # the minimum
+        if b >= 4:
+            put(8 + b, 4, 4, 0)
+    elif type == Q6_K:
+        put(64 * half + c % 64, b % 4 // 2 * 4, 4, 0)
+        put(128 + 32 * half + c % 32, b % 4 * 2, 2, 2)
+    elif type == Q3_K:
+        put(32 + 32 * half + c % 32, b % 4 * 2, 2, 0)
+        put(c % 32, b, 1, 1)
+    elif type == Q2_K:
+        put(16 + 32 * half + c % 32, b % 4 * 2, 2, 0)
+        put(c // 16, 4, 4, 0)
+    elif type == IQ4_XS:
+        put(4 + b // 2, b % 2 * 4, 4, 0)
+        put(2 + b // 4, b % 4 * 2, 2, 2)
+    elif type == IQ1_M:
+        block[:, 49:56:2] &= 15
+    else:
+        block[:, :2] = 0
+
+
+def idle_columns(cols, p, m, rng):
+    """`idle`: which huge activations meet nothing but zeros, one in each token or three close together, and how large these are."""
+    first = cols // 3
+    if p["idle"] == 1:
+        return np.array([first]), np.full((m, 1), p["peak"])
+    return first + np.array([0, 3, 5]), p["peak"] ** rng.uniform(0.4, 1, (m, 3))
+
+
+def huge_columns(cols):
+    """`huge`: where the huge activations are that do meet weights: next to each other, and far apart in every way a kernel may split the columns."""
+    if cols < 64:
+        return np.array([3])
+    first = cols // 3
+    return np.unique(np.array([1, first, first + 3, first + 40, first + 200, first + 700, cols - 2]) % cols)
+
+
 def tensors(op, p, rng):
     """Random valid blocks, and activations with what makes real ones hard: tokens and blocks of very
     different sizes, an offset, one huge column, and a token that is all zero."""
@@ -174,9 +234,17 @@ def tensors(op, p, rng):
         ties(x, rng)
     if few:
         x = abs(x)
-    if spread and k >= 64:
+    if p.get("idle"):
+        columns, size = idle_columns(k, p, m, rng)
+        x[:, columns] *= size
+        for j in columns:
+            silence(p["type"], b, n, k, j)
+    elif p.get("huge"):
+        x[:, huge_columns(k)] *= p["peak"]
+    elif spread and k >= 64:
         x[:, k // 3] *= p["peak"]
-    x = np.clip(x, -1e6, 1e6)  # beyond 8e6, mul_q8's float16 scale for Q8_0 is infinite
+    if not (p.get("idle") or p.get("huge")):
+        x = np.clip(x, -1e6, 1e6)  # beyond 8e6, mul_q8's float16 scale for Q8_0 is infinite
     if p.get("balanced"):  # activations that are nearly all the same
         x = 3 + rng.normal(0, 0.03, (m, k))
     x = x * p.get("gain", 1.0)
@@ -235,6 +303,17 @@ TESTS += (
     + [case("mul_f16", Q6_K, *s) for s in ((1290, 256, 257), (1300, 2304, 500), (700, 1280, 1030))]
     # thousands of products of one sign, in which sums that cut off digits lose the most
     + [case("mul_f16", t, 1600, 8192, 300, 0.0, one_sign=1) for t in (Q8_0, Q4_0, Q4_K, IQ3_S)]
+)
+TESTS += (
+    # huge activations that meet nothing but zeros, so that the others have to keep their digits
+    [case("mul", t, 200, 1280, m, 0.5, v, idle=1) for t in (Q8_0, Q4_K) for m in (1, 6, 20, 130) for v in (1e3, 1e5, 1e7, 1e12)]
+    + [case("mul", t, 200, 1280, m, 0.5, v, idle=3) for t in (Q8_0, Q4_K) for m in (6, 20, 130) for v in (1e5, 1e12)]
+    + [case("mul", t, 200, 1280, m, 0.5, v, idle=i) for t in (*IQ_BYTES, *BLOCKS) for m, v, i in ((1, 1e5, 1), (6, 1e12, 1), (20, 1e5, 1), (130, 1e12, 1), (20, 1e12, 3), (130, 1e5, 3))]
+    # several that do meet weights: whoever multiplies them apart must not lose one
+    + [case("mul", t, 200, 1280, m, 0.5, 1e6, huge=1) for t in (Q8_0, Q4_K, *IQ_BYTES, *BLOCKS) for m in (1, 20, 130)]
+    + [case("mul", t, 64, 12288, m, 0.5, 1e6, huge=1) for t in (Q8_0, Q4_K, *IQ_BYTES, *BLOCKS) for m in (6, 130)]
+    # many tokens of few columns, not a multiple of 256: what is noted of one tile must not land in the next one's
+    + [case("mul", Q8_0, 16, k, m, 0.5, 1e4, huge=1) for k in (32, 96, 288, 1312) for m in (130, 272)]
 )
 OFFSETS = (Q4_1, Q5_1, Q2_K, Q4_K, Q5_K)
 TESTS += (

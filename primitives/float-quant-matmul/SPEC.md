@@ -123,6 +123,13 @@ with the activations as they are. An implementation computes with about float32 
 order the sums as it likes. It may split an activation into several numbers of a smaller format as
 long as together they hold float32's digits.
 
+Two float16 relative to the largest of a group of activations do not, if that one is many orders larger than the others and
+meets only weights that are zero: then the others' digits are all that counts. `rocm-wmma` and `vulkan-cooperative` therefore
+take out those more than 2^20 times as large as most of their group, and add their products in float32, as long as no more than 4 of 32 numbers (8 of 64 or 128)
+reach a 32nd of the largest. More than that stay, and can take the others' digits; without the limit a batch in which half of the activations are nearly nothing took up to 640 times as long. Where nine of ten are, the ordinary ones still look huge:
+the results are right, but took up to 437 times as long (256 tokens of 4096 x 4096 with `vulkan-cooperative` on the Radeon 8060S), and up to 16 times with `rocm-wmma`. The tests have cases for
+this.
+
 ### `mul_quant`
 
 The same product with the activations first rounded, as the checkpoint's scheme says. This is
@@ -267,6 +274,12 @@ small output beside large ones.
 Neither of the two libraries treats scale byte 255 as NaN (they read `2^128`); that follows the OCP specification.
 
 ## Speed
+
+**Huge activations.** `cuda-tensor-core` holds the activations relative to the largest of 128 columns. Where that one meets only weights that are zero, the digits
+of the others are all that counts, and too few were left. So while more than half of the 128 that are not zero are less than 2^-20 of the largest, and no
+more than 8 of them reach a 32nd of it, it is taken out and multiplied apart, in float32. Looking takes 2% of the time with 256 tokens and up to 9% with 16. More than 8 huge ones in
+one group stay in the digits, and if they all meet zeros, `y` is less accurate. Where nine of ten activations are nearly nothing but not zero, the ordinary ones look
+like huge ones among them: the results are right, but took up to 13 times as long.
 
 The recorded times are for one matrix multiplied again and again. The largest one here has 28 MB,
 which fits in the last-level cache of the hardware measured (128 MB on the RTX PRO 6000), so **these

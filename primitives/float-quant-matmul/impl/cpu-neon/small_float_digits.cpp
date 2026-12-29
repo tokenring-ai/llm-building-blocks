@@ -70,12 +70,14 @@ INLINE float32x4_t four_scales(const uint8_t* s) {
 
 // ---- One token
 
+// large: the activations that are not in the digits, ended by one in a column past the last.
 template <int GROUP, int D>
-DOTPROD void rows_by_token(const Matrix& w, const Digits<D>* x, float* y) {
+DOTPROD void rows_by_token(const Matrix& w, const Digits<D>* x, const Large* large, float* y) {
     const int8x16_t values = twice_e2m1();
     const uint8x16_t low = vdupq_n_u8(15);
     for (int r = 0; r < w.n; ++r) {
         float32x4_t total = vdupq_n_f32(0);
+        const Large* next = large;
         for (int p = 0; p * PANEL < w.k; ++p) {
             const Codes<GROUP> c(w, r, p);
             const Digits<D>& a = x[p];
@@ -99,6 +101,12 @@ DOTPROD void rows_by_token(const Matrix& w, const Digits<D>* x, float* y) {
                 }
                 sum = vfmaq_f32(sum, f, four_scales<GROUP>(c.scale + g));
             }
+            if constexpr (D == 3)
+                for (; next->column < (p + 1) * PANEL; ++next) {
+                    const int j = next->column % PANEL;
+                    const float weight = 0.5f * float(vgetq_lane_s8(vqtbl1q_s8(values, vdupq_n_u8(c.q[j / 2] >> j % 2 * 4 & 15)), 0)) * Scales<GROUP>::table.value[c.scale[j / GROUP]];
+                    sum = vsetq_lane_f32(__builtin_fmaf(weight, next->value, vgetq_lane_f32(sum, 0)), sum, 0);
+                }
             total = vaddq_f32(total, sum);
         }
         y[r] = vaddvq_f32(total);
@@ -251,8 +259,31 @@ INLINE void load(const float* x, int left, float32x4_t* v) {
     UNROLL for (int i = 0; i < 8; ++i) v[i] = vld1q_f32(x + 4 * i);
 }
 
+// The activations of a group (N registers) beside which the others would lose digits: 0 in `v` then, and noted in `to`. While at
+// most four of 32 or three of 16, and less than half of those that are not 0, reach a 32nd of the largest, it is taken out with what
+// is close to it. (The digits are off by at most 2^-24 of the largest. More than so many are no outliers but values spread wide, as
+// those between a feed-forward layer's matrices.) `peak` becomes the largest of the others.
+template <int N>
+INLINE void take_large(float32x4_t* v, int first, float& peak, Large*& to) {
+    while (true) {
+        uint32x4_t high = vdupq_n_u32(0), zeros = high;  // minus their numbers
+        UNROLL for (int i = 0; i < N; ++i) high = vaddq_u32(high, vcageq_f32(v[i], vdupq_n_f32(peak * 0x1p-5f)));
+        const int count = -int32_t(vaddvq_u32(high));
+        if (__builtin_expect(count > 2 + N / 4, 1)) return;
+        UNROLL for (int i = 0; i < N; ++i) zeros = vaddq_u32(zeros, vceqzq_f32(v[i]));
+        if (2 * count >= 4 * N + int32_t(vaddvq_u32(zeros))) return;
+        const float close = peak * 0.125f;
+        float all[4 * N];
+        std::memcpy(all, v, sizeof all);
+        for (int j = 0; j < 4 * N; ++j)
+            if (__builtin_fabsf(all[j]) >= close) *to++ = {first + j, all[j]}, all[j] = 0;
+        std::memcpy(v, all, sizeof all);
+        peak = vmaxvq_f32(largest(v, N));
+    }
+}
+
 template <int GROUP>
-bool three(const float* x, int k, Digits<3>* to) {
+bool three(const float* x, int k, Digits<3>* to, Large* large) {
     std::memset(to, 0, digits_bytes(k, 0));
     for (int j = 0; j < k; j += BLOCK) {
         Digits<3>& t = to[j / PANEL];
@@ -262,7 +293,8 @@ bool three(const float* x, int k, Digits<3>* to) {
         float scale[2], inverse[2];
         constexpr int PARTS = BLOCK / GROUP;
         UNROLL for (int h = 0; h < PARTS; ++h) {
-            const float peak = vmaxvq_f32(largest(v + 4 * h, 8 / PARTS));
+            float peak = vmaxvq_f32(largest(v + 4 * h, 8 / PARTS));
+            if (peak < 1e36f) take_large<8 / PARTS>(v + 4 * h, j + GROUP * h, peak, large);
             if (peak != 0 && !(peak > 1e-29f && peak < 1e36f)) return false;
             scale[h] = peak / 127.f, inverse[h] = peak > 0 ? 127.f / peak : 0.f;
         }
@@ -277,6 +309,7 @@ bool three(const float* x, int k, Digits<3>* to) {
             UNROLL for (int h = 0; h < PARTS; ++h) t.scale[d][at / GROUP + h] = 0.5f * scale[h], scale[h] /= BASE, inverse[h] *= BASE;
         }
     }
+    *large = {std::numeric_limits<int>::max(), 0};
     return true;
 }
 
@@ -289,7 +322,7 @@ size_t digits_bytes(int k, int m) {
     return several > panels * sizeof(Digits<3>) ? several : panels * sizeof(Digits<3>);
 }
 
-bool three_digits(const Matrix& w, const float* x, Digits<3>* to) { return w.format == NVFP4 ? three<16>(x, w.k, to) : three<32>(x, w.k, to); }
+bool three_digits(const Matrix& w, const float* x, Digits<3>* to, Large* large) { return w.format == NVFP4 ? three<16>(x, w.k, to, large) : three<32>(x, w.k, to, large); }
 
 void nvfp4_digits(const float* x, int k, float global, Digits<1>* to) {
     for (int p = 0; p * PANEL < k; ++p) std::memset(to + p, 0, sizeof *to);
@@ -336,8 +369,8 @@ void integer_digits(const float* x, int k, Digits<D>* to) {
 }
 
 template <int D>
-void one_token(const Matrix& w, const Digits<D>* x, float* y) {
-    (w.format == NVFP4 ? rows_by_token<16, D> : rows_by_token<32, D>)(w, x, y);
+void one_token(const Matrix& w, const Digits<D>* x, float* y, const Large* large) {
+    (w.format == NVFP4 ? rows_by_token<16, D> : rows_by_token<32, D>)(w, x, large, y);
 }
 
 template <int D>
@@ -351,9 +384,9 @@ void token_pairs(const Matrix& w, const Digits<D>* x, int m, float* y, size_t ld
 
 template void integer_digits(const float*, int, Digits<1>*);
 template void integer_digits(const float*, int, Digits<2>*);
-template void one_token(const Matrix&, const Digits<1>*, float*);
-template void one_token(const Matrix&, const Digits<2>*, float*);
-template void one_token(const Matrix&, const Digits<3>*, float*);
+template void one_token(const Matrix&, const Digits<1>*, float*, const Large*);
+template void one_token(const Matrix&, const Digits<2>*, float*, const Large*);
+template void one_token(const Matrix&, const Digits<3>*, float*, const Large*);
 template void token_pairs(const Matrix&, const Digits<1>*, int, float*, size_t, void*);
 template void token_pairs(const Matrix&, const Digits<2>*, int, float*, size_t, void*);
 

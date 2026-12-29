@@ -113,6 +113,15 @@ y[t][r] = sum over j of w[r][j] * x[t][j]
 An implementation computes with about float32 precision and may order the sums as it likes. It may split a number into
 several of a smaller format as long as together they hold float32's digits.
 
+Two float16 relative to the largest of 32 or 64 activations do not, if that one is many orders larger than the others and meets
+only weights that are zero: then the others' digits are all that counts. `rocm-wmma` and `vulkan-tr-infer` therefore take out those more than 2^20
+times as large as most of their group, and add their products in float32, as long as no more than 4 of 32 numbers (8 of 64 on ROCm) reach a 32nd of the largest.
+More than that stay, and can take the others' digits; without the limit a batch in which half of the activations are nearly nothing took up to 32 times as long.
+Where nine of ten are, the ordinary ones still look huge: the results are right, but took up to 27 times as long with `rocm-wmma` and 13 times with `vulkan-tr-infer`. Of 400 random cases on Vulkan two missed the bound for the limit, by far:
+five huge activations in one group of 32. With raw biases (MLX) codes and bias are multiplied apart, and a huge
+activation's two products do not cancel where its weight is zero. So the code nearest to zero, `rint(-bias / scale)`, is taken off all codes first: then both
+terms are zero there.
+
 ### `mul_q8x1`, `mul_q8x2`, `mul_q8x2_own`, `mul_q8x1_offset`
 
 The activations rounded to one or two 8-bit digits, by 32 columns. With `order` = 1 the columns are first sorted by their

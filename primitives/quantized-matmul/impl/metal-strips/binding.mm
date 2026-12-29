@@ -8,7 +8,7 @@ namespace {
 struct State {
     lbb::mtl::Device device;
     GsArgs args;
-    id<MTLBuffer> strips, x, y, split, exponents, parts;
+    id<MTLBuffer> strips, x, y, split, tokens, parts;
     id<MTLComputePipelineState> peak, prepare, product, add;
 
     // The library needs macOS 26.2, so look at the machine before loading it.
@@ -34,7 +34,7 @@ struct State {
         args = gs_plan(type, m, n, k, rounded);
         x = device.load(lbb::input(c, "x", int64_t(m) * k), size_t(m) * k * 4);
         y = device.alloc(size_t(m) * n * 4);
-        exponents = device.alloc(size_t(m) * 4);
+        tokens = device.alloc(size_t(m) * (sizeof(GsToken) + 4 * GS_MASKS(k)));
         parts = device.alloc(args.pieces > 1 ? size_t(args.pieces) * m * n * 4 : 4);
 
         const GsFormat g = gs_format(type, rounded);
@@ -45,6 +45,7 @@ struct State {
         [v setConstantValue:&g.is_signed type:MTLDataTypeBool atIndex:2];
         [v setConstantValue:&g.two_parts type:MTLDataTypeBool atIndex:5];
         [v setConstantValue:&rounded type:MTLDataTypeBool atIndex:8];
+        [v setConstantValue:&g.large_apart type:MTLDataTypeBool atIndex:9];
         if (args.few) {
             product = device.pipeline(("gs_few_" + std::to_string(m) + "_" + std::to_string(args.rows)).c_str(), v);
         } else {
@@ -64,7 +65,7 @@ struct State {
         device.run(reps, [&](id<MTLComputeCommandEncoder> enc) {
             [enc setBytes:&args length:sizeof args atIndex:0];
             NSUInteger at = 1;
-            for (id<MTLBuffer> b : {strips, x, y, split, exponents, parts}) [enc setBuffer:b offset:0 atIndex:at++];
+            for (id<MTLBuffer> b : {strips, x, y, split, tokens, parts}) [enc setBuffer:b offset:0 atIndex:at++];
             if (args.few) {
                 [enc setComputePipelineState:product];
                 [enc dispatchThreadgroups:size(up(args.n, args.rows)) threadsPerThreadgroup:size(128)];

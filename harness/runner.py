@@ -152,10 +152,11 @@ def test(impl, device=0):
 
     An operation that its manifest calls lossy is not held to the primitive's bound and never passes: its errors are
     measured, and it fails only beyond the manifest's own limits for the worst and the median token of a case. Those are
-    there to catch faults, and catch only gross ones."""
+    there to catch faults, and catch only gross ones. Cases with a parameter that is among its "except" are measured and shown,
+    but held to no limit other than that nothing becomes NaN or infinite."""
     cases, ref, ops = impl.module("cases"), impl.module("reference"), impl.manifest["ops"]
     lossy = impl.manifest.get("lossy", {})
-    r = {"ran": 0, "refused": 0, "failures": [], "lines": [], "worst": {}, "lossy": {}}
+    r = {"ran": 0, "refused": 0, "failures": [], "lines": [], "worst": {}, "lossy": {}, "excepted": {}}
 
     def note(line, failed=False):
         r["lines"].append(line)
@@ -189,6 +190,11 @@ def test(impl, device=0):
         r["ran"] += 1
         errors = judge(cases, op, params, inputs, got, want)
         bounds = cases.BOUNDS[op]
+        left = [k for k in lossy.get(op, {}).get("except", {}) if params.get(k)]
+        if left:
+            note(f"{label}: lossy, held to no limit for {', '.join(left)}: " + ", ".join(f"{k} {e:.1e}" for k, e in errors.items()), failed=not np.isfinite(list(errors.values())).all())
+            r["excepted"][op] = max(r["excepted"].get(op, 0.0), *errors.values())
+            continue
         limits = lossy[op]["limit"] if op in lossy else bounds
         over = [f"{k} {e:.1e} > {limits[k]:.0e}" for k, e in errors.items() if not e <= limits[k]]
         fine = "ok"

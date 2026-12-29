@@ -40,6 +40,12 @@ const uint32_t tile12_3_code[] =
 const uint32_t add_code[] =
 #include "add.spv.inc"
     ;
+const uint32_t taken8_code[] =
+#include "taken8.spv.inc"
+    ;
+const uint32_t taken12_code[] =
+#include "taken12.spv.inc"
+    ;
 
 using lbb::vk::Buffer;
 using lbb::vk::Pipeline;
@@ -77,8 +83,8 @@ struct State {
     lbb::vk::Device device;
     bool q8, tiled;
     uint32_t type, n, k, m, digits, groups = 1, across = 1, high = 2, step = 2, splits = 1;
-    Buffer W, x, y, codes, scales, part;
-    std::unique_ptr<Pipeline> round, multiply, add;
+    Buffer W, x, y, codes, scales, taken, part;
+    std::unique_ptr<Pipeline> round, multiply, add, rest;
 
     State(const lbb_case& c, int index)
         : device(index), q8(!std::strcmp(c.op, "mul_q8")), type(uint32_t(lbb::param(c, "type"))), n(uint32_t(lbb::param(c, "n"))),
@@ -126,7 +132,13 @@ struct State {
             part.alloc(device, splits * M * n * 4);
             make(add, CODE(add), {&part, &y}, 12, {}, 0);
         }
-        make(round, !q8 ? CODE(digits_3) : type == 8 ? CODE(digits8_1) : CODE(digits12_1), {&x, &codes, &scales}, 8, {}, 32);
+        if (q8) {
+            make(round, type == 8 ? CODE(digits8_1) : CODE(digits12_1), {&x, &codes, &scales}, 8, {}, 32);
+        } else {
+            taken.alloc(device, size_t(divide_up(m, 16)) * (k / 32) * 64);
+            make(round, CODE(digits_3), {&x, &codes, &scales, &taken}, 8, {}, 32);
+            make(rest, type == 8 ? CODE(taken8) : CODE(taken12), {&W, &x, &taken, &y}, 12, {}, 32);
+        }
         make(multiply, type == 8 ? q8 ? CODE(tile8_1) : CODE(tile8_3) : q8 ? CODE(tile12_1) : CODE(tile12_3),
              {&W, &codes, &scales, splits > 1 ? &part : &y}, 12, {depth, groups, across, high, step}, 32);
     }
@@ -149,6 +161,10 @@ struct State {
                 lbb::vk::barrier(cb);
                 const uint32_t sum[3] = {n, m, splits};
                 add->dispatch(cb, sum, sizeof sum, divide_up(n, 256), m);
+            }
+            if (rest) {
+                lbb::vk::barrier(cb);
+                rest->dispatch(cb, push, sizeof push, divide_up(n, 256), divide_up(m, 16));
             }
         });
     }

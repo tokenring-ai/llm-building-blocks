@@ -134,12 +134,15 @@ The bounds and where they come from are in [`cases.py`](cases.py). What makes it
 others, stretches of columns of very different sizes, and tokens of very different sizes.
 
 A huge activation must not take the digits of the others, which counts where it meets only weights that are zero. With a ratio of 10^7, integers of 24 bits relative to
-the largest of 32 columns alone are off by 10 to 70%. `cuda-tensor-core` takes such activations out of their group and adds their products in float32. That costs up to
-6% of the time of a batch, and up to 13% for few tokens of `Q8_0` and `Q4_K` that have one. Activations up to 32 times as large as most of their neighbours stay,
+the largest of 32 columns alone are off by 10 to 70%. `cuda-tensor-core` takes such activations out of their group and adds their products in float32. That costs about
+3% of the time of a batch, and up to 13% for few tokens of `Q8_0` and `Q4_K` that have one. Activations up to 32 times as large as most of their neighbours stay,
 and 600 random layouts of such cases were within the bound.
 `rocm-wmma` and `vulkan-cooperative` do the same, on ROCm at the end of each tile and on Vulkan in a dispatch beside the tiles. With an activation in every token that is taken out, as in
-the benchmark's data, batches take 0 to 7% longer than before; the tables below are from before. Activations from 16 times on were tried too: then so many ordinary ones are taken out
-that a batch of `Q4_K` takes up to twice as long. Of 2,600 random layouts with activations up to 10^18 on the Radeon all were within the bound but for those whose squares overflow float32.
+the benchmark's data, batches take 0 to 7% longer than before; the tables below are from before, except the rows of `Q8_0` and `Q4_K` under Vulkan.
+An activation is taken out only while more than half of its group's non-zero numbers are smaller than it by more than that ratio, and no more than 4 of 32 numbers, or 8 of 64 or 128, reach a 32nd of it. Without the second condition a batch in which half of the
+activations are nearly nothing took 6 to 100 times as long, because the other half was taken out. Where nine of ten are nearly nothing the ordinary ones still look huge: the results are right, but 64 tokens took up to 27 times as long.
+In return, several huge activations in one group that all meet only zeros can take the others' digits: of 1,300 random layouts with activations up to 10^18 on the Radeon four missed the bound for this, by up to 2.1 times, and four others because their squares overflow float32.
+Activations from 16 times on were tried too: then so many ordinary ones are taken out that a batch of `Q4_K` takes up to twice as long.
 
 ## Speed
 
@@ -196,16 +199,16 @@ cases with 8 channels or more all met it (2.0e-6).
 tr-infer's own steps on the same inputs round activations to 8 bits (`Q8_0`, `Q4_K`, NVFP4) or, from 16 tokens on, to bfloat16, and are off by 0.2 to 0.6%. They are 1.1 to 1.9 times slower than the block for one token,
 and take 0.65 to 0.8 of its time at 256 tokens with all but NVFP4: one product of rounded numbers instead of two that keep all digits.
 
-**Vulkan**, `vulkan-cooperative`, microseconds, **joined** / steps. All dispatches of the steps are in one command buffer with a barrier after each; each product there takes activations of its own, made beforehand. Radeon 8060S (driver RADV):
+**Vulkan**, `vulkan-cooperative`, microseconds, **joined** / steps. All dispatches of the steps are in one command buffer with a barrier after each; each product there takes activations of its own, made beforehand. The rows of `Q8_0` and `Q4_K` are the means of two runs. Radeon 8060S (driver RADV):
 
 | Weights | `h` | 1 token | 4 | 16 | 64 | 256 | 1,024 |
 |---|---|---|---|---|---|---|---|
-| `Q8_0` | 4096 | **39.0** / 55.6 | **116** / 165 | **127** / 192 | **374** / 624 | **1,441** / 1,990 | **5,589** / 6,328 |
-| `Q4_K` | 4096 | **31.9** / 48.9 | **81.0** / 183 | **146** / 221 | **407** / 658 | **1,526** / 2,402 | **6,171** / 7,418 |
+| `Q8_0` | 4096 | **39.2** / 55.7 | **118** / 171 | **129** / 198 | **382** / 638 | **1,476** / 2,001 | **5,817** / 6,634 |
+| `Q4_K` | 4096 | **32.2** / 50.0 | **88.6** / 212 | **146** / 225 | **414** / 674 | **1,538** / 2,416 | **6,242** / 7,502 |
 | bfloat16 | 4096 | **234** / 256 | **232** / 281 | **310** / 392 | **555** / 759 | **1,434** / 1,844 | **5,334** / 6,132 |
 | NVFP4 | 4096 | **38.7** / 55.0 | **81.7** / 215 | **169** / 232 | **317** / 468 | **1,099** / 1,443 | **4,399** / 5,039 |
-| `Q8_0` | 2560 | **20.7** / 39.4 | **67.2** / 83.6 | **84.5** / 118 | **251** / 331 | **754** / 1,277 | **3,108** / 3,976 |
-| `Q4_K` | 2560 | **19.2** / 34.4 | **50.1** / 90.1 | **87.8** / 120 | **255** / 336 | **752** / 1,368 | **3,414** / 4,158 |
+| `Q8_0` | 2560 | **20.8** / 39.5 | **69.2** / 92.2 | **86.1** / 125 | **253** / 344 | **770** / 1,325 | **3,180** / 3,878 |
+| `Q4_K` | 2560 | **19.5** / 34.6 | **50.8** / 98.2 | **88.3** / 125 | **260** / 347 | **758** / 1,352 | **3,312** / 4,296 |
 | bfloat16 | 2560 | **28.8** / 42.1 | **35.3** / 58.4 | **77.9** / 143 | **211** / 289 | **666** / 935 | **2,537** / 2,995 |
 | NVFP4 | 2560 | **21.6** / 36.9 | **49.6** / 104 | **88.2** / 122 | **170** / 270 | **561** / 768 | **2,193** / 2,551 |
 
@@ -213,16 +216,16 @@ GeForce RTX 4070:
 
 | Weights | `h` | 1 token | 4 | 16 | 64 | 256 | 1,024 |
 |---|---|---|---|---|---|---|---|
-| `Q8_0` | 4096 | **39.3** / 46.5 | **71.2** / 100 | **72.0** / 103 | **150** / 262 | **523** / 625 | **1,844** / 2,195 |
-| `Q4_K` | 4096 | **37.8** / 40.4 | **66.3** / 86.1 | **67.9** / 88.3 | **146** / 209 | **533** / 620 | **1,872** / 2,259 |
+| `Q8_0` | 4096 | **38.8** / 46.3 | **71.4** / 109 | **72.3** / 113 | **149** / 278 | **523** / 650 | **1,847** / 2,254 |
+| `Q4_K` | 4096 | **37.8** / 40.3 | **67.5** / 99.5 | **68.4** / 104 | **148** / 221 | **533** / 647 | **1,882** / 2,306 |
 | bfloat16 | 4096 | **119** / 135 | **143** / 166 | **215** / 243 | **378** / 401 | **986** / 1,182 | **3,540** / 4,352 |
 | NVFP4 | 4096 | **32.5** / 50.8 | **115** / 127 | **116** / 130 | **210** / 286 | **719** / 903 | **2,704** / 3,301 |
-| `Q8_0` | 2560 | **21.6** / 33.5 | **39.1** / 63.5 | **40.6** / 66.0 | **71.8** / 116 | **261** / 346 | **908** / 1,100 |
-| `Q4_K` | 2560 | **21.1** / 30.8 | **36.7** / 60.6 | **38.2** / 62.6 | **73.7** / 115 | **277** / 345 | **940** / 1,128 |
+| `Q8_0` | 2560 | **21.6** / 33.9 | **40.8** / 72.3 | **41.6** / 75.8 | **72.5** / 129 | **263** / 361 | **911** / 1,146 |
+| `Q4_K` | 2560 | **21.1** / 31.2 | **37.9** / 69.6 | **38.5** / 71.0 | **74.3** / 125 | **280** / 361 | **947** / 1,172 |
 | bfloat16 | 2560 | **24.6** / 40.9 | **46.9** / 66.4 | **115** / 138 | **184** / 227 | **507** / 687 | **1,748** / 2,232 |
 | NVFP4 | 2560 | **21.3** / 40.0 | **54.8** / 93.6 | **68.8** / 96.7 | **125** / 157 | **393** / 504 | **1,408** / 1,685 |
 
-Joining pays at every size on both: 1.07 to 1.9 times for one token, 1.1 to 2.6 times for four, 1.06 to 1.8 times for batches. As with `ffn`, part of the gain with four tokens is from multiplying them in float32 for longer than the separate products do.
+Joining pays at every size on both: 1.07 to 1.9 times for one token, 1.1 to 2.6 times for four, 1.06 to 1.9 times for batches. As with `ffn`, part of the gain with four tokens is from multiplying them in float32 for longer than the separate products do.
 
 Against tr-infer's own Vulkan kernels for one and four tokens in place of the products: bfloat16, where both compute the same (2.5e-7 apart), takes 1.05 to 1.5 times as long there, and NVFP4 2.4 to 4.2 times. For `Q8_0` and `Q4_K` it rounds activations to 8 bits and is off by
 0.5 to 0.9%; it needs 0.94 to 1.3 times the block's time, but on the RTX 4070 at `h = 4096` with `Q4_K` only 0.7 (one token) and 0.8 (four). Its kernels for larger batches were not compared.

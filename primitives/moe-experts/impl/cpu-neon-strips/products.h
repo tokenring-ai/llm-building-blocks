@@ -9,7 +9,6 @@ constexpr int DIGITS = 4;             // 8-bit integers that stand for an activa
 constexpr int LINES = 32;             // of digits at once: a block's unpacked codes and its digits stay in the L1 cache
 constexpr int TOKENS = LINES / DIGITS;  // at once
 constexpr int BLOCK = 128;            // columns at most that share a scale of the activations
-constexpr int MOST_SINGLES = 4;       // of a token in a block
 
 // What a token has for a block of columns: its digits' scales, their sums, scale * sum, and the total of these.
 struct Token {

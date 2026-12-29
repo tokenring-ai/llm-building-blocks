@@ -31,17 +31,22 @@ struct Digits {
 // Of scratch, for m tokens: their digits (one or two each, or three of one token), and room for token_pairs.
 size_t digits_bytes(int k, int m);
 
-// `x` as 3 digits. False if a value is too small or too large for that.
-bool three_digits(const Matrix& w, const float* x, Digits<3>* to);
+// An activation that is not in the digits, for it would take those of the others of its group.
+struct Large {
+    int column;
+    float value;
+};
+// `x` as 3 digits, and `large` [k + 1]. False if a value is too small or too large for that.
+bool three_digits(const Matrix& w, const float* x, Digits<3>* to, Large* large);
 // Rounded to NVFP4; the digit is twice the E2M1 number.
 void nvfp4_digits(const float* x, int k, float global, Digits<1>* to);
 // Rounded to D 8-bit integers by 256 columns.
 template <int D>
 void integer_digits(const float* x, int k, Digits<D>* to);
 
-// y[r] = row r . x, not divided by the global scale; x [ceil(k / 256)].
+// y[r] = row r . x, not divided by the global scale; x [ceil(k / 256)]. `large`: for 3 digits, from three_digits.
 template <int D>
-void one_token(const Matrix& w, const Digits<D>* x, float* y);
+void one_token(const Matrix& w, const Digits<D>* x, float* y, const Large* large = nullptr);
 
 // The same for up to MOST_TOKENS tokens x [m][ceil(k / 256)], with smmla.
 template <int D>

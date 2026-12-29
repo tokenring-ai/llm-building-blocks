@@ -28,6 +28,9 @@ SHADER(few_f16)
 SHADER(tile)
 #include "tile.spv.inc"
     ;
+SHADER(taken)
+#include "taken.spv.inc"
+    ;
 SHADER(combine)
 #include "combine.spv.inc"
     ;
@@ -81,8 +84,8 @@ struct State {
     bool grouped = false, tiled = false;  // the picks are sorted; there are tiles on cooperative matrices
     uint32_t slots = 0, high = 64;         // places for picks; rows of a tile
     Buffer W[3], x, idx, weight, rounded, power, both, f, power_f, part, y;
-    Buffer slot_of, token_of, tiles, counts, parts, blocks, parts_f, blocks_f;
-    std::unique_ptr<Pipeline> group, first, middle, prepare, prepare_down, few[3], tile[3], combine;
+    Buffer slot_of, token_of, tiles, counts, parts, blocks, parts_f, blocks_f, taken, taken_f;
+    std::unique_ptr<Pipeline> group, first, middle, prepare, prepare_down, few[3], tile[3], rest[3], combine;
 
     struct Push {  // as in matrix.glsl
         uint32_t rows, columns, expert, scales, offsets, larges, large_minima, codes, n, k, stride, offset, all;
@@ -195,7 +198,7 @@ struct State {
         token_of.alloc(device, (grouped ? places * 4 : 4) + GUARD);
         const size_t most = tiled ? picks / wide + used : used;  // tiles
         tiles.alloc(device, (grouped ? (most + used) * 16 : 16) + GUARD);
-        counts.alloc(device, 7 * 12 + GUARD);
+        counts.alloc(device, 9 * 12 + GUARD);
         const Buffer* const in = f16 ? &rounded : &x;
         if (f16) make(first, act_code, {&x, &rounded, &power}, 8, {false, true}, 32);
         make(middle, act_code, {&both, &f, &power_f}, 8, {true, f16}, 32);
@@ -213,14 +216,15 @@ struct State {
         const uint32_t lanes = wide == 16 ? 128 : 256, across = wide == 16 ? 1 : 2, along = wide / 16 / across, up = 2;
         const uint32_t pad = !nvidia ? 4 : wide == 64 ? 12 : 8, step = 1, pieces = f16 ? 1 : 2;
         high = lanes / 32 / across * 16 * up;
-        const auto prepared = [&](std::unique_ptr<Pipeline>& p, const Buffer& from, size_t rows, uint32_t columns, Buffer& to, Buffer& with) {
+        const auto prepared = [&](std::unique_ptr<Pipeline>& p, const Buffer& from, size_t rows, uint32_t columns, Buffer& to, Buffer& with, Buffer& bits, uint32_t down) {
             const size_t all = rows * divide_up(columns, 32);
             to.alloc(device, all * pieces * 64 + GUARD);
             with.alloc(device, (f16 ? 16 : all * 16) + GUARD);
-            make(p, prepare_code, {&from, &to, &with}, 4, {f16});
+            bits.alloc(device, (f16 ? 4 : all * 4) + GUARD);
+            make(p, prepare_code, {&from, &to, &with, &bits}, 4, {f16, down});
         };
-        prepared(prepare, *in, m, h, parts, blocks);
-        prepared(prepare_down, f, places, ffn, parts_f, blocks_f);
+        prepared(prepare, *in, m, h, parts, blocks, taken, 0);
+        prepared(prepare_down, f, places, ffn, parts_f, blocks_f, taken_f, 1);
         for (int i = limit ? UP : GATE; i <= DOWN; ++i) {
             const bool down = i == DOWN;
             const auto with = constants(i, {along, across, up, pad, step, lanes, down});
@@ -228,6 +232,9 @@ struct State {
             const bool biases = !f16 && with[3] >= ms::BIASES;
             make(tile[i], tile_code, {&W[i], down ? &parts_f : &parts, down ? &blocks_f : &blocks, &tiles, &token_of, down ? &power_f : &power, down ? &part : &both}, sizeof(Push), with,
                  (size_t(high) * (step * 16 + pad) + step * wide * pieces * (16 + pad) + numbers + (biases ? numbers : 1) + (f16 ? 4 : step * wide * 4) + 256) * 4);
+            if (!f16)
+                make(rest[i], taken_code, {&W[i], down ? &f : in, &token_of, down ? &taken_f : &taken, &tiles, down ? &part : &both}, sizeof(Push),
+                     constants(i, {wide / 16, down}), 32);
         }
     }
 
@@ -258,6 +265,10 @@ struct State {
             }
             for (int i = limit ? UP : GATE; i < DOWN; ++i) products(cb, i);
             barrier(cb);
+            if (rest[UP]) {
+                for (int i = limit ? UP : GATE; i < DOWN; ++i) rest[i]->dispatch_indirect(cb, &push[i], sizeof(Push), counts, 84);
+                barrier(cb);
+            }
             if (grouped) middle->dispatch_indirect(cb, &middle_push, 8, counts, 72);
             else middle->dispatch(cb, &middle_push, 8, m * k);
             barrier(cb);
@@ -268,12 +279,16 @@ struct State {
             products(cb, DOWN);
             if (!grouped) return;
             barrier(cb);
+            if (rest[DOWN]) {
+                rest[DOWN]->dispatch_indirect(cb, &push[DOWN], sizeof(Push), counts, 96);
+                barrier(cb);
+            }
             const uint32_t sizes[3] = {h, k, n};
             combine->dispatch(cb, sizes, sizeof sizes, divide_up(h, 256), m);
         });
     }
     void read(const lbb_case& c) {
-        for (const Buffer* b : {&y, &both, &f, &part, &rounded, &power, &power_f, &slot_of, &token_of, &tiles, &counts, &parts, &blocks, &parts_f, &blocks_f}) {
+        for (const Buffer* b : {&y, &both, &f, &part, &rounded, &power, &power_f, &slot_of, &token_of, &tiles, &counts, &parts, &blocks, &parts_f, &blocks_f, &taken, &taken_f}) {
             if (!b->buffer) continue;
             std::vector<uint8_t> all(b->bytes);
             b->read(all.data(), all.size());

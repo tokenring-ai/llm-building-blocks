@@ -76,12 +76,14 @@ __device__ __forceinline__ uint32_t any_step(uint32_t steps) {
 }
 // A warp has 32 columns. While the largest number is more than 32 times as large as more than half of those that are not 0, it is taken out
 // with what is close to it, and after that 16 times is enough: the group costs its time already. Returns whether there was any.
+//
+// Only if no more than 4 of the 32 reach a 32nd of the largest: beside numbers that are nearly nothing the ordinary ones are no outliers.
 __device__ __forceinline__ bool take_large(float& v, float& peak, size_t place, bool there, const Large& out) {
     uint32_t taken = 0;
     const int half = __popc(__ballot_sync(0xffffffffu, v != 0.f)) / 2;
     for (;;) {
         const uint32_t small = __ballot_sync(0xffffffffu, v != 0.f && fabsf(v) < peak * (taken ? 0x1p-4f : 0x1p-5f));
-        if (__popc(small) <= half || !(peak <= 3.4e38f)) {
+        if (__popc(small) <= half || __popc(__ballot_sync(0xffffffffu, fabsf(v) >= peak * 0x1p-5f)) > 4 || !(peak <= 3.4e38f)) {
             if (there && (threadIdx.x & 31) == 0) out.mask[place] = taken;
             return taken != 0;
         }
@@ -94,7 +96,7 @@ __device__ __forceinline__ bool take_large(float& v, float& peak, size_t place, 
         peak = warp_max(fabsf(v));
     }
 }
-// The same for a segment of 128 columns and 2^20. Two float16 have all digits of a number down to 2^-27 of the largest, and few below.
+// The same for a segment of 128 columns, 8 of them and 2^20. Two float16 have all digits of a number down to 2^-27 of the largest, and few below.
 __device__ __forceinline__ bool take_large_of_segment(float& v, float& top, size_t place, bool there, const Large& out) {
     const auto small = [&] { return v != 0.f && top <= 3.4e38f && fabsf(v) < top * 0x1p-20f; };
     const int lane = threadIdx.x & 31, word = threadIdx.x % 128 / 32;
@@ -104,6 +106,7 @@ __device__ __forceinline__ bool take_large_of_segment(float& v, float& top, size
         const float half = segment_sum(v != 0.f ? 0.5f : 0.f);
         for (bool again = true; __syncthreads_or(again);) {
             again = segment_sum(small() ? 1.f : 0.f) > half;
+            again &= segment_sum(fabsf(v) >= top * 0x1p-5f ? 1.f : 0.f) <= 8.f;
             const bool large = again && fabsf(v) >= top * 0.125f;
             taken |= __ballot_sync(0xffffffffu, large);
             if (large) {

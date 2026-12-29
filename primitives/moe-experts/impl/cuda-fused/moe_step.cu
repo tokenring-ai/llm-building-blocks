@@ -311,13 +311,50 @@ __device__ __forceinline__ float warp_peak(float v) {
     for (int o = 16; o; o /= 2) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
 }
-// By a warp, a lane a column.
-__device__ __forceinline__ void write(float v, Digits* out) {
+// The few activations of a warp's 32 beside which the others would lose digits, all of them if the difference is large enough (it shows
+// where a huge activation meets only zeros): `v` is 0 then, and the tiles add their products in float32. While the largest is more than
+// 32 times as large as more than half of those that are not 0, it is taken out with what is close to it, and after that 16 times is enough:
+// they cost their time already. More than 4 of about the same size are no outliers. Returns which ones, one bit each, and `peak`, the
+// largest of those that stay.
+//
+// Before down half of the numbers can be nearly nothing, wherever a gate is far below zero, and in a token with few gates above zero nearly all:
+// then a few ordinary ones are no outliers. So there no more than 4 of 64 columns may reach a 32nd of the largest. `beside`: the lane's number in the
+// other 32 columns.
+//
+// Of two float16 instead of an integer, which hold more, 2^20 stands in place of 32 and of 16.
+template <bool BESIDE, bool INTEGERS, class Beside>
+__device__ __forceinline__ uint32_t take_large(float& v, float& peak, const Beside& beside) {
+    uint32_t taken = 0;
+    const int half = __popc(__ballot_sync(0xffffffffu, v != 0.f)) / 2;
+    for (;;) {
+        const uint32_t small = __ballot_sync(0xffffffffu, v != 0.f && fabsf(v) < peak * (!INTEGERS ? 0x1p-20f : taken ? 0x1p-4f : 0x1p-5f));
+        if (__popc(small) <= half || !(peak <= 3.4e38f)) return taken;
+        const bool large = fabsf(v) >= peak * 0.125f;
+        const uint32_t these = __ballot_sync(0xffffffffu, large);
+        if (__popc(these) > 4) return taken;
+        if constexpr (BESIDE) {
+            int near = __popc(__ballot_sync(0xffffffffu, fabsf(v) >= peak * 0x1p-5f));
+#pragma unroll 1
+            for (int g = 1; g < 2 && near <= 4; ++g) near += __popc(__ballot_sync(0xffffffffu, fabsf(beside(g)) >= peak * 0x1p-5f));
+            if (near > 4) return taken;
+        }
+        taken |= these;
+        if (large) v = 0.f;
+        peak = warp_peak(v);
+    }
+}
+// By a warp, a lane a column. taken: which were taken out; these are stored in values [32] too, if there is such.
+template <bool BESIDE, class Beside>
+__device__ __forceinline__ void write(float v, Digits* out, uint32_t* taken, float* values, const Beside& beside) {
     const int lane = threadIdx.x & 31;
-    const float peak = warp_peak(v);
+    const float all = v;
+    float peak = warp_peak(v);
+    const bool finite = !__any_sync(0xffffffffu, !isfinite(v));
+    const uint32_t large = take_large<BESIDE, true>(v, peak, beside);
+    if (values && large >> lane & 1) values[lane] = all;
     const int e = min(126, peak > 0.f ? 22 - ilogbf(peak) : 0);
     const int X = min((1 << 23) - 1, int(rintf(scalbnf(v, e))));
-    const float scale = __any_sync(0xffffffffu, !isfinite(v)) ? NAN : scalbnf(1.f, -e);
+    const float scale = finite ? scalbnf(1.f, -e) : NAN;
     const int sum = warp_sum(X, 32);
     // Lanes 0 to 23 put a word of a digit together, 24 and 25 have the scale and the total: one store.
     const int from = (lane % 8 / 2 + lane % 2 * 4) * 4, shift = 8 * (D - 1 - lane / 8 % D);
@@ -326,18 +363,25 @@ __device__ __forceinline__ void write(float v, Digits* out) {
     for (int i = 0; i < 4; ++i) word |= (uint32_t(__shfl_sync(0xffffffffu, X, from + i)) >> shift & 255) << (8 * i);
     if (lane == 24) word = __float_as_uint(scale);
     if (lane == 25) word = __float_as_uint(scale * float(sum));
-    if (lane < 26) reinterpret_cast<uint32_t*>(out)[lane] = word;
+    if (lane == 26) word = large, out = reinterpret_cast<Digits*>(taken - 26);
+    if (lane < 27) reinterpret_cast<uint32_t*>(out)[lane] = word;
 }
-__device__ __forceinline__ void write(float v, Halves* out) {
+template <bool BESIDE, class Beside>
+__device__ __forceinline__ void write(float v, Halves* out, uint32_t* taken, float* values, const Beside& beside) {
     const int lane = threadIdx.x & 31;
-    const float peak = warp_peak(v);
+    const float all = v;
+    float peak = warp_peak(v);
+    const bool finite = !__any_sync(0xffffffffu, !isfinite(v));
+    const uint32_t large = take_large<BESIDE, false>(v, peak, beside);
+    if (values && large >> lane & 1) values[lane] = all;
+    if (lane == 0) *taken = large;
     const int e = peak > 0.f && peak <= 3.4e38f ? min(126, 14 - ilogbf(peak)) : 0;
     const float x = scalbnf(v, e), a = fabsf(x) < 0x1p-14f ? 0.f : __half2float(__float2half_rn(x));
     const uint32_t both = bits(__floats2half2_rn(a, (x - a) * 2048.f));
     const int from = lane / 16 * 16 + (lane % 8 / 2 + lane % 2 * 4) * 2, shift = lane / 8 % 2 * 16;
     const uint32_t c0 = __shfl_sync(0xffffffffu, both, from), c1 = __shfl_sync(0xffffffffu, both, from + 1);
     reinterpret_cast<uint32_t*>(out)[lane] = (c0 >> shift & 0xffff) | (c1 >> shift) << 16;
-    const float scale = __any_sync(0xffffffffu, !isfinite(v)) ? NAN : scalbnf(1.f, -e);
+    const float scale = finite ? scalbnf(1.f, -e) : NAN;
     if (lane == 0) out->scale = scale;
 }
 
@@ -423,13 +467,13 @@ int front_blocks(int m, int rows, int h) { return product_blocks(m, rows) + m * 
 // block does the latter, for down_items.
 // The others: 16 of the router's rows by 16 tokens, a warp four by four, each lane four columns of every 128.
 template <int F>
-__global__ void __launch_bounds__(512) front_tiles(Router router, Choice c, const float* __restrict__ x, int m, int products, Act<F>* __restrict__ acts,
+__global__ void __launch_bounds__(512) front_tiles(Router router, Choice c, const float* __restrict__ x, int m, int products, Act<F>* __restrict__ acts, uint32_t* __restrict__ masks,
                                                    int* __restrict__ done, Routed out, Plan plan, int* counters) {
     PDL_WAIT();
     const int me = threadIdx.x, warp = me >> 5, lane = me & 31, h = router.h;
     if (blockIdx.x >= products) {
         const int across = divide_up(h, ACROSS * 32), b = blockIdx.x - products, t = b / across, first = b % across * ACROSS;
-        if ((first + warp) * 32 < h) write(x[size_t(t) * h + first * 32 + me], acts + size_t(t) * (h / 32) + first + warp);
+        if ((first + warp) * 32 < h) write<false>(x[size_t(t) * h + first * 32 + me], acts + size_t(t) * (h / 32) + first + warp, masks + size_t(t) * (h / 32) + first + warp, nullptr, [](int) { return 0.f; });
         const int down = divide_up(h, T_ROWS), d = first / 2 + me;
         if (me < ACROSS / 2 && d < down) done[size_t(t) * down + d] = 0;
         return;
@@ -681,9 +725,40 @@ struct Mine {
     }
 };
 
-// acts_of(token of the item): its activations.
-template <int F, int M, class ActsOf>
-__device__ __forceinline__ void multiply(const Row (&W)[M], int k, const Mine& my, const ActsOf& acts_of, Stage<F> (&stage)[BUFS<F>][M], float (&sum)[M][H<M> * G * 4]) {
+// The steps of a tile, one bit each, in which activations of any of its tokens were taken out. masks_of(token)[k / 32]. By a loop of its own:
+// a look at each number's mask in the loop over the steps made that up to 20% slower. part: shared memory for a word a warp.
+template <int THREADS_, int STEP, class MasksOf>
+__device__ __forceinline__ uint32_t steps_taken(const MasksOf& masks_of, int count, int nb, uint32_t* part) {
+    const int me = threadIdx.x, token = me % 64, wide = nb % 4 == 0 ? 4 : 1;
+    uint32_t steps = 0;
+    if (token < count) {
+        const uint32_t* masks = masks_of(token);
+#pragma unroll 4
+        for (int b = me / 64 * wide; b < nb; b += THREADS_ / 64 * wide) {
+            if (wide == 4) {
+                const uint4 v = *reinterpret_cast<const uint4*>(masks + b);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) steps |= uint32_t((i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w) != 0) << (b + i) / STEP % 32;
+            } else {
+                steps |= uint32_t(masks[b] != 0) << b / STEP % 32;
+            }
+        }
+    }
+    if (!__syncthreads_or(steps)) return 0;
+#pragma unroll
+    for (int o = 16; o; o /= 2) steps |= __shfl_xor_sync(0xffffffffu, steps, o);
+    if ((me & 31) == 0) part[me >> 5] = steps;
+    __syncthreads();
+    steps = 0;
+#pragma unroll
+    for (int i = 0; i < THREADS_ / 32; ++i) steps |= part[i];
+    return steps;
+}
+
+// acts_of(token of the item): its activations; masks_of(token): which were taken out of these; values_of(token): those.
+template <int F, int M, class ActsOf, class MasksOf, class ValuesOf>
+__device__ __forceinline__ void multiply(const Row (&W)[M], int k, const Mine& my, const ActsOf& acts_of, const MasksOf& masks_of, const ValuesOf& values_of, Stage<F> (&stage)[BUFS<F>][M],
+                                         float (&sum)[M][H<M> * G * 4]) {
     constexpr int STEP = Stage<F>::STEP;
     const int nb = k / 32, lane = threadIdx.x & 31, which = M == 2 ? threadIdx.x >> 7 : 0, groups = my.groups;
     const int my_row = threadIdx.x % 128 / 2, my_part = threadIdx.x % 2 * (STEP / 2);
@@ -714,7 +789,8 @@ __device__ __forceinline__ void multiply(const Row (&W)[M], int k, const Mine& m
                 // token's column of the result: lane l has tokens 2 (l % 4) and one more.
                 const Act<F>& in = mine[g][b0 + i];
                 const int from = (lane & 3) * 8;
-                const float own = in.scale, scale[2] = {__shfl_sync(0xffffffffu, own, from), __shfl_sync(0xffffffffu, own, from + 4)};
+                const float own = in.scale;
+                const float scale[2] = {__shfl_sync(0xffffffffu, own, from), __shfl_sync(0xffffffffu, own, from + 4)};
                 if constexpr (INTEGER<F>) {
                     uint2 b[D];
 #pragma unroll
@@ -796,11 +872,58 @@ __device__ __forceinline__ void multiply(const Row (&W)[M], int k, const Mine& m
             raw.decode(b0 + STEP + my_part, my_row, stage[(now + 1) % BUFS<F>][which]);
         }
     }
+
+    // What was taken out: the step's weights once more, and a product at a time.
+    const uint32_t steps = steps_taken<THREADS<M>, STEP>(masks_of, my.item.count, nb, reinterpret_cast<uint32_t*>(stage[0][0].code));
+    if (!steps) return;
+    const auto token = [&](int e) { return min((my.first + e / 2) * 8 + (lane & 3) * 2 + e % 2, my.item.count - 1); };  // the lane has sums for
+#pragma unroll 1
+    for (int b0 = 0; b0 < nb; b0 += STEP) {
+        if (!(steps >> b0 / STEP % 32 & 1)) continue;
+        __syncthreads();
+        raw.load(row, b0 + my_part, nb);
+        raw.decode(b0 + my_part, my_row, stage[0][which]);
+        __syncthreads();
+#pragma unroll 1
+        for (int i = 0; i < min(STEP, nb - b0); ++i) {
+            uint32_t mask[2 * G], left = 0;
+#pragma unroll
+            for (int e = 0; e < 2 * G; ++e) {
+                mask[e] = e / 2 < groups ? masks_of(token(e))[b0 + i] : 0;
+                left |= mask[e];
+            }
+            for (; left; left &= left - 1) {
+                const int c = __ffs(left) - 1;
+                float v[2 * G];
+#pragma unroll
+                for (int e = 0; e < 2 * G; ++e) v[e] = mask[e] >> c & 1 ? values_of(token(e))[(b0 + i) * 32 + c] : 0.f;
+#pragma unroll
+                for (int o = 0; o < 4; ++o) {
+                    const Stage<F>& s = stage[0][o / (2 * H<M>)];
+                    const int r = rows + 8 * (o % (2 * H<M>));
+                    float w;
+                    if constexpr (INTEGER<F>) {
+                        w = float(int8_t(s.code[r][i * 32 + c])) * s.scale[i][r];
+                    } else {
+                        w = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(s.code[r] + i * 64)[c]));
+                        if constexpr (F == Q6_K) w *= s.scale[2 * i + c / 16][r];
+                    }
+                    if constexpr (F == Q4_K) w -= s.minus[i][r];
+#pragma unroll
+                    for (int e = 0; e < 2 * G; ++e) {
+                        float& to = sum[o / (2 * H<M>)][(o % (2 * H<M>) / 2 * G + e / 2) * 4 + o % 2 * 2 + e % 2];
+                        to = fmaf(w, v[e], to);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // f[slot][ffn / 32] = silu(gate x) * (up x), in the tensor cores' form. Grid (ffn / 64 * items).
 template <int F>
-__global__ void __launch_bounds__(THREADS<2>) gate_up_tile(Experts ex, Plan plan, const Act<F>* __restrict__ x, Act<F>* __restrict__ f) {
+__global__ void __launch_bounds__(THREADS<2>) gate_up_tile(Experts ex, Plan plan, const Act<F>* __restrict__ x, const uint32_t* __restrict__ x_masks, const float* __restrict__ values, Act<F>* __restrict__ f,
+                                                           uint32_t* __restrict__ f_masks, float* __restrict__ f_large) {
     PDL_WAIT();
     __shared__ __align__(16) union {
         Stage<F> stage[BUFS<F>][2];
@@ -813,7 +936,7 @@ __global__ void __launch_bounds__(THREADS<2>) gate_up_tile(Experts ex, Plan plan
     float sum[2][4 * G];
     const int* tokens = plan.sorted + my.item.first;
     multiply<F, 2>({row_of<F>(ex.gate.data, ex.gate.scale, r, h), row_of<F>(ex.up.data, ex.up.scale, r, h)}, h, my,
-                   [&](int i) { return x + size_t(tokens[i] / k) * (h / 32); }, room.stage, sum);
+                   [&](int i) { return x + size_t(tokens[i] / k) * (h / 32); }, [&](int i) { return x_masks + size_t(tokens[i] / k) * (h / 32); }, [&](int i) { return values + size_t(tokens[i] / k) * h; }, room.stage, sum);
     const float over[2] = {global_of(ex.gate, e, F == NVFP4), global_of(ex.up, e, F == NVFP4)};
     __syncthreads();
 #pragma unroll
@@ -827,13 +950,15 @@ __global__ void __launch_bounds__(THREADS<2>) gate_up_tile(Experts ex, Plan plan
     __syncthreads();
     const int parts = my.n_rows / 32;  // a warp takes 32 rows of a token
     for (int i = threadIdx.x >> 5; i < my.item.count * parts; i += THREADS<2> / 32)
-        write(room.f[i / parts][i % parts * 32 + (threadIdx.x & 31)], f + size_t(my.item.first + i / parts) * (ex.ffn / 32) + my.r0 / 32 + i % parts);
+        write<true>(room.f[i / parts][i % parts * 32 + (threadIdx.x & 31)], f + size_t(my.item.first + i / parts) * (ex.ffn / 32) + my.r0 / 32 + i % parts,
+                    f_masks + size_t(my.item.first + i / parts) * (ex.ffn / 32) + my.r0 / 32 + i % parts, f_large + size_t(my.item.first + i / parts) * ex.ffn + my.r0 + i % parts * 32,
+                    [&](int) { return parts == 2 ? room.f[i / 2][(i % 2 ^ 1) * 32 + (threadIdx.x & 31)] : 0.f; });
 }
 
 // d[pick][h] = down f, and once all of a token's are there y[t] = the sum of weight * d, and the shared expert's share.
 // Grid (h / 64 * items). done [m][h / 64], zero at first: how many of a token's experts have these 64 rows.
 template <int F>
-__global__ void __launch_bounds__(THREADS<1>) down_tile(Experts ex, Routed routed, Plan plan, const Act<F>* __restrict__ f, float* __restrict__ d, int* __restrict__ done,
+__global__ void __launch_bounds__(THREADS<1>) down_tile(Experts ex, Routed routed, Plan plan, const Act<F>* __restrict__ f, const uint32_t* __restrict__ f_masks, const float* __restrict__ f_large, float* __restrict__ d, int* __restrict__ done,
                                                         const float* __restrict__ shared, float* __restrict__ y) {
     PDL_WAIT();
     __shared__ __align__(16) union {
@@ -845,7 +970,7 @@ __global__ void __launch_bounds__(THREADS<1>) down_tile(Experts ex, Routed route
     const int h = ex.h, k = ex.k, e = my.item.expert, *picks = plan.sorted + my.item.first;
     float sum[1][8 * G];
     multiply<F, 1>({row_of<F>(ex.down.data, ex.down.scale, size_t(e) * h + my.r0, ex.ffn)}, ex.ffn, my,
-                   [&](int i) { return f + size_t(my.item.first + i) * (ex.ffn / 32); }, room.stage, sum);
+                   [&](int i) { return f + size_t(my.item.first + i) * (ex.ffn / 32); }, [&](int i) { return f_masks + size_t(my.item.first + i) * (ex.ffn / 32); }, [&](int i) { return f_large + size_t(my.item.first + i) * ex.ffn; }, room.stage, sum);
     const float over = global_of(ex.down, e, F == NVFP4);
 #pragma unroll
     for (int i = 0; i < 8 * G; ++i) {
@@ -877,6 +1002,8 @@ struct Scratch {
     float* f;       // a few tokens
     Plan plan;      // a batch, from here on
     void *x, *f_acts;
+    uint32_t *x_masks, *f_masks;  // [m][h / 32] and [picks][ffn / 32]: which activations were taken out
+    float* f_large;  // [picks][ffn]: the activations before down that were taken out
     float* d;
     int* done;
     int items;  // the most there can be
@@ -906,6 +1033,9 @@ Scratch carve(void* p, const moe_step_layer& l, int k, int m) {
     if (way == TILES) {
         s.x = take(size_t(m) * (l.h / 32) * act);
         s.f_acts = take(picks * (l.ffn / 32) * act);
+        s.x_masks = reinterpret_cast<uint32_t*>(take(size_t(m) * (l.h / 32) * 4));
+        s.f_masks = reinterpret_cast<uint32_t*>(take(picks * (l.ffn / 32) * 4));
+        s.f_large = reinterpret_cast<float*>(take(picks * l.ffn * 4));
     }
     s.bytes = size_t(at - base);
     return s;
@@ -929,16 +1059,16 @@ void run(const moe_step_layer& l, const moe_step_choice& c, const float* x, cons
     }
     const int products = product_blocks(m, rows);
     if (way == ITEMS) {
-        launch(front_tiles<F>, products, 512, stream, router, choice, x, m, products, nullptr, s.done, s.routed, s.plan, counters);
+        launch(front_tiles<F>, products, 512, stream, router, choice, x, m, products, nullptr, nullptr, s.done, s.routed, s.plan, counters);
         launch(l.h <= 768 ? gate_up_items<F, 1> : gate_up_items<F, 2>, l.ffn / UP_ROWS * s.items, UP_ROWS * 32, stream, ex, s.plan, x, s.f);
         launch(l.ffn <= 768 ? down_items<F, 1> : down_items<F, 2>, l.h / I_ROWS * s.items, I_ROWS / DOWN_ROWS * 32, stream, ex, s.routed, s.plan, s.f, s.d, s.done,
                shared, y);
         return;
     }
     Act<F>*x_acts = static_cast<Act<F>*>(s.x), *f_acts = static_cast<Act<F>*>(s.f_acts);
-    launch(front_tiles<F>, front_blocks(m, rows, l.h), 512, stream, router, choice, x, m, products, x_acts, s.done, s.routed, s.plan, counters);
-    launch(gate_up_tile<F>, divide_up(l.ffn, T_ROWS) * s.items, THREADS<2>, stream, ex, s.plan, x_acts, f_acts);
-    launch(down_tile<F>, divide_up(l.h, T_ROWS) * s.items, THREADS<1>, stream, ex, s.routed, s.plan, f_acts, s.d, s.done, shared, y);
+    launch(front_tiles<F>, front_blocks(m, rows, l.h), 512, stream, router, choice, x, m, products, x_acts, s.x_masks, s.done, s.routed, s.plan, counters);
+    launch(gate_up_tile<F>, divide_up(l.ffn, T_ROWS) * s.items, THREADS<2>, stream, ex, s.plan, x_acts, s.x_masks, x, f_acts, s.f_masks, s.f_large);
+    launch(down_tile<F>, divide_up(l.h, T_ROWS) * s.items, THREADS<1>, stream, ex, s.routed, s.plan, f_acts, s.f_masks, s.f_large, s.d, s.done, shared, y);
 }
 
 }  // namespace

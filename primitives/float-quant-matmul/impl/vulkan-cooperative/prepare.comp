@@ -2,7 +2,8 @@
 // The activations of a matrix product as tile.comp or rows.comp take them (../../SPEC.md).
 //
 //   -DPAIRS   for `mul`: x = (a + b / 2048) * scale, a and b float16. The scale is a power of two, which over 128 columns
-//              brings the largest a to 2^14 or more
+//              brings the largest a to 2^14 or more. An activation far larger than the others of its columns would take their
+//              digits, which shows where it meets only zeros: such ones are taken out, and taken.comp multiplies them
 //   -DROUNDED  for `mul_quant`: the nearest FP4 or FP8 number, NVFP4's times its scale's FP8 part, as float16
 //   -DFLOATS   the same as float32, scale included, for rows.comp
 //
@@ -15,6 +16,7 @@
 // Needs subgroups of exactly 32.
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
 #ifdef MX
 #extension GL_GOOGLE_include_directive : require
@@ -36,6 +38,58 @@ layout(set = 0, binding = 0) readonly buffer Bits { uint x_bits[]; };  // the sa
 #endif
 
 shared float tops[8];
+#ifdef PAIRS
+layout(set = 0, binding = 4) writeonly buffer Taken { uint taken[]; };  // [m / 16][k / 32, rounded up][16 tokens], a bit for each column
+shared uint sizes[8], counts[8], near[8], all_[8];
+uint size_of(float v) { return floatBitsToUint(v) & 0x7fffffffu; }
+
+// While the largest number of a scale's columns is more than 2^20 times as large as more than half of those that are not 0, sets v to 0 where it is,
+// and where one is close to it. Returns the bits of this subgroup's that were taken out; top: the largest that is left, of a NaN or an infinity too.
+// But no more than 4 of 32 columns, 8 of 128, may be at or above a 32nd of the largest: where the others are nearly nothing, that makes no outliers of many.
+uint take_large(inout float v, out uint top) {
+    const uint lane = gl_SubgroupInvocationID;
+    const float below = uintBitsToFloat((127 - 20) << 23);
+    uint bits = 0, half_ = 0;
+#ifdef MX
+    top = subgroupMax(size_of(v));
+    half_ = subgroupAdd(v != 0.0 ? 1u : 0u) / 2;
+    while (top < 0x7f800000u) {
+        const float peak = uintBitsToFloat(top);
+        if (subgroupAdd(v != 0.0 && abs(v) < peak * below ? 1u : 0u) <= half_ || subgroupAdd(abs(v) >= peak * (1.0 / 32.0) ? 1u : 0u) > 4) break;
+        const bool large = abs(v) >= peak * 0.125;
+        bits |= subgroupOr(large ? 1u << lane : 0u);
+        if (large) v = 0.0;
+        top = subgroupMax(size_of(v));
+    }
+#else
+    const uint s = gl_SubgroupID / 4 * 4;
+    for (bool begin = true;; begin = false) {
+        top = subgroupMax(size_of(v));
+        if (lane == 0) sizes[gl_SubgroupID] = top;
+        barrier();
+        top = max(max(sizes[s], sizes[s + 1]), max(sizes[s + 2], sizes[s + 3]));
+        const float peak = uintBitsToFloat(top);
+        const uint small = subgroupAdd(top < 0x7f800000u && v != 0.0 && abs(v) < peak * below ? 1u : 0u), some = subgroupAdd(v != 0.0 ? 1u : 0u), close = subgroupAdd(abs(v) >= peak * (1.0 / 32.0) ? 1u : 0u);
+        if (lane == 0) counts[gl_SubgroupID] = small, near[gl_SubgroupID] = close, all_[gl_SubgroupID] = some;
+        barrier();
+        if (begin) half_ = (all_[s] + all_[s + 1] + all_[s + 2] + all_[s + 3]) / 2;
+        const bool more = counts[s] + counts[s + 1] + counts[s + 2] + counts[s + 3] > half_ && near[s] + near[s + 1] + near[s + 2] + near[s + 3] <= 8;
+        // The two segments of a workgroup go on together. (In `sizes`: others may still be reading the counts.)
+        if (lane == 0) sizes[gl_SubgroupID] = more ? 1 : 0;
+        barrier();
+        const bool on = sizes[0] + sizes[4] != 0;
+        barrier();
+        if (!on) break;
+        if (more) {
+            const bool large = abs(v) >= peak * 0.125;
+            bits |= subgroupOr(large ? 1u << lane : 0u);
+            if (large) v = 0.0;
+        }
+    }
+#endif
+    return bits;
+}
+#endif
 
 float larger(float v, uint lanes) {
     [[unroll]] for (uint o = 1; o < lanes; o *= 2) v = max(v, subgroupShuffleXor(v, o));
@@ -91,15 +145,17 @@ float nearest(float v, int mantissa, int lowest) {
 
 void main() {
     const uint t = gl_WorkGroupID.y, j = gl_GlobalInvocationID.x, lane = gl_SubgroupInvocationID, c = j % 128;
-    const float v = j < p.k && t < p.m ? x[t * p.k + j] : 0.0;
+    float v = j < p.k && t < p.m ? x[t * p.k + j] : 0.0;
     vec2 part = vec2(0.0);
     float scale;
 #ifdef PAIRS
     const uint PARTS = 2;
-    const float top = segment_max(abs(v));
-    const int e = clamp(14 - (int(floatBitsToUint(top) >> 23) - 127), -126, 126);
+    uint top;
+    const uint out_ = take_large(v, top), blocks_ = (p.k + 31) / 32;
+    if (lane == 0 && j / 32 < blocks_) taken[(t / 16 * blocks_ + j / 32) * 16 + t % 16] = out_;
+    const int e = clamp(14 - (int(top >> 23) - 127), -126, 126);
 #ifdef MX
-    const uint all = j < p.k && t < p.m ? x_bits[t * p.k + j] : 0, bits = all & 0x7fffffff;
+    const uint all = j < p.k && t < p.m && (out_ >> lane & 1) == 0 ? x_bits[t * p.k + j] : 0, bits = all & 0x7fffffff;
     precise const float a = bits < 0x800000 ? float(bits) * uintBitsToFloat(uint(max(e - 149, -126) + 127) << 23) : abs(v) * uintBitsToFloat(uint(e + 127) << 23);
 #else
     precise const float a = abs(v) * uintBitsToFloat(uint(e + 127) << 23);

@@ -72,12 +72,18 @@ inline __host__ Stack stack_of(const moe_strips::Layout& l, const uint8_t* data)
             bytes ? 0x80808080u : 0u, false};
 }
 
+DEVICE float gated(float g, float u) { return g / (1.f + expf(-g)) * u; }
+
 // Rows of activations: codes [digits][rows][columns], and for every 32 columns the scale and the sum of the activations as the
 // product has them. In 32 columns the codes lie as the strips' words hold theirs: 0-3, 8-11, 16-19, 24-27, then 4-7, 12-15, ...
 struct Rounded {
     int8_t* code;
     size_t digit;  // from one digit's codes to the next's
     float *scale, *sum;
+    uint32_t* taken = nullptr;  // for every 32 columns: which activations are not in the codes, one bit each. Null: all are
+    // The activations, or with `by` silu(all) * by: for those that were taken out.
+    const float *all = nullptr, *by = nullptr;
+    DEVICE float value(size_t i) const { return by ? gated(all[i], by[i]) : all[i]; }
 };
 // Where columns 4 i to 4 i + 3 lie among the 32, in fours.
 DEVICE int place_of(int i) { return i >> 1 | (i & 1) << 2; }
@@ -310,6 +316,23 @@ struct Product {
     const Item* items;
 };
 
+// The steps of BLOCKS times 32 columns, one bit each, in which activations of any of an item's tokens were taken out. By a loop of its own: a
+// look at each number's mask in the loop over the steps can make that much slower. part: shared memory for a word a warp.
+template <int BLOCKS>
+DEVICE uint32_t steps_taken(const Product& p, const int* pick, int count, int blocks, uint32_t* part) {
+    const int me = threadIdx.x, token = me % 64;
+    uint32_t steps = 0;
+    if (token < count) {
+        const uint32_t* taken = p.in.taken + size_t(pick[token] / p.per_row) * blocks;
+        _Pragma("unroll 4") for (int b = me / 64; b < blocks; b += THREADS / 64) steps |= uint32_t(taken[b] != 0) << b / BLOCKS % 32;
+    }
+    if (!__syncthreads_or(steps)) return 0;
+    UNROLL for (int off = 16; off; off >>= 1) steps |= __shfl_xor_sync(0xffffffffu, steps, off);
+    if ((me & 31) == 0) part[me >> 5] = steps;
+    __syncthreads();
+    return part[0] | part[1] | part[2] | part[3];
+}
+
 // 16 MT tokens of an item, all columns.
 template <class S, int CODE, Adds ADDS, int DIGITS, int MT>
 DEVICE void tile(Shared<S, CODE, ADDS, DIGITS>& sm, const Product& p, const uint8_t* expert, int count, float* __restrict__ out) {
@@ -416,6 +439,51 @@ DEVICE void tile(Shared<S, CODE, ADDS, DIGITS>& sm, const Product& p, const uint
             }
         }
         if (more) __syncthreads();
+    }
+    if constexpr (DIGITS == 3) {
+        // What was taken out of the activations: the steps' weights once more, and a product at a time.
+        __syncthreads();
+        const uint32_t which = steps_taken<PARTS>(p, sm.pick, count, blocks, reinterpret_cast<uint32_t*>(sm.x));
+        const int last = which ? steps : 0;
+        _Pragma("unroll 1") for (int step = 0; step < last; ++step) {
+            if (!(which >> step % 32 & 1)) continue;
+            // Scales that several steps share are loaded with the first of these.
+            const int first = step * COLUMNS, lead = CODE == SIXTEENS || w.scale == Scale::SIX ? first & ~255 : wide ? first - first % w.group : first;
+            if (lead != first) scales.load(w, expert, four_rows, lead, lane), scales.store(w, four_rows, lead, lane, table);
+            scales.load(w, expert, four_rows, first, lane);
+            scales.store(w, four_rows, first, lane, table);
+            copy(step);
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+            _Pragma("unroll 1") for (int part = 0; part < PARTS; ++part) {
+                const int block = step * PARTS + part, entry = wide ? 0 : part;
+                if (block >= blocks) break;
+                uint32_t taken[2 * MT], left = 0;
+                size_t from[2 * MT];
+                UNROLL for (int e = 0; e < 2 * MT; ++e) {
+                    const int token = e / 2 * 16 + g + e % 2 * 8;
+                    from[e] = token < count ? size_t(sm.pick[token] / p.per_row) * blocks + block : 0;
+                    taken[e] = token < count ? p.in.taken[from[e]] : 0;
+                    left |= taken[e];
+                }
+                for (; left; left &= left - 1) {
+                    const int c = __ffs(left) - 1;
+                    float v[2 * MT];
+                    UNROLL for (int e = 0; e < 2 * MT; ++e) v[e] = taken[e] >> c & 1 ? p.in.value(from[e] * 32 + c) : 0.f;
+                    UNROLL for (int j = 0; j < J; ++j)
+                        UNROLL for (int i = 0; i < 2; ++i) {
+                            const int row = j * 8 + q * 2 + i;
+                            uint32_t less = uint32_t(w.less) * 0x01010101u, code[2];
+                            if constexpr (ADDS == Adds::ZEROS) { less = table.less[entry][row]; }
+                            eight_codes<CODE>(sm.codes[step & 1][(warp * J + j) >> 1][part * 2 + c / 16], ((warp * J + j) & 1) * 8 + q * 2 + i, c / 8 & 1, less, w.flip, code);
+                            float weight = float(int8_t(code[c / 4 & 1] >> (c % 4 * 8))) * table.scale[entry * SCALES + (SCALES == 2 ? c / 16 : 0)][row];
+                            if constexpr (ADDS == Adds::OFFSETS) { weight += table.offset[entry][row]; }
+                            UNROLL for (int e = 0; e < 2 * MT; ++e) acc[e / 2][j][e % 2 * 2 + i] = fmaf(weight, v[e], acc[e / 2][j][e % 2 * 2 + i]);
+                        }
+                }
+            }
+            __syncthreads();
+        }
     }
     UNROLL for (int t = 0; t < MT; ++t)
         UNROLL for (int half = 0; half < 2; ++half) {

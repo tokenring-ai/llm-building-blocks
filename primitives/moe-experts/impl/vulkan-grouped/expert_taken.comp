@@ -1,0 +1,73 @@
+#version 460
+// The products of the activations that expert_digits.comp took out of its groups, in float32: adds them to the tiles' results. Without any it only looks.
+// -DFORMAT=8 (Q8_0) or 12 (Q4_K); -DDOWN for the third matrix.
+//
+// A workgroup takes 256 rows by a tile's tokens, an invocation a row. Needs subgroups of exactly 32. Dispatch (ceil(rows / 256), tiles)
+// after the tiles.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+#include "blocks.glsl"
+#include "math.glsl"
+layout(constant_id = 0) const uint GROUPS = 2;                        // of 16 tokens in a tile, at most
+layout(push_constant) uniform Push { uint n, k, stride, offset; } p;  // as in expert_tile.comp
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };        // as in expert_digits.comp
+layout(set = 0, binding = 2) readonly buffer TokenOf { int token_of[]; };
+layout(set = 0, binding = 3) readonly buffer Taken { uint taken[]; };  // [slots / 16][k / 32][16 slots]
+layout(set = 0, binding = 4) readonly buffer Tiles { uvec4 tiles[]; };  // expert, first slot, tokens
+layout(set = 0, binding = 5) buffer Y { float y[]; };                  // [slots][stride], this matrix from `offset` on
+shared uint found[8];  // which of 256 blocks have any
+
+uint byte_at(uint at) { return words[at / 4] >> at % 4 * 8 & 255; }
+// Weight c of row r
+float weight(uint r, uint c) {
+    if (FORMAT == Q8_0) {
+        const uint at = r * row_bytes(p.k) + c / 32 * 34;
+        return from_half(words[at / 4] >> at % 4 * 8 & 0xffffu) * float(bitfieldExtract(int(byte_at(at + 2 + c % 32)), 0, 8));
+    }
+    const uint at = r * row_bytes(p.k) + c / 256 * 144;
+    const vec2 by = q4k_scale(W[at / 16], c % 256 / 32);
+    return fma(float(byte_at(at + 16 + c % 256 / 64 * 32 + c % 32) >> c % 64 / 32 * 4 & 15), by.x, -by.y);
+}
+float activation(uint slot, uint c) {
+#ifdef DOWN
+    return silu(x[slot * 2 * p.k + c]) * x[(slot * 2 + 1) * p.k + c];
+#else
+    return x[uint(token_of[slot]) * p.k + c];
+#endif
+}
+
+void main() {
+    const uvec4 tile = tiles[gl_WorkGroupID.y];
+    const uint id = gl_LocalInvocationIndex, r = gl_GlobalInvocationID.x, row = tile.x * p.n + min(r, p.n - 1), blocks_ = p.k / 32;
+    [[unroll]] for (uint g = 0; g < GROUPS; ++g) {
+        if (g * 16 >= tile.z) break;
+        const uint slot = tile.y + g * 16, tokens = min(tile.z - g * 16, 16);  // the bits of a slot without a token are not written
+        float sum[16];
+        [[unroll]] for (uint t = 0; t < 16; ++t) sum[t] = 0.0;
+        for (uint first = 0; first < blocks_; first += 256) {  // blocks of 32 columns, for each invocation one
+            uint some = 0;
+            if (first + id < blocks_) [[unroll]] for (uint t = 0; t < 16; ++t) some |= t < tokens ? taken[(slot / 16 * blocks_ + first + id) * 16 + t] : 0;
+            some = subgroupOr(some != 0 ? 1u << gl_SubgroupInvocationID : 0u);
+            if (gl_SubgroupInvocationID == 0) found[gl_SubgroupID] = some;
+            barrier();
+            [[unroll]] for (uint i = 0; i < 8; ++i)
+                for (uint left = found[i]; left != 0; left &= left - 1) {
+                    const uint b = first + i * 32 + findLSB(left);
+                    uint own[16], bits = 0;
+                    [[unroll]] for (uint t = 0; t < 16; ++t) own[t] = t < tokens ? taken[(slot / 16 * blocks_ + b) * 16 + t] : 0, bits |= own[t];
+                    for (; bits != 0; bits &= bits - 1) {
+                        const uint bit = findLSB(bits), c = b * 32 + bit;
+                        const float w = weight(row, c);
+                        [[unroll]] for (uint t = 0; t < 16; ++t)
+                            if ((own[t] >> bit & 1) != 0) sum[t] = fma(w, activation(slot + t, c), sum[t]);
+                    }
+                }
+            barrier();
+        }
+        if (r < p.n) [[unroll]] for (uint t = 0; t < 16; ++t)
+            if (sum[t] != 0.0) y[(slot + t) * p.stride + p.offset + r] += sum[t];
+    }
+}

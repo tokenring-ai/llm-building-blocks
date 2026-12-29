@@ -32,6 +32,27 @@ def fp8_codes(v):
     return code | (v < 0).astype(np.uint8) << 7
 
 
+def silence(format, t, n, k, j):
+    """Makes the weights of column j zero in every row."""
+    if format in (NVFP4, MXFP4):
+        t["W"].reshape(n, -1)[:, j // 2] &= 0x0F if j % 2 else 0xF0
+    else:
+        t["W"].reshape(n, -1)[:, j] = 0
+
+
+def make_huge(p, t, x, rng):
+    """`idle`: huge activations that meet nothing but zeros, one in each token or three close together. `huge`: several that do
+    meet weights, next to each other and far apart in every way a kernel may split the columns."""
+    m, n, k, first = p["m"], p["n"], p["k"], p["k"] // 3
+    if p.get("huge"):
+        x[:, np.unique(np.array([1, first, first + 3, first + 40, first + 200, first + 700, k - 2]) % k)] *= p["peak"]
+        return
+    columns, size = ([first], p["peak"]) if p["idle"] == 1 else (first + np.array([0, 3, 5]), p["peak"] ** rng.uniform(0.4, 1, (m, 3)))
+    x[:, columns] *= size
+    for j in columns:
+        silence(p["format"], t, n, k, j)
+
+
 def finish(t):
     return {name: v.reshape(-1) if v.dtype == np.uint8 else v.reshape(-1).astype(np.float32) for name, v in t.items()}
 
@@ -97,7 +118,9 @@ def mx_tensors(op, p, rng):
     x *= np.exp(rng.normal(0, spread, (m, k // 32))).repeat(32, axis=1)
     if few:
         x = abs(x)
-    if spread and k >= 64:
+    if p.get("idle") or p.get("huge"):
+        make_huge(p, t, x, rng)
+    elif spread and k >= 64:
         x[:, k // 3] *= p["peak"]
     x *= p["gain"]
     if m > 2:
@@ -169,7 +192,9 @@ def tensors(op, p, rng):
     x *= np.exp(rng.normal(0, spread, (m, -(-k // 16)))).repeat(16, axis=1)[:, :k]
     if few:
         x = abs(x)
-    if spread and k >= 64:
+    if p.get("idle") or p.get("huge"):
+        make_huge(p, t, x, rng)
+    elif spread and k >= 64:
         x[:, k // 3] *= p["peak"]
     if op == "mul_quant" and format in (NVFP4, FP8_TENSOR):  # calibrated on other data, so a few values are cut off
         top = np.quantile(abs(x), 0.9999) * p["gain"]
@@ -262,6 +287,22 @@ TESTS += (
     + [mx(*o, n, k, m, 0.5, real=1) for o in TWO for n, k, m in ((1024, 8192, 1536), (2560, 4992, 64))]
 )
 TESTS += [case("mul", f, 100, 1277, m, nan=1) for f in FORMATS[1:] for m in (1, 3, 20)]  # NaN in what is left after whole vectors
+
+
+def hard(format, n, k, m, peak, **which):
+    op, p = (mx if format >= MXFP4 else case)("mul", format, n, k, m, 0.5, peak)
+    return op, {**p, **which}
+
+
+TESTS += (
+    # huge activations that meet nothing but zeros, so that the others have to keep their digits
+    [hard(f, 200, 1280, m, v, idle=1) for f in (*FORMATS, MXFP4, MXFP8) for m in (1, 6, 20, 130) for v in (1e3, 1e5, 1e12)]
+    + [hard(f, 200, 1280, m, v, idle=3) for f in (*FORMATS, MXFP4, MXFP8) for m in (6, 130) for v in (1e5, 1e12)]
+    + [hard(f, 200, 1280, 1, 1e12, idle=3) for f in (NVFP4, MXFP4)]
+    # several that do meet weights: whoever multiplies them apart must not lose one
+    + [hard(f, 200, 1280, m, 1e6, huge=1) for f in (*FORMATS, MXFP4, MXFP8) for m in (1, 6, 20, 130)]
+    + [hard(f, 64, 12288, m, 1e6, huge=1) for f in (*FORMATS, MXFP4, MXFP8) for m in (6, 130)]
+)
 BENCH = (  # FP8 per tensor or per row takes about as long as by blocks; mul_quant per row reads x twice
     [case(op, f, 4096, 4096, m) for op in OPS for f in (NVFP4, FP8_BLOCK) for m in (1, 16, 256)]
     + [case("mul_quant", FP8_ROW, 4096, 4096, 16)]
