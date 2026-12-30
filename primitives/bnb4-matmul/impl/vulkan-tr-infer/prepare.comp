@@ -1,0 +1,75 @@
+#version 460
+// The activations as tile.comp takes them. A subgroup takes a block of 32 columns of one token.
+//
+// mul: two float16 numbers each, a + b / 2^11, times a power of two for the block. An activation far larger than the others of its 32 would
+// take their digits, which shows where it meets only zeros. Such ones are taken out, and taken.comp multiplies them.
+// mul_f16: one float16, times a power of two for the token.
+//
+// Dispatch (ceil(k / 256), m rounded up to a multiple of 16). Needs subgroups of exactly 32.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const bool ROUNDED = false;
+layout(push_constant) uniform Push { uint k, m; } p;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };           // [m][k]
+layout(set = 0, binding = 1) readonly buffer Range { vec2 range[]; };    // [m], from range.comp, for mul_f16
+layout(set = 0, binding = 2) writeonly buffer Parts { uint parts[]; };   // [m / 16][k / 32][PARTS][16 tokens][16]
+layout(set = 0, binding = 3) writeonly buffer Blocks { vec2 blocks[]; };  // [m / 16][k / 32][16 tokens]: the factors of a and b
+layout(set = 0, binding = 4) writeonly buffer Taken { uint taken[]; };    // for mul: [m / 16][k / 32][16 tokens], a bit for each column
+
+const uint PARTS = ROUNDED ? 1 : 2;
+
+float power(int e) { return uintBitsToFloat(uint(e + 127) << 23); }
+int exponent(float v) { return int(floatBitsToUint(v) >> 23 & 255) - 127; }
+uint size_of(float v) { return floatBitsToUint(v) & 0x7fffffffu; }
+// The nearest float16, halves to the even one
+float half_of(float v) {
+    const int unit = max(exponent(v), -14) - 10;
+    precise const float r = roundEven(v * power(-unit)) * power(unit);
+    return r;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.y, j = gl_GlobalInvocationID.x, lane = gl_SubgroupInvocationID, block = j / 32;
+    if (block >= p.k / 32) return;  // whole subgroups
+    const bool there = t < p.m;
+    const uint at = t / 16 * (p.k / 32) + block;
+    float v = there ? x[t * p.k + j] : 0.0, a, b = 0.0;
+    vec2 with;
+    if (ROUNDED) {
+        const vec2 r = there ? range[t] : vec2(0.0);
+        const float peak = max(-r.x, r.y);
+        const int e = peak > 0.0 ? exponent(peak) - 13 : 0;
+        a = half_of(v * power(-e));
+        with = vec2(power(e), 0.0);
+    } else {
+        // While the largest is more than 2^20 times as large as more than half of those that are not 0, it is taken out with what is close to it
+        // (two float16 hold all digits of a number down to 2^-27 of the largest). But no more than 4 may be at or above a 32nd of the largest: where
+        // the others are nearly nothing, that makes no outliers of many.
+        uint top = subgroupMax(size_of(v)), bits = 0;  // of a NaN or an infinity too
+        while (top < 0x7f800000u) {
+            const float peak = uintBitsToFloat(top);
+            const uint less = subgroupAdd(v != 0.0 && abs(v) < peak * power(-20) ? 1u : 0u), others = subgroupAdd(v != 0.0 ? 1u : 0u) - less;
+            if (less <= others || subgroupAdd(abs(v) >= peak * power(-5) ? 1u : 0u) > 4) break;
+            const bool large = abs(v) >= peak * 0.125;
+            bits |= subgroupOr(large ? 1u << lane : 0u);
+            if (large) v = 0.0;
+            top = subgroupMax(size_of(v));
+        }
+        if (lane == 0) taken[at * 16 + t % 16] = bits;
+        const int e = clamp(14 - (int(top >> 23) - 127), -126, 126);
+        precise const float scaled = v * power(e), high = half_of(scaled), low = scaled - high;  // exact
+        a = high;
+        b = low * 2048.0;
+        with = vec2(power(-e), power(-e) / 2048.0);
+    }
+    const uint to = at * PARTS * 256 + t % 16 * 16 + lane / 2;
+    const vec2 after = vec2(subgroupShuffleXor(a, 1), subgroupShuffleXor(b, 1));
+    if ((lane & 1) == 0) {
+        parts[to] = packHalf2x16(vec2(a, after.x));
+        if (PARTS == 2) parts[to + 256] = packHalf2x16(vec2(b, after.y));
+    }
+    if (lane == 0) blocks[at * 16 + t % 16] = with;
+}

@@ -1,0 +1,13 @@
+{
+  "name": "vulkan-tr-infer",
+  "summary": "What an adapter adds to any product, in float32 straight from the adapter's own bytes: two dispatches, 4 rows of A by up to 4 tokens a workgroup and 256 rows of B by up to 8",
+  "backend": "vulkan",
+  "requires": "a GPU with Vulkan 1.3 and subgroups of 32 (NVIDIA, AMD from RDNA)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at ac92fa3f3 (MIT), crates/tr-model/src/vulkan/lora_add.comp: beside any product two dispatches in float32 that read the adapter as it is stored. Changed: y may be another buffer than the product's; r scales in place of one; a workgroup takes 4 rows of A by up to 4 tokens and 256 rows of B by up to 8, as in cuda-tr-infer here (MIT, same author), where the original has a workgroup for each row of A and each token; t goes through shared memory 32 numbers at a time. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "add": {"lora_type": {"values": [0, 1, 30]}, "k": {"multiple_of": 8}}
+  }
+}

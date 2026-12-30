@@ -1,0 +1,14 @@
+{
+  "name": "rocm-wmma",
+  "summary": "From strips of 16 rows, two weights a table look-up: a few tokens in float32; more on the matrix instructions, with table entries and activations as two float16 numbers each, or rounded to one",
+  "backend": "rocm",
+  "requires": "an AMD GPU with WMMA and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "This repository's integer-matmul/rocm-wmma (MIT, same author), which is from tr-infer at 2de789478 (MIT; crates/tr-model/src/hip: gemv_int_groups_f32 of kernels.hip, which multiplies NF4 too, with a table in place of the codes' values, and dense_wmma.hip), for codes that are indices of a table. Changed: the strips are those of cuda-tr-infer here, 16 bytes of the checkpoint moved at a time; a table of 256 entries in shared memory gives both weights of a byte; an entry of the table is two float16 numbers, for one does not hold it, and three products take the place of two. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"block": {"multiple_of": 32}},
+    "mul_f16": {"block": {"multiple_of": 32}}
+  }
+}

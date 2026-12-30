@@ -18,6 +18,15 @@ def mul(p, t):
     return {"y": t["x"].astype(np.float64) @ weights(p, t, np.float64).T}
 
 
+def mul_f16(p, t):
+    """What a GPU's float16 tensor cores multiply: weights rounded to float16, activations too after a power of two for the token."""
+    half = lambda v: v.astype(np.float32).astype(np.float16).astype(np.float64)
+    x = t["x"].astype(np.float64)
+    peak = abs(x).max(axis=1, keepdims=True)
+    e = np.where(peak > 0, np.frexp(peak)[1] - 14, 0)
+    return {"y": np.ldexp(half(np.ldexp(x, -e)), e) @ half(weights(p, t, np.float64)).T}
+
+
 def decode(p, t):
     return {"w": weights(p, t, np.float32)}  # one rounding, by definition
 
@@ -29,4 +38,4 @@ def scales(p, t):
     return {"absmax": product + t["offset"].astype(np.float32)}
 
 
-OPS = {"mul": mul, "decode": decode, "scales": scales}
+OPS = {"mul": mul, "mul_f16": mul_f16, "decode": decode, "scales": scales}

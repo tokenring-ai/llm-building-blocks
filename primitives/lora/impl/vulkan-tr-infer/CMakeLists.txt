@@ -1,0 +1,5 @@
+if(LBB_VULKAN)
+  lbb_implementation(binding.cpp)
+  lbb_vulkan_shader(low low.comp)
+  lbb_vulkan_shader(high high.comp)
+endif()

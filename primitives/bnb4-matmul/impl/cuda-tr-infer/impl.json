@@ -1,0 +1,14 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "From strips of 16 rows: float32 for a few tokens; tensor cores for batches, with weights and activations as three bfloat16 each, or rounded to float16",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU of compute capability 8.0 or later; dependent launch is used from 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 65c4d881b (MIT), crates/tr-model/src/cuda/projection_fp.cu, the kind TR_FP_KIND_NF4: the strips (tr_fp_strip_layout), fp_gemv_strip, fp_f16_rows and fp_tile, with the rules that share out the work, as this repository's integer-matmul/cuda-tr-infer (MIT, same author) has them for one matrix a call and scratch memory given by the caller. Changed: the scales lie in the strips too, and the table goes to shared memory entry by entry, not as pairs. New here: tile_f32, mul for batches, because the original's tile (fp_mma) is not exact to float32: table entries and activations as three bfloat16 numbers each. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"block": {"multiple_of": 32}, "m": {"max": 65528}},
+    "mul_f16": {"block": {"multiple_of": 32}, "m": {"max": 65528}}
+  }
+}

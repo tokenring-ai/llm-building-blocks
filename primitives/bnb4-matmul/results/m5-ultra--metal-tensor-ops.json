@@ -1,0 +1,163 @@
+{
+ "implementation": "metal-tensor-ops",
+ "source_sha256": "41f28913806c5592e7157329c40dd49a3841025b855647e257114de48e35857c",
+ "date": "2026-12-29",
+ "hardware": {
+  "gpu": "Apple M5 Ultra",
+  "driver": "macOS Version 27.0.1 (Build 26A434)"
+ },
+ "largest_error": {
+  "mul": {
+   "y": 2.2814171672419401e-07
+  },
+  "mul_f16": {
+   "y": 2.9600963920432423e-07
+  }
+ },
+ "timings": [
+  {
+   "op": "mul",
+   "params": {
+    "m": 1,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 2048,
+   "median_us": 16.333,
+   "min_us": 16.26,
+   "max_us": 16.364
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 4,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 30.332,
+   "min_us": 29.959,
+   "max_us": 30.394
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 16,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 256,
+   "median_us": 120.637,
+   "min_us": 120.55,
+   "max_us": 120.716
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 256,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 64,
+   "median_us": 416.82,
+   "min_us": 413.143,
+   "max_us": 419.658
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 1,
+    "n": 4096,
+    "k": 11008
+   },
+   "calls_per_batch": 1024,
+   "median_us": 38.437,
+   "min_us": 38.385,
+   "max_us": 38.451
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 4,
+    "n": 4096,
+    "k": 11008
+   },
+   "calls_per_batch": 512,
+   "median_us": 77.517,
+   "min_us": 77.429,
+   "max_us": 77.558
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 16,
+    "n": 4096,
+    "k": 11008
+   },
+   "calls_per_batch": 128,
+   "median_us": 276.429,
+   "min_us": 276.245,
+   "max_us": 276.645
+  },
+  {
+   "op": "mul",
+   "params": {
+    "m": 256,
+    "n": 4096,
+    "k": 11008
+   },
+   "calls_per_batch": 32,
+   "median_us": 1101.589,
+   "min_us": 1091.176,
+   "max_us": 1111.72
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 16,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 1024,
+   "median_us": 36.428,
+   "min_us": 36.397,
+   "max_us": 36.469
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 256,
+    "n": 4096,
+    "k": 4096
+   },
+   "calls_per_batch": 256,
+   "median_us": 125.698,
+   "min_us": 125.621,
+   "max_us": 125.751
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 16,
+    "n": 4096,
+    "k": 11008
+   },
+   "calls_per_batch": 512,
+   "median_us": 73.229,
+   "min_us": 73.188,
+   "max_us": 73.284
+  },
+  {
+   "op": "mul_f16",
+   "params": {
+    "m": 256,
+    "n": 4096,
+    "k": 11008
+   },
+   "calls_per_batch": 64,
+   "median_us": 321.545,
+   "min_us": 320.874,
+   "max_us": 322.098
+  }
+ ]
+}

@@ -1,4 +1,4 @@
-// Gated experts with LoRA adapters on one thread, AVX-512: experts in GGUF blocks, adapters in float32, float16 or bfloat16.
+// LoRA adapters on one thread, AVX-512, in float32, float16 or bfloat16: beside one matrix of any kind, and in gated experts in GGUF blocks.
 // Formulas and layouts: ../../SPEC.md.
 //
 // The experts' weights and the adapters' A are read as they lie in the file, at any alignment. B is wanted in another
@@ -45,5 +45,10 @@ size_t scratch_bytes(int m, int n, int k, int h, int ffn, int r);
 // gate, up: [n][ffn][row_bytes(h)]; down: [n][h][row_bytes(ffn)]; x, y: [m][h].
 void experts(Type type, const uint8_t* gate, const uint8_t* up, const uint8_t* down, const Adapter& adapter, int n, int h, int ffn,
              const int32_t* idx, const float* weight, int k, const float* x, int m, float* y, void* scratch);
+
+// For one matrix: y[t] = y0[t] + b (scale * (a x[t])). y may be y0. a: [r][k]; b: [n][r], from pack_b (a matrix is one expert); x: [m][k];
+// y0, y: [m][n]; scratch: ADD_GROUP * r floats. n: a multiple of 32, k: of 16.
+constexpr int ADD_GROUP = 48;
+void add(Number type, const void* a, const void* b, const float* scale, int r, int n, int k, const float* x, int m, const float* y0, float* y, float* scratch);
 
 }  // namespace lora_avx512

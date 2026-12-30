@@ -33,17 +33,34 @@ struct State {
     Array<int32_t> idx;
     Array<uint8_t> gate, up, down, factors[6], scratch;
     std::vector<float> y;
+    bool one;  // the operation is `add`
+    Array<float> y0;
     const uint8_t* guard;  // 64 bytes behind the scratch memory asked for
 
-    explicit State(const lbb_case& c)
-        : m(int(lbb::param(c, "m"))), n(int(lbb::param(c, "n"))), k(int(lbb::param(c, "k"))), h(int(lbb::param(c, "h"))), ffn(int(lbb::param(c, "ffn"))) {
-        if (std::strcmp(c.op, "experts")) throw lbb::Unsupported(std::string("no operation ") + c.op);
+    explicit State(const lbb_case& c) : m(int(lbb::param(c, "m"))), n(int(lbb::param(c, "n"))), k(int(lbb::param(c, "k"))), one(!std::strcmp(c.op, "add")) {
+        if (!one && std::strcmp(c.op, "experts")) throw lbb::Unsupported(std::string("no operation ") + c.op);
         if (!lora::available()) throw lbb::Unavailable("this CPU lacks AVX-512F, BW, DQ and VL");
-        const int base = int(lbb::param(c, "type")), number = int(lbb::param(c, "lora_type")), r = int(lbb::param(c, "r")), parts = int(lbb::param(c, "parts"));
-        if (base != lora::Q8_0 && base != lora::Q4_K) throw lbb::Unsupported("type 8 (Q8_0) or 12 (Q4_K)");
+        const int number = int(lbb::param(c, "lora_type")), r = int(lbb::param(c, "r"));
         if (number != lora::F32 && number != lora::F16 && number != lora::BF16) throw lbb::Unsupported("lora_type 0 (float32), 1 (float16) or 30 (bfloat16)");
+        if (m < 1 || n < 1 || k < 1 || r < 1) throw lbb::Unsupported("nothing to multiply");
+        adapter.type = lora::Number(number), adapter.r = r;
+        scale = copy<float>(c, "scale", r);
+        adapter.scale = scale.get();
+        if (one) {
+            if (n % 32 || k % 16) throw lbb::Unsupported("n must be a multiple of 32 and k of 16");
+            const size_t size = lora::number_bytes(adapter.type) * r;
+            x = copy<float>(c, "x", size_t(m) * k);
+            y0 = copy<float>(c, "y0", size_t(m) * n);
+            load(c, 0, "a", size * k);
+            load_b(c, 1, "b", 1, n);
+            finish(n, lora::ADD_GROUP * size_t(r) * 4);
+            return;
+        }
+        h = int(lbb::param(c, "h")), ffn = int(lbb::param(c, "ffn"));
+        const int base = int(lbb::param(c, "type")), parts = int(lbb::param(c, "parts"));
+        if (base != lora::Q8_0 && base != lora::Q4_K) throw lbb::Unsupported("type 8 (Q8_0) or 12 (Q4_K)");
         const int block = base == lora::Q8_0 ? 32 : 256;
-        if (m < 1 || k < 1 || r < 1 || h < 1 || ffn < 1 || h % block || ffn % block) throw lbb::Unsupported("h or ffn is not a whole number of blocks");
+        if (h < 1 || ffn < 1 || h % block || ffn % block) throw lbb::Unsupported("h or ffn is not a whole number of blocks");
         type = lora::Type(base);
         const size_t in = size_t(n) * ffn * lora::row_bytes(type, h), picks = size_t(m) * k;
         gate = copy<uint8_t>(c, "gate", in);
@@ -52,27 +69,33 @@ struct State {
         idx = copy<int32_t>(c, "idx", picks);
         weight = copy<float>(c, "weight", picks);
         x = copy<float>(c, "x", size_t(m) * h);
-        scale = copy<float>(c, "scale", r);
-        adapter.type = lora::Number(number), adapter.r = r, adapter.scale = scale.get();
         lora::Factors* to[3] = {&adapter.gate, &adapter.up, &adapter.down};
         const char* names[3][2] = {{"gate_a", "gate_b"}, {"up_a", "up_b"}, {"down_a", "down_b"}};
         for (int i = 0; i < 3; ++i) {
             if (!(parts >> i & 1)) continue;
             const int rows = i == 2 ? h : ffn, cols = i == 2 ? ffn : h;
-            const size_t size = lora::number_bytes(adapter.type) * n * r;
-            factors[2 * i] = copy<uint8_t>(c, names[i][0], size * cols);
-            const Array<uint8_t> b = copy<uint8_t>(c, names[i][1], size * rows);
-            factors[2 * i + 1] = array<uint8_t>(size * rows);
-            lora::pack_b(adapter.type, n, rows, r, b.get(), factors[2 * i + 1].get());
+            load(c, 2 * i, names[i][0], lora::number_bytes(adapter.type) * n * r * cols);
+            load_b(c, 2 * i + 1, names[i][1], n, rows);
             *to[i] = {factors[2 * i].get(), factors[2 * i + 1].get()};
         }
-        y.assign(size_t(m) * h, std::numeric_limits<float>::quiet_NaN());
-        const size_t bytes = lora::scratch_bytes(m, n, k, h, ffn, r);
+        finish(h, lora::scratch_bytes(m, n, k, h, ffn, r));
+    }
+    void load(const lbb_case& c, int i, const char* name, size_t bytes) { factors[i] = copy<uint8_t>(c, name, bytes); }
+    void load_b(const lbb_case& c, int i, const char* name, int experts, int rows) {
+        const size_t bytes = lora::number_bytes(adapter.type) * experts * rows * adapter.r;
+        const Array<uint8_t> b = copy<uint8_t>(c, name, bytes);
+        factors[i] = array<uint8_t>(bytes);
+        lora::pack_b(adapter.type, experts, rows, adapter.r, b.get(), factors[i].get());
+    }
+    void finish(int width, size_t bytes) {
+        y.assign(size_t(m) * width, std::numeric_limits<float>::quiet_NaN());
         scratch = array<uint8_t>(bytes + 64);
         std::memset(scratch.get(), 0xff, bytes + 64);
         guard = scratch.get() + bytes;
     }
     void run() {
+        if (one)
+            return lora::add(adapter.type, factors[0].get(), factors[1].get(), scale.get(), adapter.r, n, k, x.get(), m, y0.get(), y.data(), reinterpret_cast<float*>(scratch.get()));
         lora::experts(type, gate.get(), up.get(), down.get(), adapter, n, h, ffn, idx.get(), weight.get(), k, x.get(), m, y.data(), scratch.get());
     }
     void read(const lbb_case& c) {

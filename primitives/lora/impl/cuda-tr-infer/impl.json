@@ -1,0 +1,13 @@
+{
+  "name": "cuda-tr-infer",
+  "summary": "What an adapter adds to any product, in float32 straight from the adapter's own bytes: two launches, 4 rows of A by up to 4 tokens a block and 256 rows of B by up to 8",
+  "backend": "cuda",
+  "requires": "an NVIDIA GPU; dependent launch from compute capability 9.0",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at 0d5805ae4 (MIT), crates/tr-model/src/cuda/lora_add.cu (k_lora_proj_a, k_lora_proj_b_add): beside any product two launches in float32 that read the adapter as it is stored, a row of B a thread. Changed: y may be another buffer than the product's; r scales in place of one; a block takes 4 rows of A and up to 4 tokens, and 8 tokens for B, where the original has a block for each row of A and each token; t goes through shared memory 32 numbers at a time while the next are on their way. The reading of the three types is cuda-grouped's here (MIT, same author). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "add": {"lora_type": {"values": [0, 1, 30]}, "k": {"multiple_of": 8}}
+  }
+}

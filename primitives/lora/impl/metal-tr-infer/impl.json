@@ -1,0 +1,13 @@
+{
+  "name": "metal-tr-infer",
+  "summary": "What an adapter adds to any product, in float32 straight from the adapter's own bytes: two dispatches, 4 rows of A by up to 4 tokens a threadgroup and 256 rows of B by up to 8",
+  "backend": "metal",
+  "requires": "an Apple M1 or later (GPU family Apple7) and macOS 14; tested on an M5 only",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "tr-infer at ac92fa3f3 (MIT), crates/tr-model/src/metal/lora.metal (k_mtl_lora_proj_a, k_mtl_lora_proj_b_add): beside any product two dispatches in float32 that read the adapter as it is stored. Changed: y may be another buffer than the product's; r scales in place of one; a threadgroup takes 4 rows of A by up to 4 tokens and 256 rows of B by up to 8, as in cuda-tr-infer here (MIT, same author), where the original has a threadgroup for each row of A and each token; t goes through threadgroup memory 32 numbers at a time. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "add": {"lora_type": {"values": [0, 1, 30]}, "k": {"multiple_of": 8}}
+  }
+}

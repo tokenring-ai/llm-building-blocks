@@ -1,0 +1,14 @@
+{
+  "name": "metal-tensor-ops",
+  "summary": "From the checkpoint's own bytes: a row a simdgroup in float32 for a few tokens; for more the M5's tensor operations, with weights as two float16 and activations as three bfloat16 each, or both rounded to float16",
+  "backend": "metal",
+  "requires": "an Apple M5 or later (GPU family Apple10) and macOS 26.2",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "This repository's integer-matmul/metal-tensor-ops (MIT, same author), which is from tr-infer at 2de789478 (MIT; crates/tr-model/src/metal: gemv_ig of legacy.metal, whose codes may be indices of a table as in ig_dec of formats.metal, the way tr-infer multiplies NF4 on Metal), for codes that are indices of a table. Changed: the rows are the checkpoint's and nothing is packed; in the tiles an entry of the table is two float16 numbers, for one does not hold it, and five products take the place of three. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "mul": {"block": {"multiple_of": 32}},
+    "mul_f16": {"block": {"multiple_of": 32}}
+  }
+}

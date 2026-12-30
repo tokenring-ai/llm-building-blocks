@@ -5,7 +5,7 @@ import numpy as np
 # mul: relative L2 error of the worst token. The first implementation measures 8.3e-7 at most on these cases (sums in
 # parts). Weights decoded without error and multiplied by a float32 BLAS measure up to 3.6e-6, with one huge column among
 # thousands. decode and scales are float32 arithmetic by definition: every bit counts.
-BOUNDS = {"mul": {"y": 2e-6}, "decode": {"w": 0}, "scales": {"absmax": 0}}
+BOUNDS = {"mul": {"y": 2e-6}, "mul_f16": {"y": 5e-6}, "decode": {"w": 0}, "scales": {"absmax": 0}}
 BENCH_PARAMS = ("m", "n", "k", "count")  # what tells the benchmark's rows apart
 
 # The tables of the two types, as bitsandbytes stores them in `quant_map`: the implementations get them as an input.
@@ -53,6 +53,11 @@ def case(n, k, m, block=64, table=0, spread=1.0, peak=300.0):
     return "mul", {"n": n, "k": k, "m": m, "block": block, "table": table, "spread": spread, "peak": peak}
 
 
+def rounded(c):
+    """The same case for `mul_f16`."""
+    return "mul_f16", c[1]
+
+
 def decode(n, k, block=64, table=0):
     return "decode", {"n": n, "k": k, "block": block, "table": table, "spread": 1.0}
 
@@ -76,4 +81,5 @@ TESTS = (
     # rows that start inside a second-level block, as in every checkpoint
     + [scales(c, f, b) for b in (256, 32) for c, f in ((1, 0), (1, 255), (15, 250), (16, 0), (17, 3), (64, 224), (1000, 77), (4096, 1024))]
 )  # fmt: skip
-BENCH = [case(4096, k, m) for k in (4096, 11008) for m in (1, 4, 16, 256)] + [decode(4096, 4096), scales(262144)]
+TESTS += [rounded(c) for c in TESTS if c[0] == "mul"]
+BENCH = [case(4096, k, m) for k in (4096, 11008) for m in (1, 4, 16, 256)] + [rounded(case(4096, k, m)) for k in (4096, 11008) for m in (16, 256)] + [decode(4096, 4096), scales(262144)]

@@ -1,0 +1,58 @@
+#version 460
+// A few tokens times a matrix packed by strips.h (../../SPEC.md), in float32.
+//
+// A workgroup takes a strip of 16 rows and TOKENS tokens, for which the codes are read once. A lane has a row, and every 16th block
+// of 32 columns.
+//
+// Needs subgroups of exactly 32. Dispatch (strips, ceil(m / TOKENS)).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+#include "matrix.glsl"
+layout(constant_id = 2) const uint TOKENS = 1;
+layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };    // [m][k / 4]
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };  // [m][n]
+
+shared float table[16 * 32];  // for each lane a copy, in a memory bank of its own; faster here than a subgroup's shuffle
+shared float partial[8][TOKENS][16];
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, lane = gl_SubgroupInvocationID, row = lane % 16, half_ = lane / 16;
+    const uint r = gl_WorkGroupID.x * 16 + row, t0 = gl_WorkGroupID.y * TOKENS;
+    table[id] = entry(id / 32), table[256 + id] = entry(8 + id / 32);
+    barrier();
+    float sum[TOKENS];
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) sum[t] = 0.0;
+    for (uint b = 2 * gl_SubgroupID + half_; b < p.k / 32; b += 16) {
+        const uvec4 codes = codes_of(r, 32 * b);
+        const float scale = scale_of(r, 32 * b);
+        vec4 w[8];
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            const uint q = codes[i / 2] >> i % 2 * 16;
+            w[i] = vec4(table[(q >> 4 & 15) * 32 + lane], table[(q & 15) * 32 + lane], table[(q >> 12 & 15) * 32 + lane], table[(q >> 8 & 15) * 32 + lane]);
+        }
+        [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+            if (t0 + t >= p.m) continue;
+            float s = 0.0;
+            [[unroll]] for (uint i = 0; i < 8; ++i) {
+                const vec4 v = x[(t0 + t) * (p.k / 4) + 8 * b + i];
+                [[unroll]] for (uint e = 0; e < 4; ++e) s = fma(w[i][e], v[e], s);
+            }
+            sum[t] = fma(s, scale, sum[t]);
+        }
+    }
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+        sum[t] += subgroupShuffleXor(sum[t], 16);
+        if (half_ == 0) partial[gl_SubgroupID][t][row] = sum[t];
+    }
+    barrier();
+    if (gl_SubgroupID != 0 || half_ != 0 || r >= p.n) return;
+    [[unroll]] for (uint t = 0; t < TOKENS; ++t) {
+        if (t0 + t >= p.m) continue;
+        float s = 0.0;
+        [[unroll]] for (uint i = 0; i < 8; ++i) s += partial[i][t][row];
+        y[(t0 + t) * p.n + r] = s;
+    }
+}

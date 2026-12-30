@@ -1,0 +1,13 @@
+{
+  "name": "rocm-tr-infer",
+  "summary": "What an adapter adds to any product, in float32 straight from the adapter's own bytes: two launches, 4 rows of A by up to 4 tokens a block and 256 rows of B by up to 8",
+  "backend": "rocm",
+  "requires": "an AMD GPU with 32-lane waves (RDNA; tested on gfx1151 only)",
+  "authors": ["Mark Dierolf"],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "cuda-tr-infer here (MIT, same author), translated: sums over a wave without the shared memory, and waits that keep the first-level cache. It follows the two launches of tr-infer at ac92fa3f3 (MIT), crates/tr-model/src/hip/kernels.hip. tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "add": {"lora_type": {"values": [0, 1, 30]}, "k": {"multiple_of": 8}}
+  }
+}

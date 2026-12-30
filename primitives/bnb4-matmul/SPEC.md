@@ -51,7 +51,25 @@ y[t][r] = sum over j of w[r][j] * x[t][j]
 
 An implementation computes with about float32 precision and may order the sums as it likes, so it may multiply by a
 block's scale after summing the block. bitsandbytes instead makes `w` in its compute type and calls a dense product: with
-float16 or bfloat16 as that type (`bnb_4bit_compute_dtype`) it rounds weights and activations further, which is not part of this operation.
+float16 or bfloat16 as that type (`bnb_4bit_compute_dtype`) it rounds weights and activations further, which is not allowed here.
+
+### `mul_f16`: `code, W, absmax, x` -> `y`
+
+The product of weights and activations rounded to float16, which is what a GPU's float16 matrix units multiply:
+
+```
+W' = f16(f32(w))                     w exact, rounded to float32, then to float16
+
+p  = the integer with 2^13 <= 2^-p * max |x[t][j]| < 2^14, over all k columns of the token
+X' = f16(2^-p * x[t][j])
+
+y[t][r] = 2^p * sum over j of W' * X'
+```
+
+`f16` and `f32` round to the nearest number, halves to even, subnormals included. A token of zeros gives zeros. Every `W'` must be
+finite (`|w|` below 65504), and the largest activation zero or between 1e-30 and 3e38. It is the operation of the same name of
+[the product with integer weights](../integer-matmul/SPEC.md#mul_f16). With float16 as its compute type bitsandbytes also rounds both, but
+without the power of two for a token.
 
 ### `decode`: `code, W, absmax` -> `w`
 
@@ -87,7 +105,17 @@ every bit of its `dequantize_4bit`. `mul` is the exact product with those weight
 Each token's output row is compared with the float64 reference by relative L2 error, `decode` and `scales` exactly. The
 bounds and where they come from are in [`cases.py`](cases.py).
 
+`mul_f16` is compared with the exact product of the *rounded* numbers, so its bound says nothing about the rounding. That error is
+3e-4 for a typical token of the tests (4096 columns), 7e-4 at most, with either table.
+
 ## Speed
+
+The GPU implementations but `metal-tensor-ops`, which reads the checkpoint's own rows, read strips: the same bytes and scales in
+another order and of the same size, which their `pack` writes once when a model is loaded (`strips.h` in each). The benchmarks time the
+product alone.
+
+A number of the table needs more digits than one float16 has, so `mul` on matrix units takes three to five products of 16-bit numbers
+where `mul_f16` takes one. For up to 4 to 32 tokens, depending on the hardware, `mul` is a float32 product without matrix units.
 
 The recorded times are for one matrix multiplied again and again. The largest one here has 25 MB and fits in the
 last-level cache of some CPUs. A model walks through all of its matrices for every token.

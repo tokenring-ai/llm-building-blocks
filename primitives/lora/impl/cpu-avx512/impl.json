@@ -1,6 +1,6 @@
 {
   "name": "cpu-avx512",
-  "summary": "One thread, straight from the GGUF bytes, one expert at a time: after each product the adapter's two small ones, while the tokens are in the cache",
+  "summary": "One thread. Experts straight from the GGUF bytes, one at a time: after each product the adapter's two small ones, while the tokens are in the cache; and for one matrix these two alone",
   "backend": "cpu",
   "requires": "x86-64 with AVX-512F, BW, DQ and VL",
   "authors": ["Mark Dierolf"],
@@ -8,6 +8,7 @@
   "license_file": "LICENSE",
   "origin": "Written for this repository. All but the adapter's products is its moe-experts/cpu-avx512 (MIT), unchanged but for the calls of these. The block layouts and Q4_K's scale unpacking follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE).",
   "ops": {
+    "add": {"lora_type": {"values": [0, 1, 30]}, "n": {"multiple_of": 32}, "k": {"multiple_of": 16}},
     "experts": {"type": {"values": [8, 12]}, "lora_type": {"values": [0, 1, 30]}, "h": {"multiple_of": 32}, "ffn": {"multiple_of": 32}}
   }
 }

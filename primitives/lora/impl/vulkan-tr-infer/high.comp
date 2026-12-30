@@ -1,0 +1,36 @@
+#version 460
+// y = y0 + b t in float32 (../../SPEC.md, `add`).
+//
+// A workgroup takes 256 rows of b by TOKENS tokens, an invocation a row, with 32 numbers of each t at a time in shared memory.
+//
+// Dispatch (ceil(n / 256), ceil(m / TOKENS)).
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+#include "numbers.glsl"
+layout(set = 0, binding = 1) readonly buffer T { vec4 t[]; };     // [m][pitch / 4]
+layout(set = 0, binding = 2) readonly buffer Y0 { float y0[]; };  // [m][n]
+layout(set = 0, binding = 3) buffer Y { float y[]; };             // [m][n]
+shared vec4 ts[TOKENS][8];
+
+void main() {
+    const uint id = gl_LocalInvocationIndex, row = gl_GlobalInvocationID.x, r = min(row, p.n - 1), s0 = gl_WorkGroupID.y * TOKENS, all = pitch() / 4;
+    float sum[TOKENS];
+    [[unroll]] for (uint q = 0; q < TOKENS; ++q) sum[q] = 0.0;
+    for (uint first = 0; first < all; first += 8) {  // fours
+        vec4 w[8];
+        [[unroll]] for (uint i = 0; i < 8; ++i)
+            if (first + i < all) w[i] = four(r * p.r + (first + i) * 4);
+        barrier();
+        if (id < TOKENS * 8) ts[id / 8][id % 8] = first + id % 8 < all ? t[min(s0 + id / 8, p.m - 1) * all + first + id % 8] : vec4(0.0);
+        barrier();
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            if (first + i >= all) break;
+            [[unroll]] for (uint q = 0; q < TOKENS; ++q)
+                [[unroll]] for (uint e = 0; e < 4; ++e) sum[q] = fma(w[i][e], ts[q][i][e], sum[q]);
+        }
+    }
+    if (row >= p.n) return;
+    [[unroll]] for (uint q = 0; q < TOKENS; ++q)
+        if (s0 + q < p.m) y[(s0 + q) * p.n + row] = y0[(s0 + q) * p.n + row] + sum[q];
+}

@@ -8,6 +8,8 @@
 // After each of these products and before the next step, while the tokens are still in the second-level cache, the
 // adapter's two follow: `a_tile` with A, `b_tile` with B, which adds to the result.
 //
+// `add` is these two products alone.
+//
 // The block layouts are ggml's (MIT, see LICENSE).
 #include "lora_experts.h"
 
@@ -285,9 +287,9 @@ void a_rows(const uint8_t* A, size_t stride, int r, int cols, const float* x, si
     }
 }
 
-// y[c][0..32) += t[c] times a strip of B, for T tokens.
+// y[c][0..32) = from[c][0..32) + t[c] times a strip of B, for T tokens.
 template <Number N, int T>
-AVX512 void b_tile(const uint8_t* B, int r, const float* t, float* y, size_t ldy) {
+AVX512 void b_tile(const uint8_t* B, int r, const float* t, const float* from, float* y, size_t ldy) {
     __m512 s[T][2];
     UNROLL for (int c = 0; c < T; ++c) UNROLL for (int i = 0; i < 2; ++i) s[c][i] = _mm512_setzero_ps();
     for (int j = 0; j < r; ++j) {
@@ -300,20 +302,19 @@ AVX512 void b_tile(const uint8_t* B, int r, const float* t, float* y, size_t ldy
         }
     }
     UNROLL for (int c = 0; c < T; ++c)
-        UNROLL for (int i = 0; i < 2; ++i) _mm512_storeu_ps(y + c * ldy + 16 * i, _mm512_add_ps(s[c][i], _mm512_loadu_ps(y + c * ldy + 16 * i)));
+        UNROLL for (int i = 0; i < 2; ++i) _mm512_storeu_ps(y + c * ldy + 16 * i, _mm512_add_ps(s[c][i], _mm512_loadu_ps(from + c * ldy + 16 * i)));
 }
 template <Number N, int T = TOKENS>
-void b_tokens(const uint8_t* B, int r, const float* t, int m, float* y, size_t ldy) {
-    for (; m >= T; m -= T, t += T * r, y += T * ldy) b_tile<N, T>(B, r, t, y, ldy);
+void b_tokens(const uint8_t* B, int r, const float* t, int m, const float* from, float* y, size_t ldy) {
+    for (; m >= T; m -= T, t += T * r, from += T * ldy, y += T * ldy) b_tile<N, T>(B, r, t, from, y, ldy);
     if constexpr (T > 1) {
-        if (m) b_tokens<N, T - 1>(B, r, t, m, y, ldy);
+        if (m) b_tokens<N, T - 1>(B, r, t, m, from, y, ldy);
     }
 }
 
-// y [m][rows] += B (scale * (A x)) of expert e, x [m][cols]
+// y [m][rows] = from + B (scale * (A x)) of expert e, x [m][cols]
 template <Number N>
-void add_adapter(const Factors& f, int e, int rows, int cols, int r, const float* scale, const float* x, int m, float* t, float* y) {
-    if (!f.a) return;
+void add_adapter(const Factors& f, int e, int rows, int cols, int r, const float* scale, const float* x, int m, float* t, const float* from, float* y) {
     const size_t stride = size_t(cols) * number_bytes(N);
     const uint8_t* A = static_cast<const uint8_t*>(f.a) + size_t(e) * r * stride;
     const uint8_t* B = static_cast<const uint8_t*>(f.b) + size_t(e) * rows * r * number_bytes(N);
@@ -325,7 +326,7 @@ void add_adapter(const Factors& f, int e, int rows, int cols, int r, const float
     }
     for (int c = 0; c < m; ++c)
         for (int j = 0; j < r; ++j) t[size_t(c) * r + j] *= scale[j];
-    for (int o = 0; o < rows; o += STRIP) b_tokens<N>(B + size_t(o) * r * number_bytes(N), r, t, m, y + o, rows);
+    for (int o = 0; o < rows; o += STRIP) b_tokens<N>(B + size_t(o) * r * number_bytes(N), r, t, m, from + o, y + o, rows);
 }
 
 // g = silu(g) * u
@@ -360,6 +361,11 @@ void pack_b(Number type, int n, int rows, int r, const void* b, void* packed) {
 
 size_t scratch_bytes(int m, int n, int k, int h, int ffn, int r) { return carve(nullptr, m, n, k, h, ffn, r).bytes; }
 
+void add(Number type, const void* a, const void* b, const float* scale, int r, int n, int k, const float* x, int m, const float* y0, float* y, float* scratch) {
+    const auto go = type == F32 ? add_adapter<F32> : type == F16 ? add_adapter<F16> : add_adapter<BF16>;
+    for (int t = 0; t < m; t += ADD_GROUP) go({a, b}, 0, n, k, r, scale, x + size_t(t) * k, m - t < ADD_GROUP ? m - t : ADD_GROUP, scratch, y0 + size_t(t) * n, y + size_t(t) * n);
+}
+
 void experts(Type type, const uint8_t* gate, const uint8_t* up, const uint8_t* down, const Adapter& adapter, int n, int h, int ffn,
              const int32_t* idx, const float* weight, int k, const float* x, int m, float* y, void* scratch) {
     const Scratch s = carve(scratch, m, n, k, h, ffn, adapter.r);
@@ -367,7 +373,7 @@ void experts(Type type, const uint8_t* gate, const uint8_t* up, const uint8_t* d
     const auto product = type == Q8_0 ? mul<Q8_0> : mul<Q4_K>;
     const auto low_rank = adapter.type == F32 ? add_adapter<F32> : adapter.type == F16 ? add_adapter<F16> : add_adapter<BF16>;
     const auto adapt = [&](const Factors& f, int e, int rows, int cols, const float* v, int c, float* to) {
-        low_rank(f, e, rows, cols, adapter.r, adapter.scale, v, c, s.t, to);
+        if (f.a) low_rank(f, e, rows, cols, adapter.r, adapter.scale, v, c, s.t, to, to);
     };
     std::memset(y, 0, size_t(m) * h * 4);
 

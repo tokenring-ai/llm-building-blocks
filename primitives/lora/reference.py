@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Experts with LoRA adapters in float64: slow, plain, and the definition of a correct result."""
+"""LoRA adapters beside weights that stay as they are, in float64: slow, plain, and the definition of a correct result."""
 import pathlib
 import runpy
 
@@ -46,4 +46,11 @@ def experts(p, t):
     return {"y": y}
 
 
-OPS = {"experts": experts}
+def add(p, t):
+    x, y0 = t["x"].astype(np.float64), t["y0"].astype(np.float64)
+    a = floats(p["lora_type"], t["a"]).reshape(p["r"], p["k"])
+    b = floats(p["lora_type"], t["b"]).reshape(p["n"], p["r"])
+    return {"y": y0 + (x @ a.T * t["scale"].astype(np.float64)) @ b.T}
+
+
+OPS = {"add": add, "experts": experts}
