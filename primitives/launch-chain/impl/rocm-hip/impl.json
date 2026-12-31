@@ -1,0 +1,22 @@
+{
+  "name": "rocm-hip",
+  "summary": "The ordinary way: a HIP kernel launched on one stream, for comparison",
+  "backend": "rocm",
+  "requires": "ROCm",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository.",
+  "ops": {
+    "chain": {
+      "groups": {
+        "min": 1
+      },
+      "launches": {
+        "min": 1
+      }
+    }
+  }
+}

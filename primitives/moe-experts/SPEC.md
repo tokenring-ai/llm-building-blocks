@@ -528,6 +528,10 @@ weight is in a cache; and the same 10 each time. Microseconds, medians of 15 alt
 aligned loads, more or fewer rows to a wave, activations in shared memory, reading one matrix after the other (9% slower), and waves that only
 bring the weights into the cache ahead of the others (14 to 21% slower).
 
+`rocm-one-launch-direct` is the same kernel started without HIP, by [`launch-chain/rocm-direct`](../launch-chain/SPEC.md). For the benchmark
+case (`n=128 k=8 h=2048 ffn=768`, from the cache) the two took 40.7 and 42.7 microseconds a call in a row, and 102 and 125 for a single call and the wait
+for it: medians of alternating runs in one process.
+
 `experts_quant` exists for its speed on a prompt: the codes of weights and activations go to the
 hardware's narrowest products as they are, 4-bit on some GPUs' tensor cores and 8-bit on a CPU's. `experts_fp4x2` does twice those
 products and needs no calibration.

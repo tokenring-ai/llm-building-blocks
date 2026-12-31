@@ -1,0 +1,30 @@
+{
+  "name": "rocm-one-launch-direct",
+  "summary": "rocm-one-launch's kernel built without HIP and started without it, through launch-chain/rocm-direct; for one token, IQ4_NL",
+  "backend": "rocm",
+  "requires": "an integrated AMD GPU with gfx11 and the Linux driver amdgpu (tested on gfx1151 with Linux 6.12 only); ROCm's clang to build the kernel. HIP is not needed, but the binding uses its memory",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. moe_experts_kernel.cpp is the kernel of moe-experts/rocm-one-launch beside this, unchanged but for its entry and for exp, which is the compiler's own here; see there for what it follows (tr-infer, ggml; MIT). amd_direct.h and .cpp are the same files as in launch-chain/rocm-direct. amd_direct.cpp: the steps to a queue, the size of the memory the driver wants for it, and the packets follow runtime/ops_amd.py of tinygrad (github.com/tinygrad/tinygrad at c226a53c3704956d476f7c4de546514e14362411, MIT, notice in LICENSE), rewritten in C++, with a full account of the ring, sharing of ROCm's address space, and a flush that leaves L2 and the instruction caches alone between launches.",
+  "ops": {
+    "experts": {
+      "type": {
+        "values": [
+          20
+        ]
+      },
+      "m": {
+        "max": 1
+      },
+      "h": {
+        "multiple_of": 32
+      },
+      "ffn": {
+        "multiple_of": 32
+      }
+    }
+  }
+}

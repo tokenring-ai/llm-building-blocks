@@ -1,0 +1,49 @@
+{
+ "implementation": "rocm-direct",
+ "source_sha256": "a4615eabad06774f712325491719fae5e35c350d4a3e89e2e770682bad72cd81",
+ "date": "2026-12-30",
+ "hardware": {
+  "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+  "driver": "HIP 7.14.60850"
+ },
+ "largest_error": {
+  "chain": {
+   "y": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "chain",
+   "params": {
+    "groups": 1,
+    "launches": 1000
+   },
+   "calls_per_batch": 32,
+   "median_us": 636.034,
+   "min_us": 635.715,
+   "max_us": 636.499
+  },
+  {
+   "op": "chain",
+   "params": {
+    "groups": 40,
+    "launches": 1000
+   },
+   "calls_per_batch": 32,
+   "median_us": 672.587,
+   "min_us": 672.469,
+   "max_us": 673.797
+  },
+  {
+   "op": "chain",
+   "params": {
+    "groups": 640,
+    "launches": 1000
+   },
+   "calls_per_batch": 32,
+   "median_us": 1197.206,
+   "min_us": 1192.456,
+   "max_us": 1206.295
+  }
+ ]
+}

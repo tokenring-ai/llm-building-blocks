@@ -1,0 +1,5 @@
+if(LBB_ROCM)
+  lbb_implementation(amd_direct.cpp moe_experts_direct.cpp binding.cpp)
+  lbb_rocm()
+  lbb_amdgpu_code_objects(moe_experts moe_experts_kernel.cpp)
+endif()

@@ -1,0 +1,49 @@
+{
+ "implementation": "rocm-hip",
+ "source_sha256": "3c3a95ac82db0a43b4c284662c81becc0cb4bdabc561e3ecc26bbfe6a8b6a69e",
+ "date": "2026-12-30",
+ "hardware": {
+  "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+  "driver": "HIP 7.14.60850"
+ },
+ "largest_error": {
+  "chain": {
+   "y": 0.0
+  }
+ },
+ "timings": [
+  {
+   "op": "chain",
+   "params": {
+    "groups": 1,
+    "launches": 1000
+   },
+   "calls_per_batch": 16,
+   "median_us": 1950.98,
+   "min_us": 1949.488,
+   "max_us": 1953.234
+  },
+  {
+   "op": "chain",
+   "params": {
+    "groups": 40,
+    "launches": 1000
+   },
+   "calls_per_batch": 16,
+   "median_us": 1980.889,
+   "min_us": 1978.68,
+   "max_us": 1990.354
+  },
+  {
+   "op": "chain",
+   "params": {
+    "groups": 640,
+    "launches": 1000
+   },
+   "calls_per_batch": 16,
+   "median_us": 2497.182,
+   "min_us": 2495.596,
+   "max_us": 2498.334
+  }
+ ]
+}

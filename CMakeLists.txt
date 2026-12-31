@@ -69,6 +69,26 @@ function(lbb_rocm)
   set_target_properties(${LBB_TARGET} PROPERTIES BUILD_RPATH ${HIP_LIB_INSTALL_DIR})
 endfunction()
 
+# lbb_amdgpu_code_objects(NAME SOURCE): after lbb_implementation, for one that starts its kernels without HIP. Compiles SOURCE with
+# clang alone, for each gfx11 GPU among CMAKE_HIP_ARCHITECTURES, to LBB_CODE_OBJECTS/NAME-<version>.co, such as chain-110501.co for
+# gfx1151. The binding loads the one for the GPU it finds.
+function(lbb_amdgpu_code_objects name source)
+  set(dir ${CMAKE_CURRENT_BINARY_DIR}/code-objects)
+  file(MAKE_DIRECTORY ${dir})
+  file(GLOB headers CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.h)
+  foreach(gpu ${CMAKE_HIP_ARCHITECTURES})
+    if(gpu MATCHES "^gfx(11)([0-9])([0-9])$")
+      set(out ${dir}/${name}-${CMAKE_MATCH_1}0${CMAKE_MATCH_2}0${CMAKE_MATCH_3}.co)
+      add_custom_command(OUTPUT ${out}
+        COMMAND ${CMAKE_HIP_COMPILER} -x c++ --target=amdgcn-amd-amdhsa -mcpu=${gpu} -O3 -std=c++17 -nogpulib -ffp-contract=fast
+                ${CMAKE_CURRENT_SOURCE_DIR}/${source} -o ${out}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${source} ${headers} VERBATIM)
+      target_sources(${LBB_TARGET} PRIVATE ${out})
+    endif()
+  endforeach()
+  target_compile_definitions(${LBB_TARGET} PRIVATE LBB_CODE_OBJECTS="${dir}")
+endfunction()
+
 # lbb_vulkan_shader(NAME SOURCE [glslc options...]): compiles SOURCE to NAME.spv.inc, a list of words
 # for the binding to include: const uint32_t code[] =\n#include "NAME.spv.inc"\n;
 # One source may be compiled several times with different names and -D options.

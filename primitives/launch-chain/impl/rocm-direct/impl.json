@@ -1,0 +1,22 @@
+{
+  "name": "rocm-direct",
+  "summary": "Without HIP: a queue of its own from the Linux driver and hand-written packets, which drop only the caches that can be stale; works beside HIP and on its memory",
+  "backend": "rocm",
+  "requires": "an integrated AMD GPU with gfx11 and the Linux driver amdgpu (tested on gfx1151 with Linux 6.12 only); ROCm's clang to build the kernel",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. amd_direct.cpp: the steps to a queue, the size of the memory the driver wants for it, and the packets follow runtime/ops_amd.py of tinygrad (github.com/tinygrad/tinygrad at c226a53c3704956d476f7c4de546514e14362411, MIT, notice in LICENSE), rewritten in C++, with a full account of the ring, sharing of ROCm's address space, and a flush that leaves L2 and the instruction caches alone between launches.",
+  "ops": {
+    "chain": {
+      "groups": {
+        "min": 1
+      },
+      "launches": {
+        "min": 1
+      }
+    }
+  }
+}
