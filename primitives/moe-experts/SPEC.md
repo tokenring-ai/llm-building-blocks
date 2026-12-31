@@ -515,6 +515,19 @@ The harness makes the same call again and again. With one token that is the same
 cache** of the hardware measured, and 198 MB for `h=7168`, which do not fit in the RTX PRO 6000's 128 MB. A model reads all of its
 layers in between, so for a single token its time is that of reading from memory.
 
+**One token on a Radeon 8060S, `IQ4_NL`, from memory and from the cache.** 10 of 512 experts, other ones at each call, so that no
+weight is in a cache; and the same 10 each time. Microseconds, medians of 15 alternating runs. The first line only reads the weights:
+
+| | `h=2560 ffn=640` (27.6 MB), from memory | the same, from the cache | `h=2048 ffn=768` (26.5 MB), from memory |
+|---|--:|--:|--:|
+| reading alone, one launch | 118 | 29 | |
+| `rocm-grouped` | 141 | 82 | 131 |
+| `rocm-one-launch` | 138 | 56 | 131 |
+
+`rocm-one-launch` takes a third less time from the cache, and from memory 2% less or none. What did not help there either: 32-bit
+aligned loads, more or fewer rows to a wave, activations in shared memory, reading one matrix after the other (9% slower), and waves that only
+bring the weights into the cache ahead of the others (14 to 21% slower).
+
 `experts_quant` exists for its speed on a prompt: the codes of weights and activations go to the
 hardware's narrowest products as they are, 4-bit on some GPUs' tensor cores and 8-bit on a CPU's. `experts_fp4x2` does twice those
 products and needs no calibration.

@@ -1,0 +1,31 @@
+{
+ "implementation": "rocm-one-launch",
+ "source_sha256": "1a549af191e2ccb010e938488c1f33a285a409587e7c9f69186f75e67d4afb3f",
+ "date": "2026-12-30",
+ "hardware": {
+  "gpu": "AMD Radeon 8060S Graphics (gfx1151)",
+  "driver": "HIP 7.14.60850"
+ },
+ "largest_error": {
+  "experts": {
+   "y": 1.0624880794850558e-06
+  }
+ },
+ "timings": [
+  {
+   "op": "experts",
+   "params": {
+    "m": 1,
+    "n": 128,
+    "k": 8,
+    "h": 2048,
+    "ffn": 768,
+    "type": 20
+   },
+   "calls_per_batch": 512,
+   "median_us": 42.659,
+   "min_us": 42.435,
+   "max_us": 43.115
+  }
+ ]
+}

@@ -1,0 +1,30 @@
+{
+  "name": "rocm-one-launch",
+  "summary": "One token, IQ4_NL straight from the GGUF bytes, in a single launch: activations as three 8-bit digits on the integer dot product, and waves that read weights while they wait for the step before",
+  "backend": "rocm",
+  "requires": "an AMD GPU with dot4 and 32-lane waves (RDNA3; tested on gfx1151 only)",
+  "authors": [
+    "Mark Dierolf"
+  ],
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "origin": "Written for this repository. The steps follow tr-infer's sequence for one token (gemv_iq4nl_id_pair_q8_mmvq and gemv_iq4nl_id_q8_mmvq in crates/tr-model/src/hip/kernels.hip at 3d609ff12, MIT): a wave for a few rows, a sum over all picks in `down`, codes to values by two byte shuffles and the integer dot product. That is four launches with activations rounded to 8 bits, 1% off in `y`; here it is one launch, whose waves wait for each other by counters, and the activations have 23 bits in three digits, which meets the bound of `experts`. The shuffles between lanes are from moe-experts/rocm-grouped beside this (MIT, same author). The block layout and IQ4_NL's 16 values follow ggml (llama.cpp at 845648f8a: ggml/src/ggml-quants.c; MIT, notice in LICENSE). tr-infer is not public; its copyright holder contributed this.",
+  "ops": {
+    "experts": {
+      "type": {
+        "values": [
+          20
+        ]
+      },
+      "m": {
+        "max": 1
+      },
+      "h": {
+        "multiple_of": 32
+      },
+      "ffn": {
+        "multiple_of": 32
+      }
+    }
+  }
+}
